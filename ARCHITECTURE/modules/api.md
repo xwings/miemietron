@@ -36,8 +36,10 @@ Unix server builds the app without a bearer secret. CORS uses configured origins
 and private-network policy. Read full middleware before altering auth flow.
 
 Delay routes validate timeout/expected status and return 400 for malformed body.
-Group delay tests members concurrently including nested active groups, recording
-under the requested member; omit failed members and return 504 if all fail.
+Only then does group delay unpin URLTest/Fallback and persist that, unless the
+query has `keep-fixed=true` (exact). It tests members concurrently including
+nested active groups, recording under the requested member; omit failed
+members and return 504 if all fail.
 Expected-status mismatch preserves default alive+delay and only fails URL state.
 Probe implementation belongs to groups, so controller and background semantics
 must change together.

@@ -327,6 +327,9 @@ pub struct DelayQuery {
     url: Option<String>,
     timeout: Option<String>,
     expected: Option<String>,
+    /// Group delay only: `true` keeps a pinned URLTest/Fallback choice.
+    #[serde(rename = "keep-fixed")]
+    keep_fixed: Option<String>,
 }
 
 // mihomo compat: expected-status parsing/matching lives with the groups
@@ -596,18 +599,9 @@ pub async fn get_group_delay(
         }
     };
 
-    // mihomo compat: a group delay test unpins a SelectAble non-Selector
-    // group and records that (groups.go:62-65). LoadBalance is not
-    // SelectAble.
-    if matches!(group.group_type(), "URLTest" | "Fallback") {
-        group.clear_selection();
-        persist_selection(&state, &name, "");
-    }
-    let proxy_names = group.all();
-
-    // mihomo compat: groups.go:68-81 — `timeout` is required and parsed with
-    // bitSize 32; missing/invalid returns 400 "Body invalid"; so does an
-    // invalid `expected`.
+    // mihomo compat: groups.go getGroupDelay — `timeout` is required and
+    // parsed with bitSize 32; missing/invalid returns 400 "Body invalid"; so
+    // does an invalid `expected`.
     let timeout_ms = match query.timeout.as_deref().unwrap_or("").parse::<i32>() {
         Ok(t) => t.max(0) as u64,
         Err(_) => {
@@ -627,6 +621,17 @@ pub async fn get_group_delay(
         }
     };
     let timeout = std::time::Duration::from_millis(timeout_ms);
+
+    // mihomo compat: a valid group delay test unpins a SelectAble
+    // non-Selector group and records that, unless `keep-fixed=true`.
+    // LoadBalance is not SelectAble.
+    if query.keep_fixed.as_deref() != Some("true")
+        && matches!(group.group_type(), "URLTest" | "Fallback")
+    {
+        group.clear_selection();
+        persist_selection(&state, &name, "");
+    }
+    let proxy_names = group.all();
 
     // mihomo compat: urltest.go:195-197 — URLTest.URLTest ignores the passed
     // url and always tests the group's own testUrl, so the results refresh
@@ -832,4 +837,55 @@ pub async fn get_provider_proxy_healthcheck(
     Path((_provider, _name)): Path<(String, String)>,
 ) -> Json<Value> {
     Json(json!({"delay": 0}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conn::ConnectionManager;
+    use std::sync::Arc;
+
+    /// mihomo compat: hub/route/groups.go getGroupDelay — a valid request
+    /// unpins a URLTest group unless `keep-fixed` is exactly `true`; a
+    /// rejected one leaves the pin alone.
+    #[tokio::test]
+    async fn group_delay_unpins_unless_kept_fixed() {
+        let app = crate::conn::test_support::app_state(
+            "proxies:\n  - {name: a, type: socks5, server: 127.0.0.1, port: 1}\n  - {name: b, type: socks5, server: 127.0.0.1, port: 1}\nproxy-groups:\n  - {name: Auto, type: url-test, proxies: [a, b], url: 'http://127.0.0.1:1/'}\n",
+        )
+        .await;
+        let state = ApiState {
+            conn_manager: Arc::new(ConnectionManager::new(app.clone())),
+            app,
+        };
+        let auto = state.app.proxy_manager().get_group("Auto").unwrap();
+        let delay = |timeout: &str, keep_fixed: Option<&str>| {
+            let query = DelayQuery {
+                url: None,
+                timeout: Some(timeout.to_string()),
+                expected: None,
+                keep_fixed: keep_fixed.map(str::to_string),
+            };
+            get_group_delay(State(state.clone()), Path("Auto".to_string()), Query(query))
+        };
+
+        // Both members are unreachable, so every valid test answers 504.
+        assert!(auto.select("b"));
+        assert_eq!(delay("bad", None).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(auto.fixed(), "b");
+        assert_eq!(
+            delay("50", Some("true")).await.0,
+            StatusCode::GATEWAY_TIMEOUT
+        );
+        assert_eq!(auto.fixed(), "b");
+        assert_eq!(
+            delay("50", Some("TRUE")).await.0,
+            StatusCode::GATEWAY_TIMEOUT
+        );
+        assert_eq!(auto.fixed(), "");
+
+        assert!(auto.select("b"));
+        assert_eq!(delay("50", None).await.0, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(auto.fixed(), "");
+    }
 }

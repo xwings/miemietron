@@ -302,6 +302,8 @@ pub struct XHttpOpts {
     pub sc_max_each_post_bytes: Option<String>,
     #[serde(default, deserialize_with = "deserialize_optional_flexible_string")]
     pub sc_min_posts_interval_ms: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_flexible_string")]
+    pub max_receive_buffer_per_stream: Option<String>,
     #[serde(default)]
     pub reuse_settings: Option<XHttpReuseSettings>,
     #[serde(default)]
@@ -722,6 +724,7 @@ xhttp-opts:
   x-padding-bytes: 100-1000
   sc-max-each-post-bytes: 1000000
   sc-min-posts-interval-ms: "30"
+  max-receive-buffer-per-stream: 8388608
 "#;
         let config: ProxyConfig = serde_yaml::from_str(yaml).unwrap();
         let opts = config.xhttp_opts.as_ref().unwrap();
@@ -731,5 +734,9 @@ xhttp-opts:
         assert_eq!(opts.x_padding_bytes.as_deref(), Some("100-1000"));
         assert_eq!(opts.sc_max_each_post_bytes.as_deref(), Some("1000000"));
         assert_eq!(opts.sc_min_posts_interval_ms.as_deref(), Some("30"));
+        assert_eq!(
+            opts.max_receive_buffer_per_stream.as_deref(),
+            Some("8388608")
+        );
     }
 }

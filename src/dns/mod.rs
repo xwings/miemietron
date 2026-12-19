@@ -333,9 +333,12 @@ impl DnsResolver {
         // Filtered domain or redir-host mode: the resolver's answer.
         let answer = self.exchange(domain, qtype).await?;
         // mihomo compat: withMapping() records every address answered to a
-        // client, whether the resolver had the answer cached or not.
-        for ip in &answer.ips {
-            self.record_ip_mapping(*ip, domain);
+        // client, whether the resolver had the answer cached or not. In
+        // fake-ip mode `fake-ip-disable-mapping` leaves it out (newHandler).
+        if !(self.fakeip.is_some() && self.config.fake_ip_disable_mapping) {
+            for ip in &answer.ips {
+                self.record_ip_mapping(*ip, domain);
+            }
         }
         Ok(answer)
     }
@@ -1545,6 +1548,42 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), 1);
         for ip in &ips {
             assert_eq!(r.reverse_lookup(ip).as_deref(), Some("cdn.example.com"));
+        }
+    }
+
+    /// mihomo compat: dns/middleware.go newHandler — in fake-ip mode,
+    /// `fake-ip-disable-mapping` leaves withMapping out, so the real answer
+    /// of a filtered name is not mapped back to it; withHosts still maps
+    /// hosts entries. Outside fake-ip mode the option does nothing.
+    #[tokio::test]
+    async fn fake_ip_disable_mapping_leaves_filtered_answers_unmapped() {
+        let server = nameserver(|q| reply(q, 0, &[(TYPE_A, 60, vec![203, 0, 113, 7])], &[])).await;
+        let real: IpAddr = "203.0.113.7".parse().unwrap();
+        let hosted: IpAddr = "203.0.113.8".parse().unwrap();
+        for (fake_ip, disable_mapping, mapped) in [
+            (true, true, false),
+            (true, false, true),
+            (false, true, true),
+        ] {
+            let mut r = test_resolver();
+            if fake_ip {
+                let filter = ["+.example.com".to_string()];
+                r.fakeip = Some(FakeIpPool::new("198.18.0.0/16", &filter, "blacklist").unwrap());
+            }
+            r.config.nameserver = vec![server.clone()];
+            r.config.fake_ip_disable_mapping = disable_mapping;
+            r.hosts.insert("nas.example.com".to_string(), hosted);
+
+            let answer = r.serve_ip("cdn.example.com", TYPE_A).await.unwrap();
+            assert_eq!(answer.ips, vec![real]);
+            let expected = mapped.then(|| "cdn.example.com".to_string());
+            assert_eq!(r.reverse_lookup(&real), expected, "fake-ip {fake_ip}");
+
+            r.serve_ip("nas.example.com", TYPE_A).await.unwrap();
+            assert_eq!(
+                r.reverse_lookup(&hosted).as_deref(),
+                Some("nas.example.com")
+            );
         }
     }
 

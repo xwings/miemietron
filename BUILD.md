@@ -22,9 +22,9 @@ sudo pacman -S musl
 # Ubuntu/Debian:
 sudo apt install musl-tools
 
-# 3. Build static binary
-RUSTFLAGS="-C target-feature=+crt-static" \
-  cargo build --release --target x86_64-unknown-linux-musl
+# 3. Build static binary (musl links statically by default). Don't set
+#    RUSTFLAGS: Cargo would then ignore .cargo/config.toml.
+cargo build --release --target x86_64-unknown-linux-musl
 
 # 4. Verify it's static
 file target/x86_64-unknown-linux-musl/release/miemietron

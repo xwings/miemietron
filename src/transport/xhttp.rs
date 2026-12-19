@@ -29,6 +29,13 @@ use crate::config::proxy::XHttpOpts;
 const DEFAULT_MAX_POST_BYTES: usize = 1_000_000;
 const DEFAULT_POST_INTERVAL_MS: usize = 30;
 const STREAM_BUFFER_BYTES: usize = 256 * 1024;
+/// mihomo compat: metacubex/http http2 `transportDefaultStreamFlow`, the
+/// stream window Go's HTTP/2 transport announces in SETTINGS when
+/// `max-receive-buffer-per-stream` is 0.
+const H2_DEFAULT_STREAM_WINDOW: u32 = 4 << 20;
+/// mihomo compat: metacubex/http http2 `transportDefaultConnFlow`, which Go
+/// grants the connection on top of its initial 65,535-byte window.
+const H2_CONNECTION_WINDOW: u32 = (1 << 30) + 65_535;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -122,6 +129,7 @@ pub struct XHttpConfig {
     uplink_chunk_size: NumberRange,
     max_post_bytes: NumberRange,
     post_interval_ms: NumberRange,
+    h2_stream_window: u32,
 }
 
 impl XHttpConfig {
@@ -266,6 +274,22 @@ impl XHttpConfig {
             .clone()
             .unwrap_or_else(|| default_meta_key(seq_placement, "X-Seq", "x_seq"));
 
+        // mihomo compat: adapter/outbound/vless.go NewVless — 0 keeps the
+        // HTTP/2 library default.
+        let h2_stream_window = match opts.max_receive_buffer_per_stream.as_deref() {
+            Some(value) => value.parse::<i64>().with_context(|| {
+                format!("VLESS XHTTP: invalid max-receive-buffer-per-stream: {value}")
+            })?,
+            None => 0,
+        };
+        let h2_stream_window = match u32::try_from(h2_stream_window) {
+            Ok(0) => H2_DEFAULT_STREAM_WINDOW,
+            Ok(window) if window <= i32::MAX as u32 => window,
+            _ => {
+                bail!("xhttp max-receive-buffer-per-stream must be between 0 and 2147483647 bytes")
+            }
+        };
+
         Ok(Self {
             host: opts
                 .host
@@ -300,6 +324,7 @@ impl XHttpConfig {
             uplink_chunk_size,
             max_post_bytes,
             post_interval_ms,
+            h2_stream_window,
         })
     }
 
@@ -500,7 +525,15 @@ pub async fn connect_h2<S>(stream: S, config: XHttpConfig) -> Result<DuplexStrea
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut sender, connection) = h2::client::handshake(stream)
+    // h2 charges each unread DATA frame under 256 bytes against a budget and
+    // closes the connection (ENHANCE_YOUR_CALM) once it runs out. Its default,
+    // half the connection window, would let tiny frames pin hundreds of MiB
+    // here; Go buffers at most the stream window, so that is the budget.
+    let (mut sender, connection) = h2::client::Builder::new()
+        .initial_window_size(config.h2_stream_window)
+        .initial_connection_window_size(H2_CONNECTION_WINDOW)
+        .data_frame_budget(config.h2_stream_window as usize)
+        .handshake(stream)
         .await
         .context("XHTTP HTTP/2 handshake failed")?;
     tokio::spawn(async move {
@@ -936,14 +969,21 @@ struct ChromeHeaders {
     ua_ch: String,
 }
 
+/// mihomo compat: transport/xhttp/browser.go ChromeVersion — Chrome 144 was
+/// released 2026-01-13 and a major follows every 35 days; `lag_days` holds
+/// the version back. A clock set before that date still yields 144.
+fn chrome_version(current_days: i64, lag_days: i64) -> i32 {
+    let start = Utc.with_ymd_and_hms(2026, 1, 13, 0, 0, 0).unwrap();
+    let start_days = start.timestamp() / 86_400;
+    let version = 144 + ((current_days - start_days - 35 - lag_days) / 35) as i32;
+    version.max(144)
+}
+
 static DEFAULT_CHROME_HEADERS: Lazy<ChromeHeaders> = Lazy::new(|| {
     // Port of mihomo transport/xhttp/browser.go. The version is anchored to
     // Chrome's release cadence and randomized once per process.
-    let start = Utc.with_ymd_and_hms(2026, 1, 13, 0, 0, 0).unwrap();
-    let current_days = Utc::now().timestamp() / 86_400;
-    let start_days = start.timestamp() / 86_400;
-    let deviation = (rand::thread_rng().gen::<f64>().powi(2) * 105.0).floor() as i64;
-    let version = 144 + ((current_days - start_days - 35 - deviation) / 35) as i32;
+    let lag_days = (rand::thread_rng().gen::<f64>().powi(2) * 105.0).floor() as i64;
+    let version = chrome_version(Utc::now().timestamp() / 86_400, lag_days);
     let ua = format!(
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{version}.0.0.0 Safari/537.36"
     );
@@ -1035,6 +1075,48 @@ mod tests {
         }
     }
 
+    /// mihomo compat: browser.go ChromeVersion — a clock set before Chrome
+    /// 144's release yields 144, not an older or negative version.
+    #[test]
+    fn chrome_version_never_drops_below_144() {
+        let day = |y, m, d| Utc.with_ymd_and_hms(y, m, d, 0, 0, 0).unwrap().timestamp() / 86_400;
+        assert_eq!(chrome_version(day(2026, 12, 18), 0), 152);
+        assert_eq!(chrome_version(day(2026, 12, 18), 104), 149);
+        assert_eq!(chrome_version(day(2026, 1, 13), 104), 144);
+        assert_eq!(chrome_version(0, 0), 144);
+    }
+
+    /// An XHTTP config whose only option is `max-receive-buffer-per-stream`.
+    fn receive_window_config(value: Option<&str>) -> Result<XHttpConfig> {
+        XHttpConfig::from_options(
+            Some(&XHttpOpts {
+                max_receive_buffer_per_stream: value.map(str::to_string),
+                ..XHttpOpts::default()
+            }),
+            "proxy.example.com",
+            false,
+        )
+    }
+
+    /// mihomo compat: vless.go NewVless — `max-receive-buffer-per-stream`
+    /// is 0 (Go's default window) to 2147483647 bytes.
+    #[test]
+    fn receive_window_option_is_validated_like_mihomo() {
+        let window =
+            |value: &str| receive_window_config(Some(value)).map(|config| config.h2_stream_window);
+        assert_eq!(generic_config().h2_stream_window, 4 << 20);
+        assert_eq!(window("0").unwrap(), 4 << 20);
+        assert_eq!(window("8388608").unwrap(), 8 << 20);
+        assert_eq!(window("2147483647").unwrap(), i32::MAX as u32);
+        for invalid in ["-1", "2147483648"] {
+            assert_eq!(
+                window(invalid).unwrap_err().to_string(),
+                "xhttp max-receive-buffer-per-stream must be between 0 and 2147483647 bytes"
+            );
+        }
+        assert!(window("8MiB").is_err());
+    }
+
     #[tokio::test]
     async fn packet_up_round_trip_over_h2() {
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -1114,5 +1196,98 @@ mod tests {
             .expect("XHTTP download timed out")
             .unwrap();
         assert_eq!(&response, b"\x00\x00reply");
+    }
+
+    /// One raw HTTP/2 frame: type, stream ID, payload.
+    async fn read_frame(io: &mut DuplexStream) -> (u8, u32, Vec<u8>) {
+        let mut header = [0u8; 9];
+        io.read_exact(&mut header).await.unwrap();
+        let len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+        let mut payload = vec![0u8; len];
+        io.read_exact(&mut payload).await.unwrap();
+        let stream_id = u32::from_be_bytes([header[5], header[6], header[7], header[8]]);
+        (header[3], stream_id & 0x7fff_ffff, payload)
+    }
+
+    /// mihomo compat: transport/xhttp/window_test.go reads the client
+    /// SETTINGS off the wire: INITIAL_WINDOW_SIZE is the configured window,
+    /// Go's 4 MiB when unset; Go then grants the connection 1 GiB more.
+    #[tokio::test]
+    async fn h2_client_announces_go_receive_windows() {
+        for (configured, stream_window) in [(None, 4u32 << 20), (Some("16777216"), 16 << 20)] {
+            let config = receive_window_config(configured).unwrap();
+            let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+            let client = tokio::spawn(connect_h2(client_io, config));
+
+            let mut preface = [0u8; 24];
+            timeout(Duration::from_secs(2), server_io.read_exact(&mut preface))
+                .await
+                .expect("client preface timed out")
+                .unwrap();
+            assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+
+            let (kind, stream_id, settings) = read_frame(&mut server_io).await;
+            assert_eq!((kind, stream_id), (0x4, 0), "first frame must be SETTINGS");
+            let initial_window = settings
+                .chunks(6)
+                .find(|setting| setting[..2] == [0, 4])
+                .map(|setting| u32::from_be_bytes(setting[2..].try_into().unwrap()));
+            assert_eq!(initial_window, Some(stream_window), "{configured:?}");
+
+            let increment = timeout(Duration::from_secs(2), async {
+                loop {
+                    let (kind, stream_id, payload) = read_frame(&mut server_io).await;
+                    if (kind, stream_id) == (0x8, 0) {
+                        break u32::from_be_bytes(payload[..4].try_into().unwrap());
+                    }
+                }
+            })
+            .await
+            .expect("connection WINDOW_UPDATE timed out");
+            assert_eq!(increment, 1 << 30);
+            client.abort();
+        }
+    }
+
+    /// A server that floods tiny DATA frames at a reader that has stopped
+    /// gets ENHANCE_YOUR_CALM once their overhead passes the stream window,
+    /// well before the 4 MiB window itself would stop it.
+    #[tokio::test]
+    async fn unread_tiny_frames_are_bounded_by_the_stream_window() {
+        let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+        let server = tokio::spawn(async move {
+            let mut connection = h2::server::handshake(server_io).await.unwrap();
+            let (_, mut respond) = connection.accept().await.unwrap().unwrap();
+            let closed = tokio::spawn(async move {
+                while let Some(result) = connection.accept().await {
+                    if let Err(error) = result {
+                        return error.reason();
+                    }
+                }
+                None
+            });
+            let mut download = respond
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            // 2.5 MiB of 64-byte frames. Past the 256 KiB the relay buffer
+            // takes, each unread frame is charged 192 bytes: the budget runs
+            // out after about 22,000 of them.
+            for _ in 0..40_000 {
+                if download
+                    .send_data(Bytes::from_static(&[0; 64]), false)
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            closed.await.unwrap()
+        });
+
+        let _unread = connect_h2(client_io, generic_config()).await.unwrap();
+        let reason = timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the client kept buffering tiny frames")
+            .unwrap();
+        assert_eq!(reason, Some(h2::Reason::ENHANCE_YOUR_CALM));
     }
 }

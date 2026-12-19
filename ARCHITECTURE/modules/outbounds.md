@@ -88,4 +88,7 @@ Anytls UDP is explicitly unsupported. VLESS XUDP/packet-addr and Vision
 framing are not implemented, despite parsed fields/flow addons. User-defined
 direct does not consume every BasicOption. Reality option validation occurs at
 first dial, after TCP, rather than upstream load time. Per-protocol parsed but
-unused options require source inspection before claiming parity.
+unused options require source inspection before claiming parity. Adapter load
+errors lose their cause: `src/proxy/mod.rs` reports `proxy {idx}: {e}` with only
+anyhow's outermost context. An invalid XHTTP option therefore surfaces as
+`VLESS XHTTP: invalid configuration`, not mihomo's specific error.

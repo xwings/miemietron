@@ -135,20 +135,25 @@ impl Preset {
     }
 }
 
-/// mihomo compat: `randomFingerprint` is drawn once per process, weighted
-/// chrome 6, safari 3, ios 2, firefox 1.
+/// mihomo compat: `randomFingerprint` is drawn once per process.
 fn random_preset() -> Preset {
     static PICK: OnceLock<Preset> = OnceLock::new();
     *PICK.get_or_init(|| {
-        let preset = match OsRng.gen_range(0..12u8) {
-            0..=5 => Preset::Chrome133,
-            6..=8 => Preset::Safari26_3,
-            9..=10 => Preset::Ios14,
-            _ => Preset::Firefox148,
-        };
-        debug!("initial random HelloID:{}", preset.client());
+        let (name, preset) = weighted_preset(OsRng.gen_range(0..10u8));
+        debug!("initial random HelloID:{name}");
         preset
     })
+}
+
+/// The fingerprint name and preset a draw in `0..10` picks:
+/// `randomFingerprint`'s weights are chrome 6, safari 3, firefox 1; `ios` is
+/// only used when named.
+fn weighted_preset(draw: u8) -> (&'static str, Preset) {
+    match draw {
+        0..=5 => ("chrome", Preset::Chrome133),
+        6..=8 => ("safari", Preset::Safari26_3),
+        _ => ("firefox", Preset::Firefox148),
+    }
 }
 
 /// One entry of a key_share extension.
@@ -925,13 +930,26 @@ pub(super) mod tests {
         ] {
             assert_eq!(Preset::from_name(Some(name)), Some(preset), "{name}");
         }
-        // `random` settles on one of four presets for the process lifetime.
+        // `random` settles on one of three presets for the process lifetime,
+        // weighted chrome 6, safari 3, firefox 1.
         let random = Preset::from_name(Some("random")).unwrap();
         assert!(matches!(
             random,
-            Preset::Chrome133 | Preset::Safari26_3 | Preset::Ios14 | Preset::Firefox148
+            Preset::Chrome133 | Preset::Safari26_3 | Preset::Firefox148
         ));
         assert_eq!(Preset::from_name(Some("random")), Some(random));
+        let draws: Vec<(&str, Preset)> = (0..10).map(weighted_preset).collect();
+        for (name, weight) in [("chrome", 6), ("safari", 3), ("firefox", 1)] {
+            let picks: Vec<Preset> = draws
+                .iter()
+                .filter(|(drawn, _)| *drawn == name)
+                .map(|&(_, preset)| preset)
+                .collect();
+            assert_eq!(picks.len(), weight, "{name}");
+            // The draw is looked up like any named fingerprint.
+            let named = Preset::from_name(Some(name));
+            assert!(picks.iter().all(|&preset| Some(preset) == named), "{name}");
+        }
         // No uTLS: absent, empty, `none`, and anything GetFingerprint rejects.
         for name in [None, Some(""), Some("none"), Some("Chrome"), Some("opera")] {
             assert_eq!(Preset::from_name(name), None, "{name:?}");

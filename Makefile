@@ -2,7 +2,7 @@
 #
 # Cargo is the real build system — this Makefile just wraps the musl
 # cross-compilation invocations so release artifacts are reproducible
-# without remembering flags. Target CPU tuning lives in .cargo/config.toml.
+# without remembering flags. Per-target rustflags live in .cargo/config.toml.
 
 BIN       := miemietron
 X86_TGT   := x86_64-unknown-linux-musl

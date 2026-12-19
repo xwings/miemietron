@@ -39,8 +39,8 @@ jobs:
             | tar xz -C /usr/local/bin cross
 
       - name: Build release binary
-        env:
-          RUSTFLAGS: "-C target-feature=+crt-static"
+        # No RUSTFLAGS: it would make Cargo drop .cargo/config.toml's rustflags.
+        # musl targets link statically by default; the next step checks it.
         run: cross build --release --target ${{ matrix.target }}
 
       - name: Verify static linking

@@ -58,7 +58,7 @@ hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 
 # HTTP/2 & gRPC transport
-h2 = "0.4"
+h2 = "0.4.21"
 http = "1"
 # HPACK decoding for HTTP/2 cleartext sniffing (h2 keeps its decoder private).
 loona-hpack = "0.4.3"

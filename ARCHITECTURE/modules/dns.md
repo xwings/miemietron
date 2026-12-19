@@ -42,7 +42,9 @@ their code and are cached for their SOA's TTL. Truncated UDP replies retry over 
 `resolve_real_ip` does not populate ip→host: rule-only lookups of shared CDN
 addresses must not rewrite unrelated hosts. ip→host is an LRU of 4096 entries
 without expiry, written for every real address served to a client (cache hits
-too), never for fake IPs. Reverse lookup consults the FakeIP pool first.
+too), never for fake IPs. In fake-ip mode `fake-ip-disable-mapping` stops it
+for resolver answers; hosts answers still map. Reverse lookup consults the
+FakeIP pool first.
 `resolve_proxy_server` asks the main resolver (`nameserver-policy`, `nameserver`,
 `fallback`); with `proxy-server-nameserver` set, only it and its policy, without
 fall-through. Hosts come first, `default-nameserver` is never asked, and answers
@@ -103,3 +105,6 @@ entries. DoH/DoT hostname bootstrap uses OS DNS. Rule filter mode and
 QUIC/h3/dhcp/rcode upstreams, DoH serving and full EDNS subnet are unsupported.
 Missing rule-set filters log and remain inert. Group health-check tasks keep
 the resolver they were spawned with across reloads (`spawn_health_checks`).
+Omitted keys do not take mihomo's `DefaultRawConfig` DNS defaults (redir-host
+mode, 198.18.0.1/16, DoH/DoT nameservers, the msftncsi/msftconnecttest
+fake-ip-filter); `fake-ip-ttl` is parsed but FakeIP answers always carry TTL 1.

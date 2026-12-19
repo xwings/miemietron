@@ -26,7 +26,8 @@ hello it did not build.
 `from_opts` parses a raw URL-safe unpadded base64 X25519 key of 32 bytes and at
 most 8 hex short-ID bytes, zero-padded, with mihomo's error texts. The preset
 comes from `client-fingerprint` exactly as `GetFingerprint` maps it: names are
-case-sensitive, `random` is drawn once per process, and no usable name is the
+case-sensitive, `random` is drawn once per process (chrome 6, safari 3,
+firefox 1 since v1.19.35, which dropped ios), and no usable name is the
 dial error `REALITY is based on uTLS, please set a client-fingerprint`. ALPN is
 the preset's; neither the transport nor `alpn` changes it.
 

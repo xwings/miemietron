@@ -49,7 +49,9 @@ fragments and cap CRYPTO to 64 KiB. Application traffic is not decrypted.
 UDP collection stops after three seconds or 64 packets/256 KiB plus the final
 datagram; malformed/non-QUIC falls back promptly. Replay original datagrams and
 boundaries unchanged. UDP does not use TCP failure cache. TCP skips after six
-failures for 600 seconds; force-domain bypasses that cache.
+failures for 600 seconds; force-domain bypasses that cache. A connection
+closed or reset before its first byte is not a failure; a peek timeout or bad
+payload is.
 
 ## Dependencies and Boundaries
 

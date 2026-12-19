@@ -1,8 +1,16 @@
-# Target-specific optimizations for supported platforms.
-# Only ARMv8 64-bit (MediaTek Filogic / Cortex-A53) and x86_64.
-
-[target.aarch64-unknown-linux-musl]
-rustflags = ["-C", "target-cpu=cortex-a53"]
-
-[target.x86_64-unknown-linux-musl]
-rustflags = ["-C", "target-cpu=x86-64-v2"]
+# No target-cpu pins: each binary runs on any CPU of its architecture and the
+# crypto code picks hardware instructions at runtime. A target-cpu that enables
+# `aes` (cortex-a53 does) skips that detection, and the binary then crashes
+# with SIGILL on CPUs without the crypto extension (Raspberry Pi 3/4).
+#
+# x86_64 needs nothing here: ring and RustCrypto detect AES-NI, CLMUL and AVX2
+# by default. On aarch64 ring detects AES/PMULL itself, but RustCrypto's AES,
+# GHASH and ChaCha20 only build their hardware backends behind these cfgs:
+# - aes_armv8, polyval_armv8: AES and PMULL, chosen at runtime from the
+#   kernel's HWCAP, so CPUs without the crypto extension keep the software path;
+# - chacha20_force_neon: NEON, which every aarch64 Linux CPU has.
+#
+# Cargo ignores this file's rustflags whenever RUSTFLAGS or
+# CARGO_ENCODED_RUSTFLAGS is set, so builds must set neither.
+[target.'cfg(target_arch = "aarch64")']
+rustflags = ["--cfg", "aes_armv8", "--cfg", "polyval_armv8", "--cfg", "chacha20_force_neon"]

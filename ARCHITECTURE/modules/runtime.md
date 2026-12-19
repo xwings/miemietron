@@ -56,8 +56,11 @@ file/stdin/base64 and the OpenClash version shape `Mihomo Meta <version>`.
 Windows named-pipe controller is accepted as a no-op; Linux is the build target.
 
 Release profile is size-optimized (`opt-level="z"`, LTO, one codegen unit,
-stripped, panic abort, overflow checks disabled). x86_64 musl CPU baseline is
-x86-64-v2 and aarch64 is cortex-a53 (`.cargo/config.toml`).
+stripped, panic abort, overflow checks disabled). Builds set no `target-cpu`:
+crypto selects AES-NI/CLMUL/AVX2 or AES/PMULL at runtime. aarch64 RustCrypto
+needs the `--cfg` rustflags in `.cargo/config.toml` for that. Cargo ignores them
+whenever `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` is set, so CI, `Cross.toml`
+and the Makefile leave both unset.
 
 ## Dependencies and Boundaries
 
@@ -93,3 +96,9 @@ not mihomo bbolt, so existing core caches are incompatible (`store.rs`). NTP
 answers are validated (mode, echoed nonce, sane timestamps) where sing accepts
 any 48 bytes. Go-flag-normalizer unit coverage is absent. Privileged
 OpenWrt/TUN behavior needs separate integration evidence.
+
+Nothing enforces the aarch64 crypto cfgs. A build with `RUSTFLAGS` set silently
+falls back to software AES/GHASH/ChaCha20; a `compile_error!` on
+`all(target_arch = "aarch64", not(aes_armv8))` would make it fail loudly. CI
+tests run only on x86_64, so the aarch64 hardware backends are untested there;
+`cross test --target aarch64-unknown-linux-musl` would cover them.

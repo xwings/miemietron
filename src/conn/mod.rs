@@ -740,6 +740,17 @@ fn sniff_tcp(
     sniffer::sniff_domain_ex(data)
 }
 
+/// mihomo compat: the read errors shouldCacheSniffFailure treats as a closed
+/// connection — sing `E.IsClosed` (EPIPE, ECONNRESET, ENOTCONN, closed) and
+/// `io.ErrUnexpectedEOF`; a plain EOF is a zero-byte read here.
+fn is_closed_error(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(
+        error.kind(),
+        UnexpectedEof | BrokenPipe | ConnectionReset | NotConnected
+    )
+}
+
 /// Maximum number of bytes to peek for sniffing (TLS ClientHello / HTTP headers).
 const SNIFF_PEEK_SIZE: usize = 1024;
 
@@ -1231,19 +1242,28 @@ impl ConnectionManager {
                 AsyncReadExt::read(&mut *stream, &mut tmp),
             )
             .await;
-            let mut verdict = match first {
-                Ok(Ok(0)) => sniffer::SniffAttempt::Fail,
-                Ok(Ok(n)) => {
+            // mihomo compat: dispatcher.go shouldCacheSniffFailure — a
+            // connection closed or reset before its first byte (e.g. a
+            // speculative pre-connect) is no evidence that the destination
+            // is unsniffable, so that failure stays out of the skip list.
+            // sniffDomain logs every failed first read the same way.
+            let (mut verdict, cache_failure) = match first {
+                Ok(Ok(n)) if n > 0 => {
                     peek_buf.extend_from_slice(&tmp[..n]);
-                    sniff_tcp(&peek_buf, sniff_cfg.unwrap(), dst.port())
+                    (sniff_tcp(&peek_buf, sniff_cfg.unwrap(), dst.port()), true)
                 }
-                Ok(Err(e)) => {
-                    debug!("Sniff peek read failed: {}", e);
-                    sniffer::SniffAttempt::Fail
-                }
-                Err(_) => {
-                    debug!("[Sniffer] [{}] the data length not enough", dst.ip());
-                    sniffer::SniffAttempt::Fail
+                failed => {
+                    let (error, cache_failure) = match failed {
+                        Ok(Err(e)) => (e.to_string(), !is_closed_error(&e)),
+                        Ok(Ok(_)) => ("EOF".to_string(), false),
+                        Err(_) => ("i/o timeout".to_string(), true),
+                    };
+                    debug!(
+                        "[Sniffer] [{}] the data length not enough, error: {}",
+                        dst.ip(),
+                        error
+                    );
+                    (sniffer::SniffAttempt::Fail, cache_failure)
                 }
             };
 
@@ -1313,7 +1333,7 @@ impl ConnectionManager {
                     }
                 }
                 _ => {
-                    if !force_sniffer {
+                    if !force_sniffer && cache_failure {
                         sniff_cache.record_failure(dst);
                     }
                     debug!(
@@ -1734,6 +1754,78 @@ mod tests {
         // A member that no longer exists leaves the group as it was.
         proxies.apply_saved_selections(&recorded(&[("Pick", "removed")], false));
         assert_eq!(pick.now(), "b");
+    }
+
+    /// Sniff one connection from 127.0.0.1:40000 to `dst`.
+    async fn sniff_once<S>(manager: &ConnectionManager, dst: &str, stream: &mut S)
+    where
+        S: tokio::io::AsyncRead + Unpin,
+    {
+        let (config, dns) = (manager.app.config(), manager.app.dns_resolver());
+        let (src, dst) = ("127.0.0.1:40000".parse().unwrap(), dst.parse().unwrap());
+        manager
+            .sniff_and_override(src, dst, stream, &config, &dns, None)
+            .await;
+    }
+
+    /// mihomo compat: dispatcher.go shouldCacheSniffFailure
+    /// (TestDispatcherSkipList) — a connection closed or reset before its
+    /// first byte leaves the skip list alone; an unrecognized payload, or a
+    /// truncated one followed by EOF, counts toward it.
+    #[tokio::test]
+    async fn sniff_failures_without_data_do_not_poison_the_skip_list() {
+        use std::io::ErrorKind::*;
+        let manager =
+            test_support::manager("sniffer: {enable: true, sniff: {TLS: {ports: [443]}}}\n").await;
+        let skipped = |dst: &str| manager.app.sniff_cache.should_skip(dst.parse().unwrap());
+        let (ssh, partial_tls) = (b"SSH-2.0-OpenSSH_9.0\r\n", [0x16, 0x03, 0x01]);
+
+        for _ in 0..8 {
+            sniff_once(&manager, "192.0.2.1:443", &mut &b""[..]).await;
+            for kind in [UnexpectedEof, BrokenPipe, ConnectionReset, NotConnected] {
+                let mut reset = tokio_test::io::Builder::new()
+                    .read_error(kind.into())
+                    .build();
+                sniff_once(&manager, "192.0.2.1:443", &mut reset).await;
+            }
+        }
+        assert!(!skipped("192.0.2.1:443"));
+
+        for _ in 0..6 {
+            sniff_once(&manager, "192.0.2.2:443", &mut &ssh[..]).await;
+        }
+        assert!(skipped("192.0.2.2:443"));
+
+        // Five failures plus a zero-byte EOF stay below the threshold.
+        for _ in 0..5 {
+            sniff_once(&manager, "192.0.2.3:443", &mut &partial_tls[..]).await;
+        }
+        sniff_once(&manager, "192.0.2.3:443", &mut &b""[..]).await;
+        assert!(!skipped("192.0.2.3:443"));
+        sniff_once(&manager, "192.0.2.3:443", &mut &partial_tls[..]).await;
+        assert!(skipped("192.0.2.3:443"));
+    }
+
+    /// mihomo compat: dispatcher_test.go "caches an initial read failure
+    /// once" — a first read that times out (a silent, server-first client)
+    /// or fails without the connection closing counts toward the skip list.
+    #[tokio::test(start_paused = true)]
+    async fn silent_or_failed_first_reads_count_toward_the_skip_list() {
+        let manager =
+            test_support::manager("sniffer: {enable: true, sniff: {TLS: {ports: [443]}}}\n").await;
+        let skipped = |dst: &str| manager.app.sniff_cache.should_skip(dst.parse().unwrap());
+
+        for _ in 0..6 {
+            // The client end stays open, so the read waits out the deadline.
+            let (mut silent, _client) = tokio::io::duplex(64);
+            sniff_once(&manager, "192.0.2.4:443", &mut silent).await;
+            let mut failed = tokio_test::io::Builder::new()
+                .read_error(std::io::ErrorKind::Other.into())
+                .build();
+            sniff_once(&manager, "192.0.2.5:443", &mut failed).await;
+        }
+        assert!(skipped("192.0.2.4:443"));
+        assert!(skipped("192.0.2.5:443"));
     }
 
     /// mihomo compat: tunnel.go logMetadataErr.

@@ -37,6 +37,8 @@ pub struct DnsConfig {
     pub fake_ip_filter: Vec<String>,
     #[serde(default = "default_filter_mode")]
     pub fake_ip_filter_mode: String,
+    #[serde(default)]
+    pub fake_ip_disable_mapping: bool,
 
     // Servers
     #[serde(default = "default_nameservers")]
@@ -112,6 +114,7 @@ impl Default for DnsConfig {
             fake_ip_ttl: default_fake_ip_ttl(),
             fake_ip_filter: vec![],
             fake_ip_filter_mode: default_filter_mode(),
+            fake_ip_disable_mapping: false,
             default_nameserver: default_nameservers(),
             nameserver: vec![],
             fallback: vec![],
@@ -185,6 +188,7 @@ mod tests {
         assert_eq!(config.fake_ip_ttl, 3600);
         assert!(config.fake_ip_filter.is_empty());
         assert_eq!(config.fake_ip_filter_mode, "blacklist");
+        assert!(!config.fake_ip_disable_mapping);
         assert_eq!(
             config.default_nameserver,
             vec!["114.114.114.114".to_string(), "8.8.8.8".to_string()]
@@ -217,6 +221,7 @@ fake-ip-filter:
   - "*.lan"
   - "dns.msftncsi.com"
 fake-ip-filter-mode: whitelist
+fake-ip-disable-mapping: true
 default-nameserver:
   - "1.1.1.1"
 nameserver:
@@ -255,6 +260,7 @@ cache-max-size: 1000
         assert_eq!(config.fake_ip_ttl, 7200);
         assert_eq!(config.fake_ip_filter, vec!["*.lan", "dns.msftncsi.com"]);
         assert_eq!(config.fake_ip_filter_mode, "whitelist");
+        assert!(config.fake_ip_disable_mapping);
         assert_eq!(config.default_nameserver, vec!["1.1.1.1"]);
         assert_eq!(config.nameserver.len(), 2);
         assert_eq!(config.fallback.len(), 1);

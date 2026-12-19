@@ -9,7 +9,7 @@ Read when: changing src/transport/, socket options, TLS verification, Reality, b
 
 ## Responsibility and Status
 
-Owns protocol-independent TCP/security/wrapper composition. Status: `in progress` toward full parity; implemented for TCP, TLS, WS, gRPC, H2, H2-XHTTP and Reality. Reality sends
+Owns protocol-independent TCP/security/wrapper composition. Status: `in progress` toward full parity; implemented for TCP, TLS, WS, gRPC (not interoperable with Xray; see Known Gaps), H2, H2-XHTTP and Reality. Reality sends
 mihomo's uTLS ClientHellos; plain TLS does not. Protocol interoperation needs the targeted checks below.
 
 ## Code Map
@@ -85,3 +85,15 @@ than uTLS wire presets, and Edge/360/QQ and the historical preset names are
 unrecognized there. Reality lacks only uTLS `randomized`. QUIC/h3 transport is
 out of scope. XHTTP restrictions are documented in its topic.
 Do not claim XTLS-Vision from this layer; VLESS currently lacks its framing.
+`connect_grpc` waits for response headers before it returns the stream.
+mihomo's gun client starts the request in the background (`go conn.Init()`)
+and waits only on the first read. A grpc-go server such as Xray's sends
+headers only after the client's first message, so the dial deadlocks until
+the dial timeout. On 2026-12-18, VLESS+gRPC+TLS against Xray 26.11.9 timed
+out with h2 0.4.13 and 0.4.21 alike. gRPC and H2 keep h2's default budget for
+unread DATA frames under 256 bytes. That budget is half their 64 KiB window.
+A stalled reader behind a few hundred unread frames under 171 bytes (129
+one-byte frames) therefore has its connection closed with ENHANCE_YOUR_CALM,
+where Go would apply backpressure. Raising the budget to let the whole window
+wait unread would restore Go's behaviour. It would also restore the roughly
+16 MiB-per-connection worst case that h2 before 0.4.16 allowed.
