@@ -1443,7 +1443,7 @@ dependencies = [
 
 [[package]]
 name = "miemietron"
-version = "0.2.22"
+version = "0.2.31-dev"
 dependencies = [
  "aes",
  "aes-gcm",
