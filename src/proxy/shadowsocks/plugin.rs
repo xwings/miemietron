@@ -6,9 +6,17 @@
 use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{ready, Context, Poll};
+use std::time::UNIX_EPOCH;
 
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use base64::Engine;
+use rand::Rng;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader, ReadBuf};
+
+use super::stream::poll_drain;
+use crate::proxy::ProxyStream;
+use crate::transport::tls::{wrap_tls, TlsOptions};
+use crate::transport::ws::{wrap_ws, WsOptions};
 
 /// Parsed plugin options extracted from the config `plugin-opts` map. An
 /// option that is not set is `None` (or `false`): each plugin has defaults
@@ -19,8 +27,11 @@ pub struct PluginOpts {
     pub host: Option<String>,
     pub path: Option<String>,
     pub tls: bool,
+    pub skip_cert_verify: bool,
+    pub fingerprint: Option<String>,
     pub mux: Option<bool>,
     pub v2ray_http_upgrade: bool,
+    pub v2ray_http_upgrade_fast_open: bool,
 }
 
 impl PluginOpts {
@@ -35,6 +46,8 @@ impl PluginOpts {
         let get_bool = |key: &str| -> Option<bool> {
             map.get(key).map(|v| match v {
                 serde_yaml::Value::Bool(b) => *b,
+                // mihomo compat: structure.go decodeBool.
+                serde_yaml::Value::Number(n) => n.as_i64() != Some(0),
                 serde_yaml::Value::String(s) => s == "true" || s == "1",
                 _ => false,
             })
@@ -44,459 +57,301 @@ impl PluginOpts {
             host: get_str("host"),
             path: get_str("path"),
             tls: get_bool("tls").unwrap_or(false),
+            skip_cert_verify: get_bool("skip-cert-verify").unwrap_or(false),
+            fingerprint: get_str("fingerprint"),
             mux: get_bool("mux"),
             v2ray_http_upgrade: get_bool("v2ray-http-upgrade").unwrap_or(false),
+            v2ray_http_upgrade_fast_open: get_bool("v2ray-http-upgrade-fast-open").unwrap_or(false),
         }
     }
 }
 
-/// Wraps a stream with simple-obfs HTTP or TLS obfuscation.
+/// The most that is written to an [`ObfsStream`] in one piece (`chunkSize`).
+const CHUNK_SIZE: usize = 16 * 1024;
+/// A record's type, version and length.
+const RECORD_HEADER: usize = 5;
+/// The server's first payload comes after a ServerHello of 96 bytes, a
+/// ChangeCipherSpec of 6 and the header of a record.
+const SERVER_GREETING: usize = 96 + 6 + RECORD_HEADER;
+/// Where the header of an HTTP response ends.
+const HEADER_END: &[u8] = b"\r\n\r\n";
+
+/// A stream that simple-obfs makes look like an HTTP upgrade, or like a TLS
+/// session whose ClientHello carries the first payload as a session ticket.
 ///
-/// - **HTTP mode**: First write prepends a fake HTTP request header; first
-///   read skips the HTTP response header.
-/// - **TLS mode**: First write prepends a fake TLS ClientHello; subsequent
-///   writes are framed as TLS Application Data records.  Reads strip the
-///   TLS record framing.
+/// mihomo compat: transport/simple-obfs/http.go, tls.go.
 pub struct ObfsStream<T> {
-    inner: T,
-    mode: ObfsMode,
-    write_state: ObfsWriteState,
-    read_state: ObfsReadState,
+    inner: BufReader<T>,
     host: String,
+    is_tls: bool,
+    /// Whether the request or ClientHello is still to be sent.
+    is_new: bool,
+    /// What the connection did not take yet of the last write.
+    pending: Vec<u8>,
+    pending_pos: usize,
+    incoming: Incoming,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ObfsMode {
-    Http,
-    Tls,
+/// What comes next from the server.
+enum Incoming {
+    /// The header of the HTTP response, of whose [`HEADER_END`] so many bytes
+    /// were there.
+    Response(usize),
+    /// So many bytes until the next payload, its length last.
+    Header { left: usize, length: u16 },
+    /// So many bytes of a payload.
+    Payload(usize),
+    /// The payload, to the end.
+    Plain,
 }
 
-enum ObfsWriteState {
-    /// First write: need to prepend obfuscation header.
-    NeedHeader,
-    /// Flushing buffered header + data.
-    Flushing { buf: Vec<u8>, pos: usize },
-    /// Header sent, subsequent writes go through framing (TLS mode) or direct.
-    Streaming,
-}
+impl<T: AsyncRead + AsyncWrite + Unpin> ObfsStream<T> {
+    /// In the disguise of an HTTP upgrade. `port` is the server's.
+    pub fn new_http(inner: T, host: &str, port: u16) -> Self {
+        let host = match port {
+            80 => host.to_string(),
+            _ => format!("{host}:{port}"),
+        };
+        Self::new(inner, host, false, Incoming::Response(0))
+    }
 
-enum ObfsReadState {
-    /// HTTP mode: need to read and skip the HTTP response header (\r\n\r\n).
-    HttpSkipHeader { header_buf: Vec<u8> },
-    /// Buffered leftover data after stripping the header.
-    Buffered { buf: Vec<u8>, pos: usize },
-    /// Direct passthrough.
-    Streaming,
-    /// TLS mode: reading a TLS record header (5 bytes).
-    TlsRecordHeader { hdr: Vec<u8> },
-    /// TLS mode: reading record payload of known length.
-    TlsRecordPayload { payload: Vec<u8>, remaining: usize },
-}
+    /// In the disguise of a TLS session.
+    pub fn new_tls(inner: T, host: &str) -> Self {
+        let greeting = Incoming::Header {
+            left: SERVER_GREETING,
+            length: 0,
+        };
+        Self::new(inner, host.to_string(), true, greeting)
+    }
 
-impl<T> ObfsStream<T> {
-    /// Create a new simple-obfs HTTP stream.
-    pub fn new_http(inner: T, host: String) -> Self {
+    fn new(inner: T, host: String, is_tls: bool, incoming: Incoming) -> Self {
         Self {
-            inner,
-            mode: ObfsMode::Http,
-            write_state: ObfsWriteState::NeedHeader,
-            read_state: ObfsReadState::HttpSkipHeader {
-                header_buf: Vec::new(),
-            },
+            inner: BufReader::new(inner),
             host,
+            is_tls,
+            is_new: true,
+            pending: Vec::new(),
+            pending_pos: 0,
+            incoming,
         }
     }
 
-    /// Create a new simple-obfs TLS stream.
-    pub fn new_tls(inner: T, host: String) -> Self {
-        Self {
-            inner,
-            mode: ObfsMode::Tls,
-            write_state: ObfsWriteState::NeedHeader,
-            read_state: ObfsReadState::TlsRecordHeader { hdr: Vec::new() },
-            host,
-        }
+    fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let inner = Pin::new(&mut self.inner);
+        poll_drain(inner, cx, &self.pending, &mut self.pending_pos)
     }
 }
 
-/// Build a fake HTTP request header for simple-obfs HTTP mode.
-fn build_http_request(host: &str, payload: &[u8]) -> Vec<u8> {
+/// The request of an HTTP upgrade with a payload for its body.
+fn upgrade_request(host: &str, payload: &[u8]) -> Vec<u8> {
+    let mut rng = rand::thread_rng();
+    let key = base64::engine::general_purpose::URL_SAFE.encode(rng.gen::<[u8; 16]>());
     let header = format!(
         "GET / HTTP/1.1\r\n\
-         Host: {}\r\n\
-         User-Agent: curl/7.68.0\r\n\
-         Upgrade: websocket\r\n\
-         Connection: Upgrade\r\n\
+         Host: {host}\r\n\
+         User-Agent: curl/7.{}.{}\r\n\
          Content-Length: {}\r\n\
+         Connection: Upgrade\r\n\
+         Sec-Websocket-Key: {key}\r\n\
+         Upgrade: websocket\r\n\
          \r\n",
-        host,
-        payload.len()
+        rng.gen_range(0..54),
+        rng.gen_range(0..2),
+        payload.len(),
     );
-    let mut buf = Vec::with_capacity(header.len() + payload.len());
-    buf.extend_from_slice(header.as_bytes());
-    buf.extend_from_slice(payload);
-    buf
+    [header.as_bytes(), payload].concat()
 }
 
-/// Build a fake TLS ClientHello for simple-obfs TLS mode.
-fn build_tls_client_hello(host: &str) -> Vec<u8> {
-    use rand::RngCore;
-
-    let host_bytes = host.as_bytes();
-    let sni_ext_len = 2 + 2 + 2 + 1 + 2 + host_bytes.len();
-
-    let mut hello = Vec::with_capacity(256);
-
-    // client_version: TLS 1.2
-    hello.extend_from_slice(&[0x03, 0x03]);
-
-    // random: 32 bytes
-    let mut random = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut random);
-    hello.extend_from_slice(&random);
-
-    // session_id: 32 random bytes
-    hello.push(32);
-    let mut session_id = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut session_id);
-    hello.extend_from_slice(&session_id);
-
-    // cipher_suites
-    let suites: &[u8] = &[0xc0, 0x2c, 0xc0, 0x2b, 0xc0, 0x24, 0xc0, 0x23, 0x00, 0xff];
-    hello.extend_from_slice(&(suites.len() as u16).to_be_bytes());
-    hello.extend_from_slice(suites);
-
-    // compression_methods: null
-    hello.push(1);
-    hello.push(0);
-
-    // Extensions: SNI
-    let mut extensions = Vec::new();
-    extensions.extend_from_slice(&[0x00, 0x00]); // SNI type
-    let sni_data_len = sni_ext_len - 4;
-    extensions.extend_from_slice(&(sni_data_len as u16).to_be_bytes());
-    let sni_list_len = sni_data_len - 2;
-    extensions.extend_from_slice(&(sni_list_len as u16).to_be_bytes());
-    extensions.push(0x00); // host_name type
-    extensions.extend_from_slice(&(host_bytes.len() as u16).to_be_bytes());
-    extensions.extend_from_slice(host_bytes);
-
-    hello.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
-    hello.extend_from_slice(&extensions);
-
-    // Wrap in Handshake message (type 1 = ClientHello)
-    let mut handshake = Vec::with_capacity(4 + hello.len());
-    handshake.push(0x01);
-    let hlen = hello.len();
-    handshake.push(((hlen >> 16) & 0xFF) as u8);
-    handshake.push(((hlen >> 8) & 0xFF) as u8);
-    handshake.push((hlen & 0xFF) as u8);
-    handshake.extend_from_slice(&hello);
-
-    // Wrap in TLS record
-    let mut record = Vec::with_capacity(5 + handshake.len());
-    record.push(0x16); // Handshake
-    record.extend_from_slice(&[0x03, 0x01]); // TLS 1.0
-    record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
-    record.extend_from_slice(&handshake);
-
-    record
+/// A record with a ClientHello for `host` that has `payload` for its session
+/// ticket.
+///
+/// mihomo compat: tls.go makeClientHelloMsg — the server counts the bytes
+/// before and after the payload, so every field has to be as long as there.
+fn client_hello(host: &str, payload: &[u8]) -> Vec<u8> {
+    let now = crate::ntp::now().duration_since(UNIX_EPOCH);
+    let seconds = now.unwrap_or_default().as_secs() as u32;
+    let mut rng = rand::thread_rng();
+    let length = |base: usize| ((base + payload.len() + host.len()) as u16).to_be_bytes();
+    let name_length = |base: usize| ((base + host.len()) as u16).to_be_bytes();
+    [
+        // Handshake record, TLS 1.0
+        &[0x16, 0x03, 0x01][..],
+        &length(212),
+        // ClientHello, TLS 1.2
+        &[0x01, 0x00],
+        &length(208),
+        &[0x03, 0x03],
+        // Random, session ID
+        &seconds.to_be_bytes(),
+        &rng.gen::<[u8; 28]>(),
+        &[32],
+        &rng.gen::<[u8; 32]>(),
+        // Cipher suites
+        &[0x00, 0x38],
+        &[
+            0xc0, 0x2c, 0xc0, 0x30, 0x00, 0x9f, 0xcc, 0xa9, 0xcc, 0xa8, 0xcc, 0xaa, 0xc0, 0x2b,
+            0xc0, 0x2f, 0x00, 0x9e, 0xc0, 0x24, 0xc0, 0x28, 0x00, 0x6b, 0xc0, 0x23, 0xc0, 0x27,
+            0x00, 0x67, 0xc0, 0x0a, 0xc0, 0x14, 0x00, 0x39, 0xc0, 0x09, 0xc0, 0x13, 0x00, 0x33,
+            0x00, 0x9d, 0x00, 0x9c, 0x00, 0x3d, 0x00, 0x3c, 0x00, 0x35, 0x00, 0x2f, 0x00, 0xff,
+        ],
+        // No compression
+        &[0x01, 0x00],
+        // Extensions: session ticket
+        &length(79),
+        &[0x00, 0x23],
+        &(payload.len() as u16).to_be_bytes(),
+        payload,
+        // Server name
+        &[0x00, 0x00],
+        &name_length(5),
+        &name_length(3),
+        &[0x00],
+        &name_length(0),
+        host.as_bytes(),
+        // Point formats, groups
+        &[0x00, 0x0b, 0x00, 0x04, 0x03, 0x01, 0x00, 0x02],
+        &[
+            0x00, 0x0a, 0x00, 0x0a, 0x00, 0x08, 0x00, 0x1d, 0x00, 0x17, 0x00, 0x19, 0x00, 0x18,
+        ],
+        // Signature algorithms
+        &[
+            0x00, 0x0d, 0x00, 0x20, 0x00, 0x1e, 0x06, 0x01, 0x06, 0x02, 0x06, 0x03, 0x05, 0x01,
+            0x05, 0x02, 0x05, 0x03, 0x04, 0x01, 0x04, 0x02, 0x04, 0x03, 0x03, 0x01, 0x03, 0x02,
+            0x03, 0x03, 0x02, 0x01, 0x02, 0x02, 0x02, 0x03,
+        ],
+        // Encrypt-then-MAC, extended master secret
+        &[0x00, 0x16, 0x00, 0x00],
+        &[0x00, 0x17, 0x00, 0x00],
+    ]
+    .concat()
 }
 
-/// Wrap payload in a TLS Application Data record.
-fn wrap_tls_record(payload: &[u8]) -> Vec<u8> {
-    let mut record = Vec::with_capacity(5 + payload.len());
-    record.push(0x17); // Application Data
-    record.extend_from_slice(&[0x03, 0x03]); // TLS 1.2
-    record.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-    record.extend_from_slice(payload);
-    record
+/// A TLS 1.2 record with application data.
+fn data_record(payload: &[u8]) -> Vec<u8> {
+    let length = (payload.len() as u16).to_be_bytes();
+    [&[0x17, 0x03, 0x03], &length[..], payload].concat()
 }
 
-/// Find the position right after `\r\n\r\n` in a byte buffer.
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
-}
-
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncRead for ObfsStream<T> {
+impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for ObfsStream<T> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         loop {
-            match this.read_state {
-                ObfsReadState::Buffered {
-                    buf: ref buffered_data,
-                    ref mut pos,
-                } => {
-                    let remaining = &buffered_data[*pos..];
-                    if remaining.is_empty() {
-                        match this.mode {
-                            ObfsMode::Http => this.read_state = ObfsReadState::Streaming,
-                            ObfsMode::Tls => {
-                                this.read_state =
-                                    ObfsReadState::TlsRecordHeader { hdr: Vec::new() };
-                            }
-                        }
-                        continue;
+            match &mut this.incoming {
+                Incoming::Plain => return Pin::new(&mut this.inner).poll_read(cx, buf),
+                Incoming::Payload(left) => {
+                    let most = buf.remaining().min(*left);
+                    let mut part = ReadBuf::new(buf.initialize_unfilled_to(most));
+                    ready!(Pin::new(&mut this.inner).poll_read(cx, &mut part))?;
+                    let read = part.filled().len();
+                    if read == 0 {
+                        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
                     }
-                    let n = remaining.len().min(buf.remaining());
-                    buf.put_slice(&remaining[..n]);
-                    *pos += n;
+                    buf.advance(read);
+                    *left -= read;
+                    if *left == 0 {
+                        this.incoming = Incoming::Header {
+                            left: RECORD_HEADER,
+                            length: 0,
+                        };
+                    }
                     return Poll::Ready(Ok(()));
                 }
+                Incoming::Response(_) | Incoming::Header { .. } => {}
+            }
 
-                ObfsReadState::HttpSkipHeader { ref mut header_buf } => {
-                    // Read chunks until we find \r\n\r\n.
-                    let mut tmp = [0u8; 256];
-                    let mut read_buf = ReadBuf::new(&mut tmp);
-                    match Pin::new(&mut this.inner).poll_read(cx, &mut read_buf) {
-                        Poll::Ready(Ok(())) => {
-                            let n = read_buf.filled().len();
-                            if n == 0 {
-                                return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::UnexpectedEof,
-                                    "obfs-http: EOF while reading response header",
-                                )));
-                            }
-                            header_buf.extend_from_slice(read_buf.filled());
-
-                            if let Some(end) = find_header_end(header_buf) {
-                                let leftover = header_buf[end..].to_vec();
-                                if leftover.is_empty() {
-                                    this.read_state = ObfsReadState::Streaming;
-                                } else {
-                                    this.read_state = ObfsReadState::Buffered {
-                                        buf: leftover,
-                                        pos: 0,
-                                    };
-                                }
-                                continue;
-                            }
-                            // Keep reading.
-                            continue;
-                        }
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Pending => return Poll::Pending,
-                    }
-                }
-
-                ObfsReadState::Streaming => {
-                    return Pin::new(&mut this.inner).poll_read(cx, buf);
-                }
-
-                ObfsReadState::TlsRecordHeader { ref mut hdr } => {
-                    while hdr.len() < 5 {
-                        let remaining = 5 - hdr.len();
-                        let mut tmp = vec![0u8; remaining];
-                        let mut read_buf = ReadBuf::new(&mut tmp);
-                        match Pin::new(&mut this.inner).poll_read(cx, &mut read_buf) {
-                            Poll::Ready(Ok(())) => {
-                                let n = read_buf.filled().len();
-                                if n == 0 {
-                                    if hdr.is_empty() {
-                                        return Poll::Ready(Ok(()));
-                                    }
-                                    return Poll::Ready(Err(io::Error::new(
-                                        io::ErrorKind::UnexpectedEof,
-                                        "obfs-tls: truncated record header",
-                                    )));
-                                }
-                                hdr.extend_from_slice(read_buf.filled());
-                            }
-                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                            Poll::Pending => return Poll::Pending,
+            let unread = ready!(Pin::new(&mut this.inner).poll_fill_buf(cx))?;
+            if unread.is_empty() {
+                return Poll::Ready(match this.incoming {
+                    // Between two records is where a stream may end.
+                    Incoming::Header {
+                        left: RECORD_HEADER,
+                        ..
+                    } => Ok(()),
+                    _ => Err(io::ErrorKind::UnexpectedEof.into()),
+                });
+            }
+            let mut skipped = 0;
+            for byte in unread {
+                skipped += 1;
+                match &mut this.incoming {
+                    Incoming::Response(matched) => {
+                        *matched = match *byte {
+                            byte if byte == HEADER_END[*matched] => *matched + 1,
+                            b'\r' => 1,
+                            _ => 0,
+                        };
+                        if *matched == HEADER_END.len() {
+                            this.incoming = Incoming::Plain;
                         }
                     }
-
-                    let payload_len = ((hdr[3] as usize) << 8) | (hdr[4] as usize);
-
-                    if payload_len == 0 {
-                        this.read_state = ObfsReadState::TlsRecordHeader { hdr: Vec::new() };
-                        continue;
-                    }
-
-                    this.read_state = ObfsReadState::TlsRecordPayload {
-                        payload: Vec::with_capacity(payload_len),
-                        remaining: payload_len,
-                    };
-                }
-
-                ObfsReadState::TlsRecordPayload {
-                    ref mut payload,
-                    ref mut remaining,
-                } => {
-                    while *remaining > 0 {
-                        let to_read = (*remaining).min(4096);
-                        let mut tmp = vec![0u8; to_read];
-                        let mut read_buf = ReadBuf::new(&mut tmp);
-                        match Pin::new(&mut this.inner).poll_read(cx, &mut read_buf) {
-                            Poll::Ready(Ok(())) => {
-                                let n = read_buf.filled().len();
-                                if n == 0 {
-                                    return Poll::Ready(Err(io::Error::new(
-                                        io::ErrorKind::UnexpectedEof,
-                                        "obfs-tls: truncated record payload",
-                                    )));
-                                }
-                                payload.extend_from_slice(read_buf.filled());
-                                *remaining -= n;
-                            }
-                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                            Poll::Pending => return Poll::Pending,
+                    Incoming::Header { left, length } => {
+                        *length = *length << 8 | u16::from(*byte);
+                        *left -= 1;
+                        if *left == 0 {
+                            this.incoming = match *length {
+                                0 => Incoming::Header {
+                                    left: RECORD_HEADER,
+                                    length: 0,
+                                },
+                                length => Incoming::Payload(length.into()),
+                            };
                         }
                     }
-
-                    let data = std::mem::take(payload);
-                    this.read_state = ObfsReadState::Buffered { buf: data, pos: 0 };
+                    Incoming::Payload(_) | Incoming::Plain => {
+                        skipped -= 1;
+                        break;
+                    }
                 }
             }
+            this.inner.consume(skipped);
         }
     }
 }
 
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncWrite for ObfsStream<T> {
+impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ObfsStream<T> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-
-        // First, flush any pending buffered data.
-        while let ObfsWriteState::Flushing {
-            ref buf,
-            ref mut pos,
-        } = this.write_state
-        {
-            if *pos < buf.len() {
-                match Pin::new(&mut this.inner).poll_write(cx, &buf[*pos..]) {
-                    Poll::Ready(Ok(n)) => {
-                        if n == 0 {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::WriteZero,
-                                "obfs: write zero",
-                            )));
-                        }
-                        *pos += n;
-                        if *pos < buf.len() {
-                            continue;
-                        }
-                    }
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Pending => return Poll::Pending,
-                }
-            }
-            this.write_state = ObfsWriteState::Streaming;
-            break;
-        }
-
+        ready!(this.poll_drain(cx))?;
         if data.is_empty() {
             return Poll::Ready(Ok(0));
         }
-
-        match this.write_state {
-            ObfsWriteState::NeedHeader => {
-                let framed = match this.mode {
-                    ObfsMode::Http => build_http_request(&this.host, data),
-                    ObfsMode::Tls => {
-                        let mut buf = build_tls_client_hello(&this.host);
-                        buf.extend_from_slice(&wrap_tls_record(data));
-                        buf
-                    }
-                };
-
-                let data_len = data.len();
-                match Pin::new(&mut this.inner).poll_write(cx, &framed) {
-                    Poll::Ready(Ok(n)) => {
-                        if n < framed.len() {
-                            this.write_state = ObfsWriteState::Flushing {
-                                buf: framed,
-                                pos: n,
-                            };
-                        } else {
-                            this.write_state = ObfsWriteState::Streaming;
-                        }
-                        Poll::Ready(Ok(data_len))
-                    }
-                    Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-                    Poll::Pending => {
-                        this.write_state = ObfsWriteState::Flushing {
-                            buf: framed,
-                            pos: 0,
-                        };
-                        Poll::Ready(Ok(data_len))
-                    }
-                }
-            }
-            ObfsWriteState::Streaming => match this.mode {
-                ObfsMode::Http => Pin::new(&mut this.inner).poll_write(cx, data),
-                ObfsMode::Tls => {
-                    let record = wrap_tls_record(data);
-                    let data_len = data.len();
-                    match Pin::new(&mut this.inner).poll_write(cx, &record) {
-                        Poll::Ready(Ok(n)) => {
-                            if n < record.len() {
-                                this.write_state = ObfsWriteState::Flushing {
-                                    buf: record,
-                                    pos: n,
-                                };
-                            }
-                            Poll::Ready(Ok(data_len))
-                        }
-                        Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-                        Poll::Pending => {
-                            this.write_state = ObfsWriteState::Flushing {
-                                buf: record,
-                                pos: 0,
-                            };
-                            Poll::Ready(Ok(data_len))
-                        }
-                    }
-                }
-            },
-            ObfsWriteState::Flushing { .. } => Poll::Ready(Err(io::Error::other(
-                "obfs: write state should have been flushed",
-            ))),
+        let data = &data[..data.len().min(CHUNK_SIZE)];
+        this.pending = match (this.is_tls, this.is_new) {
+            (false, true) => upgrade_request(&this.host, data),
+            (false, false) => return Pin::new(&mut this.inner).poll_write(cx, data),
+            (true, true) => client_hello(&this.host, data),
+            (true, false) => data_record(data),
+        };
+        this.pending_pos = 0;
+        this.is_new = false;
+        // What the connection refuses waits for the next write or flush.
+        if let Poll::Ready(Err(e)) = this.poll_drain(cx) {
+            return Poll::Ready(Err(e));
         }
+        Poll::Ready(Ok(data.len()))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-
-        if let ObfsWriteState::Flushing {
-            ref buf,
-            ref mut pos,
-        } = this.write_state
-        {
-            while *pos < buf.len() {
-                match Pin::new(&mut this.inner).poll_write(cx, &buf[*pos..]) {
-                    Poll::Ready(Ok(n)) => {
-                        if n == 0 {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::WriteZero,
-                                "obfs: write zero during flush",
-                            )));
-                        }
-                        *pos += n;
-                    }
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Pending => return Poll::Pending,
-                }
-            }
-            // Only a drained Flushing buffer transitions to Streaming;
-            // NeedHeader must stay so the first write still sends the header.
-            this.write_state = ObfsWriteState::Streaming;
-        }
-
+        ready!(this.poll_drain(cx))?;
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        let this = self.get_mut();
+        ready!(this.poll_drain(cx))?;
+        Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
 
@@ -505,38 +360,22 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncWrite for ObfsStream<T> {
 /// Returns a stream suitable for wrapping in `SsStream`.
 pub async fn connect_v2ray_plugin<S>(
     stream: S,
-    host: &str,
-    path: &str,
-    tls: bool,
-) -> anyhow::Result<Box<dyn crate::proxy::ProxyStream>>
+    tls: Option<&TlsOptions>,
+    ws: &WsOptions,
+) -> anyhow::Result<Box<dyn ProxyStream>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let ws_opts = crate::transport::ws::WsOptions {
-        host: host.to_string(),
-        path: path.to_string(),
-        headers: Vec::new(),
-    };
-
-    if tls {
-        let tls_opts = crate::transport::tls::TlsOptions {
-            sni: host.to_string(),
-            skip_cert_verify: false,
-            alpn: vec![],
-            fingerprint: None,
-        };
-        let tls_stream = crate::transport::tls::wrap_tls(stream, &tls_opts).await?;
-        let ws_stream = crate::transport::ws::wrap_ws(tls_stream, &ws_opts).await?;
-        Ok(Box::new(ws_stream))
-    } else {
-        let ws_stream = crate::transport::ws::wrap_ws(stream, &ws_opts).await?;
-        Ok(Box::new(ws_stream))
-    }
+    Ok(match tls {
+        Some(tls) => Box::new(wrap_ws(wrap_tls(stream, tls).await?, ws).await?),
+        None => Box::new(wrap_ws(stream, ws).await?),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
     #[test]
     fn plugin_opts_parsing() {
@@ -551,6 +390,8 @@ mod tests {
         );
         map.insert("tls".to_string(), serde_yaml::Value::Bool(true));
         map.insert("mux".to_string(), serde_yaml::Value::Bool(false));
+        map.insert("skip-cert-verify".to_string(), 1.into());
+        map.insert("v2ray-http-upgrade-fast-open".to_string(), 0.into());
 
         let opts = PluginOpts::from_map(&map);
         assert_eq!(opts.mode.as_deref(), Some("http"));
@@ -558,6 +399,8 @@ mod tests {
         assert!(opts.tls);
         assert_eq!(opts.mux, Some(false));
         assert!(!opts.v2ray_http_upgrade);
+        // Regression: numbers were no booleans here, as they are elsewhere.
+        assert!(opts.skip_cert_verify && !opts.v2ray_http_upgrade_fast_open);
 
         // Unset options stay unset: the defaults differ per plugin.
         let unset = PluginOpts::from_map(&HashMap::new());
@@ -565,44 +408,120 @@ mod tests {
         assert_eq!(unset.mux, None);
     }
 
-    #[test]
-    fn http_request_header() {
-        let payload = b"hello";
-        let req = build_http_request("example.com", payload);
-        let s = String::from_utf8_lossy(&req);
-        assert!(s.starts_with("GET / HTTP/1.1\r\n"));
-        assert!(s.contains("Host: example.com"));
-        assert!(s.contains(&format!("Content-Length: {}", payload.len())));
-        assert!(s.contains("\r\n\r\n"));
-        assert!(req.ends_with(b"hello"));
+    fn payload(len: usize) -> Vec<u8> {
+        (0..len).map(|i| i as u8).collect()
     }
 
-    #[test]
-    fn tls_client_hello_structure() {
-        let hello = build_tls_client_hello("example.com");
-        assert_eq!(hello[0], 0x16);
-        assert_eq!(&hello[1..3], &[0x03, 0x01]);
-        let record_len = ((hello[3] as usize) << 8) | (hello[4] as usize);
-        assert_eq!(hello.len(), 5 + record_len);
-        assert_eq!(hello[5], 0x01);
+    /// Everything `client` sends when `payload` is written to it.
+    async fn sent(
+        wrap: impl FnOnce(DuplexStream) -> ObfsStream<DuplexStream>,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        // Much less than what is written fits in.
+        let (client, mut server) = tokio::io::duplex(1000);
+        let mut client = wrap(client);
+        let write = async {
+            client.write_all(payload).await.unwrap();
+            client.shutdown().await.unwrap();
+        };
+        let mut sent = Vec::new();
+        let (_, read) = tokio::join!(write, server.read_to_end(&mut sent));
+        read.unwrap();
+        sent
     }
 
-    #[test]
-    fn tls_application_data_record() {
-        let payload = b"test data";
-        let record = wrap_tls_record(payload);
-        assert_eq!(record[0], 0x17);
-        assert_eq!(&record[1..3], &[0x03, 0x03]);
-        let len = ((record[3] as usize) << 8) | (record[4] as usize);
-        assert_eq!(len, payload.len());
-        assert_eq!(&record[5..], payload);
+    /// What `client` makes of `answer`, which arrives a few bytes at a time.
+    async fn received(
+        wrap: impl FnOnce(DuplexStream) -> ObfsStream<DuplexStream>,
+        answer: &[u8],
+    ) -> io::Result<Vec<u8>> {
+        let (client, mut server) = tokio::io::duplex(7);
+        let mut client = wrap(client);
+        let write = async move { server.write_all(answer).await.unwrap() };
+        let mut received = Vec::new();
+        let (_, read) = tokio::join!(write, client.read_to_end(&mut received));
+        read.map(|_| received)
     }
 
-    #[test]
-    fn find_header_end_basic() {
-        assert_eq!(find_header_end(b"HTTP/1.1 200 OK\r\n\r\n"), Some(19));
-        assert_eq!(find_header_end(b"HTTP/1.1 200 OK\r\n\r\ndata"), Some(19));
-        assert_eq!(find_header_end(b"partial\r\n"), None);
-        assert_eq!(find_header_end(b""), None);
+    /// Regression: the port and the key were missing.
+    ///
+    /// mihomo compat: transport/simple-obfs/http.go.
+    #[tokio::test]
+    async fn an_http_upgrade_is_the_disguise() {
+        let payload = payload(40_000);
+        let sent = sent(|c| ObfsStream::new_http(c, "example.com", 8388), &payload).await;
+        let end = sent.windows(4).position(|w| w == HEADER_END).unwrap() + 4;
+        let header = std::str::from_utf8(&sent[..end]).unwrap();
+        assert!(header.starts_with("GET / HTTP/1.1\r\nHost: example.com:8388\r\n"));
+        // The body is the first write, and the rest follows as it is.
+        for line in [
+            "\r\nUser-Agent: curl/7.",
+            "\r\nContent-Length: 16384\r\n",
+            "\r\nConnection: Upgrade\r\n",
+            "\r\nSec-Websocket-Key: ",
+            "\r\nUpgrade: websocket\r\n",
+        ] {
+            assert!(header.contains(line), "{line} {header}");
+        }
+        assert!(sent[end..] == payload);
+        assert!(upgrade_request("example.com", b"").starts_with(b"GET / HTTP/1.1\r\n"));
+
+        let answer = [b"HTTP/1.1 101 \r\r\nServer: x\r\n\r\n", &payload[..]].concat();
+        let received = received(|c| ObfsStream::new_http(c, "example.com", 80), &answer).await;
+        assert!(received.unwrap() == payload);
+    }
+
+    /// Regression: the first payload came in a record after the ClientHello,
+    /// where no server looks for it, the server's greeting was taken for
+    /// payload, and the end of what was written got lost.
+    ///
+    /// mihomo compat: transport/simple-obfs/tls_server.go.
+    #[tokio::test]
+    async fn a_tls_session_is_the_disguise() {
+        fn take<'a>(sent: &mut &'a [u8], len: usize) -> &'a [u8] {
+            let (taken, rest) = sent.split_at(len);
+            *sent = rest;
+            taken
+        }
+        // So many bytes to skip, then a length and as many bytes.
+        fn read<'a>(sent: &mut &'a [u8], skipped: usize) -> &'a [u8] {
+            take(sent, skipped);
+            let length = take(sent, 2);
+            take(sent, u16::from_be_bytes([length[0], length[1]]).into())
+        }
+
+        let payload = payload(40_000);
+        match crate::sniffer::sniff_domain_ex(&client_hello("example.com", &payload[..500])) {
+            crate::sniffer::SniffAttempt::Found(name) => assert_eq!(name, "example.com"),
+            _ => panic!("not a ClientHello"),
+        }
+        let sent = sent(|c| ObfsStream::new_tls(c, "example.com"), &payload).await;
+        let hello = read(&mut &sent[..], 3).len() + RECORD_HEADER;
+
+        let mut left = &sent[..];
+        let mut arrived = read(&mut left, 140).to_vec();
+        assert!(!arrived.is_empty(), "the hello has nothing in its ticket");
+        assert_eq!(read(&mut left, 7), b"example.com");
+        take(&mut left, 66);
+        assert_eq!(sent.len() - left.len(), hello);
+        while !left.is_empty() {
+            assert_eq!(left[..3], [0x17, 0x03, 0x03]);
+            arrived.extend_from_slice(read(&mut left, 3));
+        }
+        assert!(arrived == payload);
+
+        let (first, rest) = payload.split_at(300);
+        let mut answer = vec![0x16; SERVER_GREETING - 2];
+        answer.extend_from_slice(&(first.len() as u16).to_be_bytes());
+        answer.extend_from_slice(first);
+        for part in rest.chunks(16_000) {
+            answer.extend(data_record(b""));
+            answer.extend(data_record(part));
+        }
+        let wrap = |c| ObfsStream::new_tls(c, "example.com");
+        assert!(received(wrap, &answer).await.unwrap() == payload);
+        answer.pop();
+        let error = received(wrap, &answer).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 }

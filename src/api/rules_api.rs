@@ -1,15 +1,20 @@
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
+
 use axum::{
+    body::Bytes,
     extract::{Path, State},
     http::StatusCode,
+    response::{IntoResponse, Response},
     Json,
 };
 use serde_json::{json, Value};
+use tracing::info;
 
-use super::ApiState;
+use super::{bad_request, decode_body, not_found, update_outcome, updated_at, ApiState};
+use crate::rules::provider::RuleProvider;
 
 pub async fn get_rules(State(state): State<ApiState>) -> Json<Value> {
-    use std::sync::atomic::Ordering;
-
     let rule_engine = state.app.rule_engine();
     let stats = rule_engine.rule_stats();
     let rules: Vec<Value> = rule_engine
@@ -17,8 +22,6 @@ pub async fn get_rules(State(state): State<ApiState>) -> Json<Value> {
         .iter()
         .enumerate()
         .map(|(i, r)| {
-            // mihomo compat: GEOIP and GEOSITE rules report their database size
-            let size = rule_engine.rule_record_size(&r.rule_type, &r.payload);
             let (hit_count, disabled) = stats
                 .get(i)
                 .map(|s| {
@@ -33,7 +36,7 @@ pub async fn get_rules(State(state): State<ApiState>) -> Json<Value> {
                 "type": crate::rules::rule_type_display(&r.rule_type),
                 "payload": r.payload,
                 "proxy": r.target,
-                "size": size,
+                "size": rule_engine.rule_size(r),
                 "extra": {
                     "hitCount": hit_count,
                     "disabled": disabled
@@ -45,127 +48,140 @@ pub async fn get_rules(State(state): State<ApiState>) -> Json<Value> {
     Json(json!({ "rules": rules }))
 }
 
-/// `GET /providers/rules` — list every rule provider loaded by the engine.
-///
-/// Returns `{ "providers": { name: { name, type, vehicleType, behavior,
-/// format, ruleCount, updatedAt }, ... } }`. `ruleCount` is the actual rule
-/// count ingested at load time; `updatedAt` is the ISO-8601 timestamp at
-/// which the engine ingested the provider.
-///
-/// **Partial behavior, by design.** miemietron consumes providers at
-/// engine-construction time and merges their rules into shared indexes —
-/// the live `RuleProvider` objects are not retained. Consequently:
-///
-/// - `ruleCount` and `updatedAt` reflect the load-time snapshot, not a live
-///   state. They do not change between config reloads.
-/// - `PUT /providers/rules/:name` cannot trigger a runtime re-fetch and
-///   returns 503 (see `put_rule_provider`).
-///
-/// This trade-off is documented in ARCHITECTURE.md ("Scope") so dashboards
-/// don't expect live reload.
+/// `GET /providers/rules` — every rule provider of the config.
 pub async fn get_rule_providers(State(state): State<ApiState>) -> Json<Value> {
     let engine = state.app.rule_engine();
-    let info = engine.provider_info();
-    let mut providers = serde_json::Map::new();
-    for (name, pi) in info {
-        providers.insert(name.clone(), provider_json(pi));
-    }
+    let providers: BTreeMap<&str, Value> = engine
+        .providers()
+        .values()
+        .map(|provider| (provider.name(), provider_json(provider)))
+        .collect();
     Json(json!({ "providers": providers }))
 }
 
-/// `GET /providers/rules/:name` — single provider details.
-///
-/// Returns 404 with `{ "message": "resource not found" }` when the named
-/// provider is not in the engine's loaded set.
+/// `GET /providers/rules/:name` — one of them. mihomo has no such route.
 pub async fn get_rule_provider(
     State(state): State<ApiState>,
     Path(name): Path<String>,
-) -> (StatusCode, Json<Value>) {
-    let engine = state.app.rule_engine();
-    if let Some(pi) = engine.provider_info().get(&name) {
-        (StatusCode::OK, Json(provider_json(pi)))
-    } else {
-        (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "message": "resource not found" })),
-        )
+) -> Response {
+    match state.app.rule_engine().providers().get(&name) {
+        Some(provider) => Json(provider_json(provider)).into_response(),
+        None => not_found(),
     }
 }
 
-/// `PUT /providers/rules/:name` — runtime re-fetch is **not supported** in
-/// miemietron. mihomo's PUT here triggers `provider.Update()` which
-/// re-pulls the remote URL into the live provider; we don't keep the live
-/// provider after engine construction (rules are merged into shared
-/// indexes). Returning 503 with a clear message is the honest answer —
-/// returning 204 would lie about the operation having taken effect.
+/// `PUT /providers/rules/:name` — read the list anew, from its URL or its
+/// file. The rules stay as they are if that fails.
+///
+/// mihomo compat: hub/route/provider.go updateRuleProvider.
 pub async fn put_rule_provider(
-    State(_state): State<ApiState>,
+    State(state): State<ApiState>,
     Path(name): Path<String>,
-) -> (StatusCode, Json<Value>) {
-    tracing::info!(
-        "Rule provider runtime update requested for '{}', not supported",
-        name
-    );
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(json!({
-            "message": "provider runtime reload is not supported in miemietron — \
-                        edit config and SIGHUP/reload to re-ingest providers"
-        })),
-    )
+) -> Response {
+    let rule_engine = state.app.rule_engine();
+    let Some(provider) = rule_engine.providers().get(&name) else {
+        return not_found();
+    };
+    let http = state.http();
+    let updated = provider.update(&http).await;
+    if updated.is_ok() {
+        // There may be new rules about countries.
+        rule_engine
+            .load_geodata(Default::default(), Some(&http))
+            .await;
+    }
+    update_outcome(updated)
 }
 
-fn provider_json(pi: &crate::rules::RuleProviderInfo) -> Value {
+/// mihomo compat: rules/provider/provider.go providerForApi.
+fn provider_json(provider: &RuleProvider) -> Value {
     json!({
-        "name": pi.name,
+        "name": provider.name(),
         "type": "Rule",
-        "vehicleType": pi.vehicle_type,
-        "behavior": pi.behavior,
-        "format": pi.format,
-        "ruleCount": pi.rule_count,
-        "updatedAt": format_unix_iso8601(pi.updated_at_unix),
+        "vehicleType": provider.vehicle_type(),
+        "behavior": provider.behavior().as_str(),
+        "format": provider.format().unwrap_or_default(),
+        "ruleCount": provider.rule_count(),
+        "updatedAt": updated_at(provider.updated_at()),
     })
 }
 
-/// Format a unix-seconds timestamp as RFC 3339 / ISO 8601 in UTC.
-/// Matches the wire shape mihomo produces for `updatedAt`.
-fn format_unix_iso8601(secs: u64) -> String {
-    use chrono::{DateTime, Utc};
-    if secs == 0 {
-        return String::new();
-    }
-    DateTime::<Utc>::from_timestamp(secs as i64, 0)
-        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-        .unwrap_or_default()
-}
-
-/// PATCH /rules/disable — enable/disable specific rules by index.
-/// mihomo compat: accepts JSON body with "index" (usize) and "disabled" (bool).
-pub async fn patch_rules_disable(
-    State(state): State<ApiState>,
-    Json(body): Json<Value>,
-) -> StatusCode {
-    use std::sync::atomic::Ordering;
-
-    let index = match body.get("index").and_then(|v| v.as_u64()) {
-        Some(i) => i as usize,
-        None => return StatusCode::BAD_REQUEST,
+/// PATCH /rules/disable — turn rules off and on until the next reload. The body
+/// has true or false for the index of each; one that does not exist is ignored.
+///
+/// mihomo compat: hub/route/rules.go disableRules.
+pub async fn patch_rules_disable(State(state): State<ApiState>, body: Bytes) -> Response {
+    let Some(changes) = decode_body::<BTreeMap<i64, bool>>(&body) else {
+        return bad_request();
     };
-
-    let disabled = match body.get("disabled").and_then(|v| v.as_bool()) {
-        Some(d) => d,
-        None => return StatusCode::BAD_REQUEST,
-    };
-
     let rule_engine = state.app.rule_engine();
     let stats = rule_engine.rule_stats();
-
-    match stats.get(index) {
-        Some(s) => {
-            s.disabled.store(disabled, Ordering::Relaxed);
-            tracing::info!("Rule[{}] disabled={}", index, disabled);
-            StatusCode::NO_CONTENT
+    for (index, disabled) in changes {
+        let rule = usize::try_from(index).ok().and_then(|at| stats.get(at));
+        if let Some(rule) = rule {
+            rule.disabled.store(disabled, Ordering::Relaxed);
+            info!("Rule[{index}] disabled={disabled}");
         }
-        None => StatusCode::NOT_FOUND,
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::{ask, state};
+    use super::*;
+    use crate::rules::test_support::geosite;
+
+    /// Regression: the switches of the dashboards did nothing, as their
+    /// requests were refused for what they look like.
+    ///
+    /// mihomo compat: hub/route/rules.go disableRules.
+    #[tokio::test]
+    async fn rules_can_be_turned_off_and_on() {
+        let home = tempfile::tempdir().unwrap();
+        let state = state(home.path(), "rules: ['DOMAIN,a,DIRECT', 'MATCH,DIRECT']").await;
+        let disabled = || async {
+            let (_, rules) = ask(&state, "GET", "/rules", "").await;
+            let rules: Value = serde_json::from_str(&rules).unwrap();
+            [0, 1].map(|index| {
+                rules["rules"][index]["extra"]["disabled"]
+                    .as_bool()
+                    .unwrap()
+            })
+        };
+        for (body, status, expected) in [
+            (r#"{"0": true}"#, 204, [true, false]),
+            (
+                r#"{"0": false, "1": true, "7": true, "-1": true}"#,
+                204,
+                [false, true],
+            ),
+            (r#"{"1": "no"}"#, 400, [false, true]),
+            (r#"{"first": true}"#, 400, [false, true]),
+            ("[true]", 400, [false, true]),
+        ] {
+            let answer = ask(&state, "PATCH", "/rules/disable", body).await;
+            assert_eq!(answer.0, status, "{body}");
+            assert_eq!(disabled().await, expected, "{body}");
+        }
+    }
+
+    /// mihomo compat: hub/route/rules.go getRules — only GEOIP and GEOSITE
+    /// have a size, and an MMDB does not tell how many entries it has.
+    #[tokio::test]
+    async fn rules_tell_the_size_of_their_lists() {
+        let home = tempfile::tempdir().unwrap();
+        let sites = [("x", "a.example"), ("y", "b.example")];
+        std::fs::write(home.path().join("GeoSite.dat"), geosite(&sites)).unwrap();
+        let rules = "rules: ['GEOSITE,x,DIRECT', 'GEOSITE,gone,DIRECT', 'GEOIP,lan,DIRECT', 'SRC-GEOIP,lan,DIRECT', 'MATCH,DIRECT']";
+        let state = state(home.path(), rules).await;
+        let (_, rules) = ask(&state, "GET", "/rules", "").await;
+        let rules: Value = serde_json::from_str(&rules).unwrap();
+        let sizes = rules["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|rule| &rule["size"]);
+        assert_eq!(sizes.collect::<Vec<_>>(), [1, 0, 0, -1, -1]);
     }
 }

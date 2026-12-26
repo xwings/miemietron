@@ -4,29 +4,63 @@ mod load_balance;
 pub mod proxy_state;
 mod selector;
 mod url_test;
-pub(crate) use url_test::{measure_unified_delay, set_unified_delay};
+pub(crate) use health::Probe;
+pub(crate) use url_test::set_unified_delay;
 
 pub use fallback::FallbackGroup;
 pub use load_balance::{LoadBalanceGroup, LoadBalanceStrategy};
 pub use selector::SelectorGroup;
 pub use url_test::UrlTestGroup;
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use tokio::sync::Notify;
+use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use self::proxy_state::ProxyStateStore;
+use crate::common::addr::Address;
+use crate::common::ranges;
 use crate::dns::DnsResolver;
-use crate::proxy::OutboundHandler;
+use crate::proxy::ProxyManager;
 
-/// Health check options shared by URLTest, Fallback, LoadBalance and
-/// (optionally) Selector groups.
+/// mihomo compat: constant/adapters.go DefaultTestURL.
+pub(crate) const DEFAULT_TEST_URL: &str = "https://www.gstatic.com/generate_204";
+
+/// The connection a group is asked for a member for.
+///
+/// mihomo compat: what loadbalance.go looks at of a `Metadata`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Flow<'a> {
+    pub host: Option<&'a str>,
+    pub dst_ip: Option<IpAddr>,
+    pub src_ip: Option<IpAddr>,
+    /// Who the client logged in as.
+    pub user: &'a str,
+}
+
+impl<'a> Flow<'a> {
+    /// A connection of the core itself.
+    pub fn to(target: &'a Address) -> Self {
+        let host = match target {
+            Address::Domain(host, _) => Some(host.as_str()),
+            Address::Ip(_) => None,
+        };
+        Self {
+            host,
+            dst_ip: target.ip_addr(),
+            ..Self::default()
+        }
+    }
+}
+
+/// How the members of a group are checked.
 pub struct HealthCheckOpts {
     pub url: String,
+    /// 0 for a select group that is not checked at all.
     pub interval_secs: u64,
     pub max_failed_times: Option<u32>,
     pub test_timeout: Option<u64>,
@@ -35,82 +69,21 @@ pub struct HealthCheckOpts {
     pub expected_status: Option<Vec<(u16, u16)>>,
 }
 
-/// Parse an `expected-status` string into status ranges.
-/// mihomo compat: utils.NewUnsignedRanges (common/utils/ranges.go) —
-/// empty/"*" means any status (None); "," is normalized to "/"; each segment
-/// is a single status or `lo-hi` range (reversed bounds are swapped, not an
-/// error); more than 28 ranges or a malformed segment is an error.
+/// Parse an `expected-status` string into status ranges; `None` is for any.
 pub fn parse_expected_status(s: &str) -> Result<Option<Vec<(u16, u16)>>, String> {
-    let s = s.trim();
-    if s.is_empty() || s == "*" {
-        return Ok(None);
-    }
-    let normalized = s.replace(',', "/");
-    let list: Vec<&str> = normalized.split('/').collect();
-    if list.len() > 28 {
-        return Err("intRanges error, too many ranges to use, maximum support 28 ranges".into());
-    }
-    let mut ranges = Vec::new();
-    for part in list {
-        if part.is_empty() {
-            continue;
-        }
-        let part = part.trim();
-        let status: Vec<&str> = part.split('-').collect();
-        let parse = |v: &str| -> Result<u16, String> {
-            v.trim_matches(|c: char| c == '[' || c == ']' || c == ' ')
-                .parse::<u16>()
-                .map_err(|_| format!("invalid range: {part}"))
-        };
-        match status.len() {
-            1 => {
-                let v = parse(status[0])?;
-                ranges.push((v, v));
-            }
-            2 => {
-                let lo = parse(status[0])?;
-                let hi = parse(status[1])?;
-                // mihomo compat: NewRange swaps reversed bounds
-                if lo <= hi {
-                    ranges.push((lo, hi));
-                } else {
-                    ranges.push((hi, lo));
-                }
-            }
-            _ => return Err(format!("invalid range: {part}")),
-        }
-    }
-    if ranges.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(ranges))
-    }
+    let ranges = ranges::parse(s, |status| status as u16).map_err(|e| e.to_string())?;
+    Ok(Some(ranges).filter(|ranges| !ranges.is_empty()))
 }
 
-/// Check a status code against parsed expected-status ranges.
-/// mihomo compat: utils.IntRanges.Check — empty ranges match everything.
-pub fn status_matches(code: u16, ranges: &[(u16, u16)]) -> bool {
-    if ranges.is_empty() {
-        return true;
-    }
-    ranges.iter().any(|&(lo, hi)| code >= lo && code <= hi)
-}
-
-/// State and behavior shared by the URLTest, Fallback and LoadBalance groups.
+/// State and behavior that all groups share.
 ///
-/// mihomo compat: adapter/outboundgroup/groupbase.go GroupBase — same field
-/// set (name, member list, test URL, interval, failure tracking, lazy
-/// `lastTouch`) and same `Touch` / `onDialSuccess` / `onDialFailed` /
-/// `healthCheck` semantics. `SelectorGroup` deliberately does NOT use it:
-/// mihomo's Selector has no onDial hooks and carries its health-check state
-/// only when the user configured an interval.
-pub(crate) struct GroupBase {
+/// mihomo compat: adapter/outboundgroup/groupbase.go GroupBase, and what
+/// adapter/provider/healthcheck.go keeps for the members of a group.
+pub struct GroupBase {
     group_name: String,
     proxy_names: Vec<String>,
-    test_url: String,
+    probe: Probe,
     interval: Duration,
-    /// mihomo compat: expected-status ranges for the health check.
-    expected_status: Option<Vec<(u16, u16)>>,
     /// Centralized state store for delay/alive tracking.
     state_store: Arc<ProxyStateStore>,
     /// mihomo compat: onDialFailed tracking fields.
@@ -118,41 +91,41 @@ pub(crate) struct GroupBase {
     failed_time: parking_lot::Mutex<Instant>,
     failed_testing: AtomicBool,
     max_failed_times: u32,
-    test_timeout: u64,
-    /// mihomo compat: lazy health check — tracks when group was last used.
-    /// Epoch millis.
-    last_touch: Arc<AtomicU64>,
-    /// Whether this group uses lazy health checks.
+    /// When a connection last went through the group.
+    last_touch: parking_lot::Mutex<Option<Instant>>,
+    /// Whether the members are only checked while the group is in use.
     lazy: bool,
-    /// mihomo compat: failure-driven health check trigger.
-    /// `do_health_check` calls `notify_one()`; the background loop in
-    /// `health.rs` wakes and runs an immediate check, matching
-    /// GroupBase.healthCheck() in groupbase.go.
-    health_notify: Arc<Notify>,
+    /// Wakes the loop in `health.rs` for a check out of turn.
+    health_notify: Notify,
 }
 
 impl GroupBase {
+    /// mihomo compat: a `timeout` or `max-failed-times` of 0 is one that is
+    /// not set (NewHealthCheck, NewGroupBase).
     pub(crate) fn new(
         name: String,
         proxies: Vec<String>,
         hc: HealthCheckOpts,
         state_store: Arc<ProxyStateStore>,
     ) -> Self {
+        let timeout = hc.test_timeout.filter(|&ms| ms != 0).unwrap_or(5000);
         Self {
             group_name: name,
             proxy_names: proxies,
-            test_url: hc.url,
+            probe: Probe {
+                url: hc.url,
+                timeout: Duration::from_millis(timeout),
+                expected_status: hc.expected_status,
+            },
             interval: Duration::from_secs(hc.interval_secs),
-            expected_status: hc.expected_status,
             state_store,
             failed_times: AtomicU32::new(0),
             failed_time: parking_lot::Mutex::new(Instant::now()),
             failed_testing: AtomicBool::new(false),
-            max_failed_times: hc.max_failed_times.unwrap_or(5),
-            test_timeout: hc.test_timeout.unwrap_or(5000),
-            last_touch: Arc::new(AtomicU64::new(0)),
+            max_failed_times: hc.max_failed_times.filter(|&n| n != 0).unwrap_or(5),
+            last_touch: parking_lot::Mutex::default(),
             lazy: hc.lazy,
-            health_notify: Arc::new(Notify::new()),
+            health_notify: Notify::new(),
         }
     }
 
@@ -172,8 +145,13 @@ impl GroupBase {
         self.proxy_names.clone()
     }
 
+    /// The test that tells whether a member is alive.
+    pub(crate) fn probe(&self) -> &Probe {
+        &self.probe
+    }
+
     pub(crate) fn test_url(&self) -> &str {
-        &self.test_url
+        &self.probe.url
     }
 
     /// The configured health check interval.
@@ -186,13 +164,15 @@ impl GroupBase {
         self.lazy
     }
 
-    /// Epoch millis of the last `touch()`, or 0 if never touched.
-    pub(crate) fn last_touch_millis(&self) -> u64 {
-        self.last_touch.load(Ordering::Relaxed)
+    /// Whether a connection went through the group within the last interval.
+    pub(crate) fn is_in_use(&self) -> bool {
+        let last_touch = *self.last_touch.lock();
+        last_touch.is_some_and(|at| at.elapsed() < self.interval)
     }
 
-    pub(crate) fn health_notify(&self) -> Arc<Notify> {
-        self.health_notify.clone()
+    /// Wait until [`Self::do_health_check`] wants a check.
+    pub(crate) async fn health_wanted(&self) {
+        self.health_notify.notified().await;
     }
 
     pub(crate) fn state_store(&self) -> &Arc<ProxyStateStore> {
@@ -201,29 +181,16 @@ impl GroupBase {
 
     /// Whether `name` is alive for this group's test URL.
     pub(crate) fn alive(&self, name: &str) -> bool {
-        self.state_store.alive_for_url(name, &self.test_url)
+        self.state_store.alive_for_url(name, self.test_url())
     }
 
-    /// Run a health check against all members concurrently through their
-    /// actual proxy connections, matching mihomo's behavior. `kind` is the
-    /// group-type label used in the per-proxy log lines.
-    pub(crate) async fn run_health_check(
-        &self,
-        kind: &str,
-        proxies: &HashMap<String, Arc<dyn OutboundHandler>>,
-        dns: &Arc<DnsResolver>,
-    ) {
-        health::run_health_check(
-            kind,
-            &self.proxy_names,
-            &self.test_url,
-            self.test_timeout,
-            self.expected_status.clone(),
-            proxies,
-            dns,
-            &self.state_store,
-        )
-        .await;
+    /// Test all members.
+    pub(crate) async fn check(&self, proxies: &Arc<ProxyManager>, dns: &Arc<DnsResolver>) {
+        let (names, store) = (&self.proxy_names, &self.state_store);
+        let test = self
+            .probe
+            .test_all(names, health::AT_ONCE, proxies, dns, store);
+        test.await;
     }
 
     /// Mark whether a triggered health check is currently running.
@@ -272,7 +239,7 @@ impl GroupBase {
             *failed_time = Instant::now();
         } else {
             // Check if within test_timeout window
-            if failed_time.elapsed() > Duration::from_millis(self.test_timeout) {
+            if failed_time.elapsed() > self.probe.timeout {
                 self.failed_times.store(0, Ordering::Relaxed);
                 return;
             }
@@ -297,18 +264,19 @@ impl GroupBase {
 
     /// mihomo compat: GroupBase.Touch() in groupbase.go
     pub(crate) fn touch(&self) {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-        self.last_touch.store(now, Ordering::Relaxed);
+        *self.last_touch.lock() = Some(Instant::now());
     }
 }
 
 /// Trait implemented by all proxy group types.
 pub trait ProxyGroup: Send + Sync {
+    /// What it has in common with every other group.
+    fn base(&self) -> &GroupBase;
+
     /// The display name of this group.
-    fn name(&self) -> &str;
+    fn name(&self) -> &str {
+        self.base().name()
+    }
 
     /// The group type string (e.g. "Selector", "URLTest").
     fn group_type(&self) -> &str;
@@ -317,7 +285,9 @@ pub trait ProxyGroup: Send + Sync {
     fn now(&self) -> String;
 
     /// All proxy names in this group.
-    fn all(&self) -> Vec<String>;
+    fn all(&self) -> Vec<String> {
+        self.base().all()
+    }
 
     /// Manually select a proxy by name. Returns true if the proxy exists in the group.
     /// For Selector: normal selection. For URLTest/Fallback: force-pin (mihomo compat).
@@ -334,11 +304,14 @@ pub trait ProxyGroup: Send + Sync {
         String::new()
     }
 
-    /// Resolve the group to a concrete outbound handler using the proxy map.
-    fn get_proxy(
-        &self,
-        proxies: &HashMap<String, Arc<dyn OutboundHandler>>,
-    ) -> Option<Arc<dyn OutboundHandler>>;
+    /// The member `flow` goes through, unless there is none at all. Without a
+    /// connection to make this is only a look at the group.
+    ///
+    /// mihomo compat: `Unwrap(metadata, touch)`.
+    fn pick(&self, flow: Option<&Flow<'_>>) -> Option<String> {
+        let _ = flow;
+        Some(self.now()).filter(|name| !name.is_empty())
+    }
 
     /// Called when a connection through this group's proxy fails.
     /// mihomo compat: matches GroupBase.onDialFailed() in groupbase.go
@@ -350,16 +323,19 @@ pub trait ProxyGroup: Send + Sync {
 
     /// Touch the group to mark it as recently used (for lazy health checks).
     /// mihomo compat: matches GroupBase.Touch() in groupbase.go
-    fn touch(&self) {}
+    fn touch(&self) {
+        self.base().touch();
+    }
 
-    /// Upcast to `Any` for safe downcasting to the concrete group type
-    /// (used by health.rs to wire background health checks).
-    fn as_any_arc(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync>;
+    /// Called when there are new results of a health check.
+    fn after_health_check(&self) {}
 }
 
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+
+    use futures_util::FutureExt;
 
     use super::*;
 
@@ -391,8 +367,28 @@ mod tests {
         assert!(base.contains("b"));
         assert!(!base.contains("c"));
         assert_eq!(base.max_failed_times, 5);
-        assert_eq!(base.test_timeout, 5000);
-        assert_eq!(base.last_touch_millis(), 0);
+        assert_eq!(base.probe().timeout, Duration::from_secs(5));
+        assert!(!base.is_in_use());
+    }
+
+    /// Regression: with `timeout: 0` every member was dead at once, and with
+    /// `max-failed-times: 0` the second failure led to a check.
+    ///
+    /// mihomo compat: 0 is not set (healthcheck.go NewHealthCheck, groupbase.go
+    /// NewGroupBase).
+    #[test]
+    fn a_limit_of_zero_is_the_default() {
+        let hc = HealthCheckOpts {
+            url: String::new(),
+            interval_secs: 300,
+            max_failed_times: Some(0),
+            test_timeout: Some(0),
+            lazy: false,
+            expected_status: None,
+        };
+        let base = GroupBase::new("grp".to_string(), vec![], hc, Arc::default());
+        assert_eq!(base.max_failed_times, 5);
+        assert_eq!(base.probe().timeout, Duration::from_secs(5));
     }
 
     #[test]
@@ -487,38 +483,28 @@ mod tests {
         // failedTesting is already set, so a triggered pass is never
         // re-entered.
         let base = make_base();
-        let notify = base.health_notify();
+        let is_wanted = || base.health_wanted().now_or_never().is_some();
 
         base.set_health_testing(true);
         base.do_health_check();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), notify.notified())
-                .await
-                .is_err(),
-            "no permit should be stored while a check is running"
-        );
+        assert!(!is_wanted(), "a wanted check is running already");
 
         base.set_health_testing(false);
         base.do_health_check();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), notify.notified())
-                .await
-                .is_ok(),
-            "the loop must be woken once the running check clears"
-        );
+        assert!(is_wanted(), "the loop must be woken");
     }
 
-    #[test]
-    fn touch_records_epoch_millis() {
+    /// Regression: this went by the clock on the wall, which jumps by years
+    /// when a router without a battery first hears from a time server.
+    #[tokio::test(start_paused = true)]
+    async fn a_group_is_in_use_for_an_interval_after_a_connection() {
         let base = make_base();
         base.touch();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        let touched = base.last_touch_millis();
-        assert!(touched > 0);
-        assert!(now.saturating_sub(touched) < 5_000);
+        assert!(base.is_in_use());
+        tokio::time::advance(Duration::from_secs(299)).await;
+        assert!(base.is_in_use());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!base.is_in_use());
     }
 
     #[test]

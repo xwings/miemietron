@@ -8,14 +8,13 @@
 ///   [salt][encrypted(addr_header + data) + tag]
 ///   Each packet has a fresh random salt, so its nonce is all zeroes.
 /// SS2022 (`shadowaead_2022/method.go`): see [`Session2022`].
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use anyhow::{anyhow, bail, Result};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use rand::{Rng, RngCore};
-use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tracing::debug;
 
@@ -24,8 +23,8 @@ use super::aead::{
     psk_hash, unix_now, AeadCipher, AesBlock, CipherCore, NONCE_LEN, TAG_LEN,
 };
 use super::stream::{Direction, StreamCipher};
-use crate::common::addr::Address;
-use crate::transport::tcp::ConnectOpts;
+use crate::common::addr::{decode_socks5, Address};
+use crate::transport::tcp::{self, ConnectOpts};
 
 /// Nonce for legacy AEAD UDP packets — always zero (each packet has a fresh salt/key).
 const ZERO_NONCE: [u8; NONCE_LEN] = [0u8; NONCE_LEN];
@@ -380,7 +379,7 @@ impl Session2022 {
         let padding_len = take(&mut rest, 2)?;
         let padding_len = u16::from_be_bytes([padding_len[0], padding_len[1]]);
         take(&mut rest, padding_len as usize)?;
-        let (addr, addr_len) = parse_address(rest)?;
+        let (addr, addr_len) = decode_socks5(rest)?;
 
         let data_at = body.len() - rest.len() + addr_len;
         let mut data = body;
@@ -487,7 +486,7 @@ impl PacketCodec {
         };
 
         // Parse the address header from the decrypted payload
-        let (addr, header_len) = parse_address(&plaintext)?;
+        let (addr, header_len) = decode_socks5(&plaintext)?;
         plaintext.drain(..header_len);
         Ok((addr, plaintext))
     }
@@ -512,29 +511,7 @@ impl SsUdpSocket {
         codec: PacketCodec,
         opts: &ConnectOpts,
     ) -> Result<Self> {
-        let (domain, unspecified) = match server_addr {
-            SocketAddr::V4(_) => (Domain::IPV4, IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
-            SocketAddr::V6(_) => (Domain::IPV6, IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
-        };
-        let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-
-        #[cfg(target_os = "linux")]
-        {
-            if let Some(mark) = opts.routing_mark {
-                socket.set_mark(mark)?;
-            }
-            let iface = opts
-                .interface
-                .clone()
-                .or_else(crate::transport::tcp::default_outbound_interface_public);
-            if let Some(iface) = iface {
-                socket.bind_device(Some(iface.as_bytes()))?;
-            }
-        }
-
-        socket.bind(&SocketAddr::new(unspecified, 0).into())?;
-        socket.set_nonblocking(true)?;
-        let socket = UdpSocket::from_std(socket.into())?;
+        let socket = tcp::udp_socket(server_addr.ip(), opts)?;
         socket.connect(server_addr).await?;
 
         Ok(Self {
@@ -595,117 +572,12 @@ impl crate::proxy::OutboundPacketConn for SsUdpSocket {
     }
 }
 
-/// Parse a Shadowsocks address header from `data`.
-/// Returns `(Address, bytes_consumed)`.
-///
-/// Format: `[addr_type(1)][addr_data][port(2 BE)]`
-fn parse_address(data: &[u8]) -> Result<(Address, usize)> {
-    if data.is_empty() {
-        return Err(anyhow!("SS UDP: empty address data"));
-    }
-
-    match data[0] {
-        0x01 => {
-            // IPv4: 1 + 4 + 2 = 7 bytes
-            if data.len() < 7 {
-                return Err(anyhow!("SS UDP: truncated IPv4 address"));
-            }
-            let ip = std::net::Ipv4Addr::new(data[1], data[2], data[3], data[4]);
-            let port = u16::from_be_bytes([data[5], data[6]]);
-            Ok((
-                Address::Ip(SocketAddr::new(std::net::IpAddr::V4(ip), port)),
-                7,
-            ))
-        }
-        0x03 => {
-            // Domain: 1 + 1(len) + domain + 2(port)
-            if data.len() < 2 {
-                return Err(anyhow!("SS UDP: truncated domain address"));
-            }
-            let domain_len = data[1] as usize;
-            let total = 1 + 1 + domain_len + 2;
-            if data.len() < total {
-                return Err(anyhow!("SS UDP: truncated domain address data"));
-            }
-            let domain = String::from_utf8(data[2..2 + domain_len].to_vec())
-                .map_err(|_| anyhow!("SS UDP: invalid domain encoding"))?;
-            let port = u16::from_be_bytes([data[2 + domain_len], data[3 + domain_len]]);
-            Ok((Address::Domain(domain, port), total))
-        }
-        0x04 => {
-            // IPv6: 1 + 16 + 2 = 19 bytes
-            if data.len() < 19 {
-                return Err(anyhow!("SS UDP: truncated IPv6 address"));
-            }
-            let mut octets = [0u8; 16];
-            octets.copy_from_slice(&data[1..17]);
-            let ip = std::net::Ipv6Addr::from(octets);
-            // mihomo compat: sing reports an IPv4-mapped source as IPv4
-            // (`Socksaddr.Unwrap`).
-            let ip = ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4);
-            let port = u16::from_be_bytes([data[17], data[18]]);
-            Ok((Address::Ip(SocketAddr::new(ip, port)), 19))
-        }
-        other => Err(anyhow!("SS UDP: unknown address type 0x{other:02x}")),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::aead::encode_address;
     use super::super::test_support::{legacy_subkey, Key, UdpServer2022};
     use super::*;
     use crate::common::addr::Address;
-
-    #[test]
-    fn test_parse_address_ipv4() {
-        // addr_type=1, ip=1.2.3.4, port=443
-        let data = [0x01, 1, 2, 3, 4, 0x01, 0xBB];
-        let (addr, len) = parse_address(&data).unwrap();
-        assert_eq!(len, 7);
-        match addr {
-            Address::Ip(sa) => {
-                assert_eq!(
-                    sa.ip(),
-                    std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 2, 3, 4))
-                );
-                assert_eq!(sa.port(), 443);
-            }
-            _ => panic!("expected IP address"),
-        }
-    }
-
-    #[test]
-    fn test_parse_address_domain() {
-        // addr_type=3, len=11, "example.com", port=8080
-        let mut data = vec![0x03, 11];
-        data.extend_from_slice(b"example.com");
-        data.extend_from_slice(&8080u16.to_be_bytes());
-        let (addr, len) = parse_address(&data).unwrap();
-        assert_eq!(len, 15);
-        match addr {
-            Address::Domain(d, p) => {
-                assert_eq!(d, "example.com");
-                assert_eq!(p, 8080);
-            }
-            _ => panic!("expected domain address"),
-        }
-    }
-
-    #[test]
-    fn test_parse_address_ipv6() {
-        let mut data = vec![0x04];
-        data.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]); // ::1
-        data.extend_from_slice(&80u16.to_be_bytes());
-        let (addr, len) = parse_address(&data).unwrap();
-        assert_eq!(len, 19);
-        match addr {
-            Address::Ip(sa) => {
-                assert_eq!(sa.port(), 80);
-            }
-            _ => panic!("expected IP address"),
-        }
-    }
 
     #[test]
     fn test_encrypt_decrypt_roundtrip() {
@@ -787,7 +659,7 @@ mod tests {
         assert_eq!(plaintext, original_plaintext);
 
         // Parse the address back
-        let (addr, hdr_len) = parse_address(&plaintext).unwrap();
+        let (addr, hdr_len) = decode_socks5(&plaintext).unwrap();
         assert_eq!(addr, target);
         assert_eq!(&plaintext[hdr_len..], payload);
     }
@@ -1023,7 +895,7 @@ mod tests {
             let seen = UdpServer2022::new(method, &chain, 0).open(&captured);
             assert_eq!(seen.data, b"captured datagram");
             assert_eq!(seen.padding_len, 0);
-            let (target, _) = parse_address(&seen.target).unwrap();
+            let (target, _) = decode_socks5(&seen.target).unwrap();
             assert_eq!(target.host(), "10.9.8.7");
 
             let (psk, identity_psks) = psks.split_last().unwrap();

@@ -9,45 +9,36 @@
 //! This is the mechanism OpenClash uses to funnel FakeIP TCP traffic into
 //! the proxy core.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
+use socket2::SockRef;
 use std::mem::MaybeUninit;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
-use tokio::net::TcpListener;
+use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
-use crate::conn::ConnectionManager;
+use crate::common::listen;
+use crate::conn::{ConnectionManager, Inbound, InboundType};
+use crate::transport::tcp::configure_accepted;
 
 /// SO_ORIGINAL_DST constant (not always in libc).
 const SO_ORIGINAL_DST: libc::c_int = 80;
 
-/// Run a transparent TCP proxy listener on the given port.
+/// Run a transparent TCP proxy listener on the given address.
 ///
 /// For each accepted connection:
 /// 1. Recover the original destination via `getsockopt(SO_ORIGINAL_DST)`
 /// 2. Hand the connection to `ConnectionManager::handle_tcp`
-pub async fn run_redir_listener(port: u16, conn_manager: Arc<ConnectionManager>) -> Result<()> {
+pub async fn run_redir(addr: SocketAddr, conn_manager: Arc<ConnectionManager>) -> Result<()> {
     // mihomo compat: simple TCP listener, no IP_TRANSPARENT (that's for TPROXY).
     // iptables REDIRECT changes the destination to localhost:port, so a regular
     // TCP listener is sufficient. SO_ORIGINAL_DST recovers the original destination.
-    let addr = format!("0.0.0.0:{port}");
-    let listener = TcpListener::bind(&addr)
-        .await
-        .with_context(|| format!("failed to bind redir listener on {addr}"))?;
-
-    info!("Transparent TCP (redir-port) listening on {}", addr);
+    let listener = listen::tcp(addr)?;
+    info!("Redirect proxy listening at: {}", listener.local_addr()?);
 
     loop {
-        let (stream, src) = match listener.accept().await {
-            Ok(v) => v,
-            Err(e) => {
-                warn!("Redir accept error: {}", e);
-                continue;
-            }
-        };
-        crate::transport::tcp::apply_inbound_keepalive(&stream);
-
+        let (stream, src) = listen::accept(&listener).await;
         let orig_dst = match get_original_dst(stream.as_raw_fd()) {
             Ok(dst) => dst,
             Err(e) => {
@@ -55,68 +46,29 @@ pub async fn run_redir_listener(port: u16, conn_manager: Arc<ConnectionManager>)
                 continue;
             }
         };
-
-        // mihomo compat: no SO_MARK on accepted inbound sockets.
-        // mihomo's redir only calls keepalive.TCPKeepAlive(conn).
-        // GID 65534 handles firewall bypass for outbound.
-
-        debug!("Redir TCP {} -> {} (original)", src, orig_dst);
-
-        let cm = conn_manager.clone();
-        tokio::spawn(async move {
-            if let Err(e) = cm.handle_tcp_typed(src, orig_dst, stream, "redir").await {
-                debug!("Redir TCP {} -> {} error: {}", src, orig_dst, e);
-            }
-        });
+        let Ok(address) = stream.local_addr() else {
+            continue;
+        };
+        let inbound = Inbound::new(InboundType::Redir, "DEFAULT-REDIR", src).at(address);
+        carry(&conn_manager, inbound, orig_dst, stream);
     }
 }
 
-/// Run a transparent TCP proxy listener using TPROXY on the given port.
+/// Run a transparent TCP proxy listener using TPROXY on the given address.
 ///
 /// Unlike REDIRECT (redir-port), TPROXY preserves the original destination
 /// on the socket itself. The kernel delivers packets to the listening socket
 /// with the original destination intact, so `stream.local_addr()` returns
-/// the original destination. The socket must be bound with `IP_TRANSPARENT`.
-///
-/// For each accepted connection:
-/// 1. Read the original destination from `stream.local_addr()`
-/// 2. Set `SO_MARK` on the accepted socket for routing bypass
-/// 3. Hand the connection to `ConnectionManager::handle_tcp`
-pub async fn run_tproxy_tcp_listener(
-    port: u16,
-    conn_manager: Arc<ConnectionManager>,
-) -> Result<()> {
-    // Create a raw socket so we can set IP_TRANSPARENT before bind
-    let socket = socket2::Socket::new(
-        socket2::Domain::IPV4,
-        socket2::Type::STREAM,
-        Some(socket2::Protocol::TCP),
-    )?;
-    socket.set_reuse_address(true)?;
-
-    // Set IP_TRANSPARENT so the kernel delivers TPROXY-redirected packets to us
-    crate::stack::system::set_ip_transparent(&socket)?;
-
-    socket.bind(&socket2::SockAddr::from(SocketAddr::from((
-        [0, 0, 0, 0],
-        port,
-    ))))?;
-    socket.listen(1024)?;
-    socket.set_nonblocking(true)?;
-
-    let listener = TcpListener::from_std(socket.into())?;
-    info!("Transparent TCP (TPROXY) listening on 0.0.0.0:{}", port);
+/// the original destination. The socket must have `IP_TRANSPARENT`.
+pub async fn run_tproxy(addr: SocketAddr, conn_manager: Arc<ConnectionManager>) -> Result<()> {
+    let listener = listen::tcp(addr)?;
+    // The kernel only delivers TPROXY-redirected packets to such a socket.
+    crate::stack::system::set_ip_transparent(&SockRef::from(&listener));
+    let address = listener.local_addr()?;
+    info!("TProxy server listening at: {address}");
 
     loop {
-        let (stream, src) = match listener.accept().await {
-            Ok(v) => v,
-            Err(e) => {
-                warn!("TPROXY TCP accept error: {}", e);
-                continue;
-            }
-        };
-        crate::transport::tcp::apply_inbound_keepalive(&stream);
-
+        let (stream, src) = listen::accept(&listener).await;
         // For TPROXY, local_addr() IS the original destination
         let orig_dst = match stream.local_addr() {
             Ok(dst) => dst,
@@ -125,18 +77,33 @@ pub async fn run_tproxy_tcp_listener(
                 continue;
             }
         };
-
-        // mihomo compat: no SO_MARK on accepted inbound sockets.
-
-        debug!("TPROXY TCP {} -> {} (original)", src, orig_dst);
-
-        let cm = conn_manager.clone();
-        tokio::spawn(async move {
-            if let Err(e) = cm.handle_tcp_typed(src, orig_dst, stream, "tproxy").await {
-                debug!("TPROXY TCP {} -> {} error: {}", src, orig_dst, e);
-            }
-        });
+        let inbound = Inbound::new(InboundType::Tproxy, "DEFAULT-TPROXY", src).at(address);
+        carry(&conn_manager, inbound, orig_dst, stream);
     }
+}
+
+/// Leave a connection to the ConnectionManager, in a task of its own.
+///
+/// mihomo compat: no SO_MARK on accepted inbound sockets. GID 65534 handles
+/// firewall bypass for outbound.
+fn carry(
+    conn_manager: &Arc<ConnectionManager>,
+    inbound: Inbound,
+    orig_dst: SocketAddr,
+    stream: TcpStream,
+) {
+    configure_accepted(&stream);
+    let what = format!("{} TCP {inbound} -> {orig_dst}", inbound.kind.as_str());
+    debug!("{what} (original)");
+    let conn_manager = conn_manager.clone();
+    tokio::spawn(async move {
+        if let Err(e) = conn_manager
+            .handle_tcp(inbound, orig_dst.into(), stream)
+            .await
+        {
+            debug!("{what} error: {e}");
+        }
+    });
 }
 
 /// Retrieve the original destination address of a redirected TCP connection
@@ -192,4 +159,27 @@ fn get_original_dst(fd: std::os::unix::io::RawFd) -> std::io::Result<SocketAddr>
     }
 
     Err(std::io::Error::last_os_error())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conn::test_support::manager;
+    use tokio::net::TcpListener;
+
+    /// Regression: the end of an answer that comes in small pieces reached the
+    /// client 40 ms late.
+    #[tokio::test]
+    async fn clients_get_small_segments_at_once() {
+        let manager = Arc::new(manager("{}").await);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = TcpStream::connect(addr).await.unwrap();
+        let (stream, src) = listener.accept().await.unwrap();
+        let socket = SockRef::from(&stream).try_clone().unwrap();
+        assert!(!socket.nodelay().unwrap());
+        let inbound = Inbound::new(InboundType::Redir, "DEFAULT-REDIR", src);
+        carry(&manager, inbound, addr, stream);
+        assert!(socket.nodelay().unwrap());
+    }
 }

@@ -1,94 +1,129 @@
-use std::net::SocketAddr;
-use std::sync::RwLock;
+//! Outbound sockets: their options, and TCP connects.
+
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
-use anyhow::Result;
-use socket2::{Domain, Protocol, Socket, Type};
-use tokio::net::TcpStream;
+use anyhow::{anyhow, Result};
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use parking_lot::{Mutex, RwLock};
+use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
+use tokio::net::{TcpStream, UdpSocket};
 
-/// mihomo compat: `dialer.DefaultInterface` — the explicit top-level
-/// `interface-name` from the config, applied at config load and on every
-/// reload (`hub/executor/executor.go:412`).
-static CONFIG_OUTBOUND_INTERFACE: RwLock<Option<String>> = RwLock::new(None);
+use super::egress::Finder;
+use crate::common::addr::is_global_unicast;
+use crate::config::MiemieConfig;
 
-/// mihomo compat: `dialer.DefaultInterfaceFinder` — the physical default
-/// interface discovered by TUN `auto-detect-interface`. Outbound sockets bind
-/// to it so the proxy's own traffic bypasses the TUN; this is how mihomo avoids
-/// routing loops, NOT via a firewall mark on our sockets.
+/// Go's `net.KeepAliveConfig` defaults, for a setting of 0 in the config.
+const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(15);
+const KEEP_ALIVE_PROBES: u32 = 9;
+
+/// The settings of the running config that apply to every socket.
 ///
-/// Kept in a slot separate from the configured interface so a config reload
-/// that omits `interface-name` doesn't wipe the auto-detected value.
-static DETECTED_OUTBOUND_INTERFACE: RwLock<Option<String>> = RwLock::new(None);
-
-/// Set (or clear) the configured global outbound interface (`interface-name`).
-pub fn set_default_outbound_interface(iface: Option<String>) {
-    if let Ok(mut guard) = CONFIG_OUTBOUND_INTERFACE.write() {
-        *guard = iface;
-    }
+/// mihomo compat: they are process-wide there as well (component/dialer,
+/// component/keepalive): stored by hub/executor/executor.go updateGeneral at
+/// config load and on every reload, changed by `PATCH /configs`.
+struct Settings {
+    /// `interface-name` (`dialer.DefaultInterface`).
+    interface: Option<String>,
+    /// `routing-mark` (`dialer.DefaultRoutingMark`). Without it no socket is
+    /// marked: OpenClash's firewall rules know our traffic by its GID.
+    routing_mark: Option<u32>,
+    /// `tcp-concurrent`.
+    tcp_concurrent: bool,
+    keep_alive: KeepAlive,
 }
 
-/// Set (or clear) the auto-detected default interface (TUN loop avoidance).
-pub fn set_detected_outbound_interface(iface: Option<String>) {
-    if let Ok(mut guard) = DETECTED_OUTBOUND_INTERFACE.write() {
-        *guard = iface;
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KeepAlive {
+    /// `disable-keep-alive`, inverted.
+    enabled: bool,
+    idle: Duration,
+    interval: Duration,
 }
 
-/// mihomo compat: `dialer.go:89-95` — a dial's own `interface-name` wins, then
-/// the configured `DefaultInterface`, then the auto-detect finder.
-fn default_outbound_interface() -> Option<String> {
-    let configured = CONFIG_OUTBOUND_INTERFACE
-        .read()
-        .ok()
-        .and_then(|g| g.clone());
-    configured.or_else(|| {
-        DETECTED_OUTBOUND_INTERFACE
-            .read()
-            .ok()
-            .and_then(|g| g.clone())
-    })
+static SETTINGS: RwLock<Settings> = RwLock::new(Settings {
+    interface: None,
+    routing_mark: None,
+    tcp_concurrent: false,
+    keep_alive: KeepAlive {
+        enabled: true,
+        idle: DEFAULT_KEEP_ALIVE,
+        interval: DEFAULT_KEEP_ALIVE,
+    },
+});
+
+/// mihomo compat: `dialer.DefaultInterfaceFinder`, set by a TUN with
+/// `auto-detect-interface`. Sockets without a configured interface are bound to
+/// the one it finds, so that the proxy's own traffic bypasses the TUN; this is
+/// how mihomo avoids routing loops, NOT via a firewall mark on our sockets.
+static FINDER: Mutex<Option<Finder>> = Mutex::new(None);
+
+/// Take the socket settings over from a config.
+pub fn configure(config: &MiemieConfig) {
+    *SETTINGS.write() = Settings::of(config);
 }
 
-/// Public accessor for the global default outbound interface (used by the
-/// DIRECT UDP path to bind its socket for loop avoidance).
-pub fn default_outbound_interface_public() -> Option<String> {
-    default_outbound_interface()
-}
-
-/// Create an unconnected UDP socket bound to the global default outbound
-/// interface (when one is set).
-///
-/// mihomo compat: the DNS client dials through `component/dialer`
-/// (`dns/client.go:38,68`), so upstream DNS sockets pick up `DefaultInterface`
-/// exactly like any other outbound (`dialer.go:183-189` ListenPacket). A bare
-/// `UdpSocket::bind("0.0.0.0:0")` egresses on the kernel default route instead,
-/// which is wrong whenever `interface-name` names something that is not the
-/// default route (e.g. an LTE `wwan0` on a multi-wan router).
-pub fn bind_udp_default_interface() -> Result<tokio::net::UdpSocket> {
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-
-    #[cfg(target_os = "linux")]
-    {
-        if let Some(iface) = default_outbound_interface() {
-            socket.bind_device(Some(iface.as_bytes()))?;
+impl Settings {
+    fn of(config: &MiemieConfig) -> Self {
+        let seconds = |setting: u64| match setting {
+            0 => DEFAULT_KEEP_ALIVE,
+            seconds => Duration::from_secs(seconds),
+        };
+        Self {
+            interface: config.interface_name.clone().filter(|i| !i.is_empty()),
+            routing_mark: config.routing_mark.filter(|mark| *mark != 0),
+            tcp_concurrent: config.tcp_concurrent,
+            keep_alive: KeepAlive {
+                enabled: !config.disable_keep_alive,
+                idle: seconds(config.keep_alive_idle),
+                interval: seconds(config.keep_alive_interval),
+            },
         }
     }
-
-    socket.bind(&SocketAddr::from(([0, 0, 0, 0], 0)).into())?;
-    socket.set_nonblocking(true)?;
-    Ok(tokio::net::UdpSocket::from_std(socket.into())?)
 }
 
-/// Connect options for outbound TCP connections.
+/// The `interface-name` in force.
+pub fn configured_interface() -> Option<String> {
+    SETTINGS.read().interface.clone()
+}
+
+/// Change `interface-name`; an empty name clears it.
+pub fn set_configured_interface(name: &str) {
+    SETTINGS.write().interface = (!name.is_empty()).then(|| name.to_string());
+}
+
+/// The `tcp-concurrent` in force.
+pub fn tcp_concurrent() -> bool {
+    SETTINGS.read().tcp_concurrent
+}
+
+/// Change `tcp-concurrent`.
+pub fn set_tcp_concurrent(enabled: bool) {
+    SETTINGS.write().tcp_concurrent = enabled;
+}
+
+/// From now on find out which interface leads to a destination, other than the
+/// TUN called `name`. Without one there is nothing to stay clear of.
+pub fn bypass_tun(name: Option<&str>) {
+    *FINDER.lock() = name.map(Finder::new);
+}
+
+/// The interface sockets that don't name one themselves leave through, unless
+/// their destination is on a network of this machine.
+///
+/// mihomo compat: dialer.go dialContext — `DefaultInterface`, then the finder.
+pub fn default_interface() -> Option<String> {
+    configured_interface().or_else(|| FINDER.lock().as_mut()?.default_interface())
+}
+
+/// Options for an outbound socket, set per proxy.
 #[derive(Default)]
 pub struct ConnectOpts {
     pub interface: Option<String>,
     pub routing_mark: Option<u32>,
     pub tfo: bool,
-    /// mihomo compat: keepalive settings from config.
-    pub keep_alive_idle: Duration,
-    pub keep_alive_interval: Duration,
-    pub disable_keep_alive: bool,
 }
 
 impl ConnectOpts {
@@ -98,131 +133,355 @@ impl ConnectOpts {
             routing_mark: config.routing_mark,
             interface: config.interface_name.clone(),
             tfo: config.tfo.unwrap_or(false),
-            keep_alive_idle: Duration::from_secs(config.keep_alive_idle.unwrap_or(0)),
-            keep_alive_interval: Duration::from_secs(config.keep_alive_interval.unwrap_or(0)),
-            disable_keep_alive: config.disable_keep_alive.unwrap_or(false),
         }
     }
+
+    /// Give a socket for traffic with `remote` its firewall mark and its
+    /// interface: the proxy's own setting, else the default one.
+    #[cfg(target_os = "linux")]
+    fn set_egress(&self, socket: &Socket, remote: IpAddr) -> io::Result<()> {
+        if let Some(mark) = self.routing_mark.or(SETTINGS.read().routing_mark) {
+            socket.set_mark(mark)?;
+        }
+        let configured = self.interface.clone().or_else(configured_interface);
+        let interface = match (configured, &mut *FINDER.lock()) {
+            (None, Some(finder)) => Some(finder.interface_to(remote)?),
+            (configured, _) => configured,
+        };
+        if let Some(interface) = interface {
+            socket.bind_device(Some(interface.as_bytes()))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn set_egress(&self, _socket: &Socket, _remote: IpAddr) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// An unconnected UDP socket for traffic with `remote`.
+///
+/// mihomo compat: dialer.go ListenPacket — everything that speaks UDP dials
+/// through it, the DNS client included, so all of it leaves through
+/// `interface-name`. A local peer is not to be reached through that one.
+pub fn udp_socket(remote: IpAddr, opts: &ConnectOpts) -> Result<UdpSocket> {
+    Ok(bound_udp_socket(remote.is_ipv6(), remote, opts)?)
+}
+
+/// An unconnected UDP socket for traffic with `remote` first and then with
+/// others, whatever their address family, and whether it is an IPv6 one. That
+/// one knows IPv4 addresses as `::ffff:a.b.c.d`.
+///
+/// mihomo compat: Go's net.ListenPacket("udp", ""), as DIRECT calls it.
+pub fn dual_stack_udp_socket(remote: IpAddr, opts: &ConnectOpts) -> Result<(UdpSocket, bool)> {
+    match bound_udp_socket(true, remote, opts) {
+        // There is no IPv6 on this system, or it is out of order.
+        Err(_) if remote.is_ipv4() => Ok((udp_socket(remote, opts)?, false)),
+        socket => Ok((socket?, true)),
+    }
+}
+
+fn bound_udp_socket(is_ipv6: bool, remote: IpAddr, opts: &ConnectOpts) -> io::Result<UdpSocket> {
+    let (domain, unspecified) = match is_ipv6 {
+        false => (Domain::IPV4, IpAddr::from(Ipv4Addr::UNSPECIFIED)),
+        true => (Domain::IPV6, IpAddr::from(Ipv6Addr::UNSPECIFIED)),
+    };
+    let socket = packet_socket(domain, remote, Type::DGRAM, Protocol::UDP, opts)?;
+    if is_ipv6 {
+        socket.set_only_v6(false)?;
+    }
+    socket.bind(&SocketAddr::new(unspecified, 0).into())?;
+    UdpSocket::from_std(socket.into())
+}
+
+/// A socket for ICMP messages with `remote`: a raw one, or as `Type::DGRAM`
+/// the kind that unprivileged processes may open.
+///
+/// mihomo compat: dialer.go ICMPControl.
+pub fn icmp_socket(remote: IpAddr, kind: Type) -> io::Result<UdpSocket> {
+    let (domain, protocol) = match remote {
+        IpAddr::V4(_) => (Domain::IPV4, Protocol::ICMPV4),
+        IpAddr::V6(_) => (Domain::IPV6, Protocol::ICMPV6),
+    };
+    let socket = packet_socket(domain, remote, kind, protocol, &ConnectOpts::default())?;
+    socket.connect(&SocketAddr::new(remote, 0).into())?;
+    UdpSocket::from_std(socket.into())
+}
+
+fn packet_socket(
+    domain: Domain,
+    remote: IpAddr,
+    kind: Type,
+    protocol: Protocol,
+    opts: &ConnectOpts,
+) -> io::Result<Socket> {
+    let socket = Socket::new(domain, kind, Some(protocol))?;
+    if !remote.is_loopback() {
+        opts.set_egress(&socket, remote)?;
+    }
+    socket.set_nonblocking(true)?;
+    Ok(socket)
+}
+
+/// Connect to one of `ips`, whichever way `tcp-concurrent` says.
+pub async fn connect_any(ips: &[IpAddr], port: u16, opts: &ConnectOpts) -> Result<TcpStream> {
+    let dial = |ip: &IpAddr| connect(SocketAddr::new(*ip, port), opts);
+    dial_any(ips, tcp_concurrent(), dial).await
+}
+
+/// Dial all of `ips` at once, the first to answer wins, or those of a family
+/// one after the other until one does.
+///
+/// mihomo compat: dialer.go parallelDialContext, dualStackDialContext and
+/// serialDialContext — when all fail, every error is reported (`errors.Join`).
+async fn dial_any<'a, T, F>(
+    ips: &'a [IpAddr],
+    at_once: bool,
+    dial: impl Fn(&'a IpAddr) -> F,
+) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    let of_family = |is_ipv4| ips.iter().filter(move |ip| ip.is_ipv4() == is_ipv4);
+    let dial = |ip: &'a IpAddr| {
+        let dial = dial(ip);
+        async move { (ip.is_ipv4(), dial.await) }
+    };
+    let (mut ipv4, mut ipv6) = (of_family(true), of_family(false));
+    let first = if at_once { ips.len() } else { 1 };
+    let mut dials = FuturesUnordered::new();
+    dials.extend(
+        ipv4.by_ref()
+            .take(first)
+            .chain(ipv6.by_ref().take(first))
+            .map(dial),
+    );
+    let mut errors = Vec::new();
+    while let Some((is_ipv4, outcome)) = dials.next().await {
+        match outcome {
+            Ok(connection) => return Ok(connection),
+            Err(e) => errors.push(e.to_string()),
+        }
+        let next = if is_ipv4 { ipv4.next() } else { ipv6.next() };
+        dials.extend(next.map(dial));
+    }
+    Err(anyhow!(errors.join("\n")))
 }
 
 /// Create a TCP connection with the given options.
 pub async fn connect(addr: SocketAddr, opts: &ConnectOpts) -> Result<TcpStream> {
-    let domain = if addr.is_ipv4() {
-        Domain::IPV4
-    } else {
-        Domain::IPV6
-    };
-
-    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-    // mihomo compat: Go's net.Dialer enables TCP_NODELAY by default. Delaying
-    // small TLS records here stalls REALITY and nested TLS handshakes.
-    socket.set_nodelay(true)?;
-
-    // Set SO_MARK for TUN loop prevention
-    if let Some(mark) = opts.routing_mark {
-        #[cfg(target_os = "linux")]
-        {
-            socket.set_mark(mark)?;
+    let dial = async {
+        let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+        // mihomo compat: Go's net.Dialer enables TCP_NODELAY by default. Delaying
+        // small TLS records here stalls REALITY and nested TLS handshakes.
+        socket.set_nodelay(true)?;
+        // mihomo compat: component/dialer/bind_linux.go, mark_linux.go leave
+        // the sockets of loopback and link-local destinations alone.
+        if is_global_unicast(&addr.ip()) {
+            opts.set_egress(&socket, addr.ip())?;
         }
-    }
 
-    // Bind to a specific interface: the proxy's own setting wins, otherwise
-    // fall back to the global auto-detected default interface (loop avoidance).
-    #[cfg(target_os = "linux")]
-    {
-        let iface = opts.interface.clone().or_else(default_outbound_interface);
-        if let Some(iface) = iface {
-            socket.bind_device(Some(iface.as_bytes()))?;
-        }
-    }
-
-    // Set TCP Fast Open
-    if opts.tfo {
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::io::AsRawFd;
-            // TCP_FASTOPEN_CONNECT = 30
-            let fd = socket.as_raw_fd();
-            let val: libc::c_int = 1;
-            unsafe {
-                libc::setsockopt(
-                    fd,
-                    libc::IPPROTO_TCP,
-                    30, // TCP_FASTOPEN_CONNECT
-                    &val as *const _ as *const libc::c_void,
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                );
+        // Set TCP Fast Open
+        if opts.tfo {
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::io::AsRawFd;
+                // TCP_FASTOPEN_CONNECT = 30
+                let fd = socket.as_raw_fd();
+                let val: libc::c_int = 1;
+                unsafe {
+                    libc::setsockopt(
+                        fd,
+                        libc::IPPROTO_TCP,
+                        30, // TCP_FASTOPEN_CONNECT
+                        &val as *const _ as *const libc::c_void,
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    );
+                }
             }
         }
-    }
 
-    // mihomo compat: TCP keepalive (keepalive.SetNetDialer in dialer.go)
-    if opts.disable_keep_alive {
-        socket.set_keepalive(false)?;
-    } else {
-        socket.set_keepalive(true)?;
-        if opts.keep_alive_idle.as_secs() > 0 {
-            socket.set_tcp_keepalive(
-                &socket2::TcpKeepalive::new()
-                    .with_time(opts.keep_alive_idle)
-                    .with_interval(opts.keep_alive_interval),
-            )?;
+        // mihomo compat: keepalive.SetNetDialer in dialer.go. Go does not mind
+        // times the system refuses.
+        let _ = set_keep_alive(&socket, SETTINGS.read().keep_alive);
+        socket.set_nonblocking(true)?;
+
+        match socket.connect(&addr.into()) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
+            Err(e) => return Err(e),
         }
-    }
+        let stream = TcpStream::from_std(socket.into())?;
 
-    socket.set_nonblocking(true)?;
-
-    let addr2: socket2::SockAddr = addr.into();
-    match socket.connect(&addr2) {
-        Ok(()) => {}
-        Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
-        Err(e) => return Err(e.into()),
-    }
-
-    let std_stream: std::net::TcpStream = socket.into();
-    let stream = TcpStream::from_std(std_stream)?;
-
-    // Wait for connection to complete
-    stream.writable().await?;
-
-    // Check for connection error
-    if let Some(err) = stream.take_error()? {
-        return Err(err.into());
-    }
-
-    Ok(stream)
+        // Wait for connection to complete
+        stream.writable().await?;
+        match stream.take_error()? {
+            Some(e) => Err(e),
+            None => Ok(stream),
+        }
+    };
+    dial.await.map_err(|e| anyhow!("dial tcp {addr}: {e}"))
 }
 
-/// mihomo compat: inbound listeners enable TCP keepalive on accepted sockets
-/// (keepalive.TCPKeepAlive — redir/tproxy call it directly, proxy listeners
-/// inherit it via inbound.Listen's ListenConfig). Without it, half-dead client
-/// connections linger in /connections forever. Honors `disable-keep-alive`.
-pub fn apply_inbound_keepalive(stream: &tokio::net::TcpStream) {
-    if INBOUND_KEEPALIVE_DISABLED.load(std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
-    let sock = socket2::SockRef::from(stream);
-    let _ = sock.set_keepalive(true);
+/// Give an accepted connection the options it should have.
+///
+/// mihomo compat: Go turns TCP_NODELAY on for accepted connections as well. The
+/// end of an answer that comes in small pieces would wait for the client to
+/// acknowledge the beginning, which it does after 40 ms and more. The keepalive
+/// is that of keepalive.TCPKeepAlive (redir, tproxy) and inbound.Listen; without
+/// it, half-dead client connections linger in /connections forever.
+pub fn configure_accepted(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let _ = set_keep_alive(&SockRef::from(stream), SETTINGS.read().keep_alive);
 }
 
-static INBOUND_KEEPALIVE_DISABLED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Set at boot from the config's `disable-keep-alive`.
-pub fn set_inbound_keepalive_disabled(disabled: bool) {
-    INBOUND_KEEPALIVE_DISABLED.store(disabled, std::sync::atomic::Ordering::Relaxed);
+fn set_keep_alive(socket: &Socket, keep_alive: KeepAlive) -> io::Result<()> {
+    if !keep_alive.enabled {
+        return socket.set_keepalive(false);
+    }
+    socket.set_tcp_keepalive(
+        &TcpKeepalive::new()
+            .with_time(keep_alive.idle)
+            .with_interval(keep_alive.interval)
+            .with_retries(KEEP_ALIVE_PROBES),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Regression: accepted connections delayed small segments, so that the end
+    /// of many an answer reached clients 40 ms late.
     #[tokio::test]
-    async fn outbound_tcp_disables_nagle() {
+    async fn no_connection_delays_small_segments() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let stream = connect(listener.local_addr().unwrap(), &ConnectOpts::default())
-            .await
-            .unwrap();
-        assert!(stream.nodelay().unwrap());
+        let addr = listener.local_addr().unwrap();
+        let outbound = connect(addr, &ConnectOpts::default()).await.unwrap();
+        let (inbound, _) = listener.accept().await.unwrap();
+        configure_accepted(&inbound);
+        assert!(outbound.nodelay().unwrap() && inbound.nodelay().unwrap());
+    }
+
+    /// Regression: the idle time and interval reached neither DIRECT
+    /// connections nor accepted ones, which kept the kernel's two hours, and a
+    /// config without the options got 600 s instead of Go's 15.
+    ///
+    /// mihomo compat: component/keepalive — one setting for every socket.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn every_connection_gets_the_configured_keepalive() {
+        let keep_alive = SETTINGS.read().keep_alive;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let outbound = connect(addr, &ConnectOpts::default()).await.unwrap();
+        let (inbound, _) = listener.accept().await.unwrap();
+        configure_accepted(&inbound);
+        for stream in [&outbound, &inbound] {
+            let socket = SockRef::from(stream);
+            assert!(socket.keepalive().unwrap());
+            assert_eq!(socket.keepalive_time().unwrap(), keep_alive.idle);
+            assert_eq!(socket.keepalive_interval().unwrap(), keep_alive.interval);
+            assert_eq!(socket.keepalive_retries().unwrap(), KEEP_ALIVE_PROBES);
+        }
+
+        let disabled = KeepAlive {
+            enabled: false,
+            ..keep_alive
+        };
+        set_keep_alive(&SockRef::from(&outbound), disabled).unwrap();
+        assert!(!SockRef::from(&outbound).keepalive().unwrap());
+
+        for (yaml, enabled, idle, interval) in [
+            ("{}", true, 15, 15),
+            ("{keep-alive-idle: 120}", true, 120, 15),
+            ("{keep-alive-interval: 30}", true, 15, 30),
+            ("{disable-keep-alive: true}", false, 15, 15),
+        ] {
+            let config = MiemieConfig::parse_str(yaml).unwrap();
+            let settings = Settings::of(&config).keep_alive;
+            assert_eq!(settings.enabled, enabled, "{yaml}");
+            assert_eq!(settings.idle.as_secs(), idle, "{yaml}");
+            assert_eq!(settings.interval.as_secs(), interval, "{yaml}");
+        }
+
+        // Regression: with a time the kernel does not take, over nine hours, no
+        // connection was made at all.
+        SETTINGS.write().keep_alive.idle = Duration::from_secs(40_000);
+        let outcome = connect(addr, &ConnectOpts::default()).await;
+        SETTINGS.write().keep_alive = keep_alive;
+        outcome.unwrap();
+    }
+
+    /// Regression: `interface-name` was applied to loopback destinations too,
+    /// so a resolver on the router itself (`nameserver: 127.0.0.1:5335`) or a
+    /// local proxy could not be reached.
+    ///
+    /// mihomo compat: component/dialer/bind_linux.go bindControl, dialer.go
+    /// listenConfig.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn loopback_peers_are_not_reached_through_the_interface() {
+        // Binding to it fails: there is no such device.
+        let opts = ConnectOpts {
+            interface: Some("no-such-dev0".to_string()),
+            ..Default::default()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = listener.local_addr().unwrap();
+        connect(local, &opts).await.unwrap();
+        udp_socket(local.ip(), &opts).unwrap();
+
+        let elsewhere: SocketAddr = "192.0.2.1:9".parse().unwrap();
+        connect(elsewhere, &opts).await.unwrap_err();
+        udp_socket(elsewhere.ip(), &opts).unwrap_err();
+    }
+
+    /// mihomo compat: dialer.go parallelDialContext, dualStackDialContext and
+    /// serialDialContext.
+    #[tokio::test(start_paused = true)]
+    async fn addresses_are_dialed_at_once_or_in_turn() {
+        // 192.0.2.N answers after N seconds, 198.51.100.N refuses at once,
+        // and IPv6 addresses never do either.
+        let dial = |ip: &IpAddr| {
+            let ip = *ip;
+            async move {
+                let IpAddr::V4(v4) = ip else {
+                    return std::future::pending().await;
+                };
+                let [first, .., last] = v4.octets();
+                if first == 198 {
+                    return Err(anyhow!("{ip} refused"));
+                }
+                tokio::time::sleep(Duration::from_secs(last.into())).await;
+                Ok(ip.to_string())
+            }
+        };
+        let ips =
+            |list: &[&str]| -> Vec<IpAddr> { list.iter().map(|ip| ip.parse().unwrap()).collect() };
+
+        let mixed = ips(&["198.51.100.1", "192.0.2.9", "192.0.2.1"]);
+        let started = tokio::time::Instant::now();
+        assert_eq!(dial_any(&mixed, true, dial).await.unwrap(), "192.0.2.1");
+        assert_eq!(started.elapsed().as_secs(), 1);
+        let started = tokio::time::Instant::now();
+        assert_eq!(dial_any(&mixed, false, dial).await.unwrap(), "192.0.2.9");
+        assert_eq!(started.elapsed().as_secs(), 9);
+
+        // A family that leads nowhere does not hold up the other.
+        let both = ips(&["2001:db8::1", "2001:db8::2", "192.0.2.2"]);
+        for at_once in [true, false] {
+            assert_eq!(dial_any(&both, at_once, dial).await.unwrap(), "192.0.2.2");
+        }
+
+        let dead = ips(&["198.51.100.1", "198.51.100.2"]);
+        for at_once in [true, false] {
+            let err = dial_any(&dead, at_once, dial).await.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "198.51.100.1 refused\n198.51.100.2 refused"
+            );
+        }
     }
 }

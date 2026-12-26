@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use parking_lot::{Mutex as PlMutex, RwLock};
 use sha2::{Digest, Sha256};
@@ -24,65 +24,30 @@ use tokio::io::{split as tokio_split, AsyncRead, AsyncWrite};
 use tokio::io::{AsyncWriteExt, ReadHalf, WriteHalf};
 use tracing::debug;
 
+use super::carrier::{unusable_security, warn_if_unusable};
 use super::uot::{self, UotPacketConn};
-use super::{OutboundHandler, OutboundPacketConn, ProxyStream};
+use super::{dial_server, OutboundHandler, OutboundPacketConn, ProxyStream, Unsupported};
 use crate::common::addr::{encode_socks5, Address};
 use crate::config::proxy::ProxyConfig;
 use crate::dns::DnsResolver;
-use crate::transport::tcp::{self, ConnectOpts};
-use crate::transport::tls::{self, TlsOptions};
+use crate::transport::tcp::ConnectOpts;
+use crate::transport::tls::{wrap_tls, TlsOptions};
 
 use padding::{PaddingFactory, SharedPadding};
 use session::{BoxedReader, BoxedWriter, Session};
-
-/// Security layers mihomo's AnyTLS can dial through (anytls.go
-/// `AnyTLSOption`) that are not implemented here, each with the keys whose
-/// zero values make mihomo's `Parse()` treat the block as absent.
-const UNIMPLEMENTED_SECURITY: [(&str, &[&str]); 4] = [
-    ("ech-opts", &["enable"]),
-    ("shadow-tls-opts", &["password", "version"]),
-    (
-        "restls-opts",
-        &["password", "version-hint", "restls-script"],
-    ),
-    ("jls-opts", &["username", "password"]),
-];
-
-fn security_option<'a>(
-    config: &'a ProxyConfig,
-    block: &str,
-    key: &str,
-) -> Option<&'a serde_yaml::Value> {
-    match block {
-        "ech-opts" => config.ech_opts.as_ref()?.get(key),
-        _ => config.extra.get(block)?.get(key),
-    }
-}
-
-/// Go's zero value: what an option decodes to when it is left out.
-fn is_zero(value: &serde_yaml::Value) -> bool {
-    match value {
-        serde_yaml::Value::Null => true,
-        serde_yaml::Value::Bool(set) => !set,
-        serde_yaml::Value::Number(number) => number.as_f64() == Some(0.0),
-        serde_yaml::Value::String(text) => text.is_empty(),
-        _ => false,
-    }
-}
 
 pub struct AnytlsOutbound {
     name: String,
     server: String,
     port: u16,
     password_sha256: [u8; 32],
-    sni: String,
-    alpn: Vec<String>,
-    skip_cert_verify: bool,
-    fingerprint: Option<String>,
+    tls: TlsOptions,
     udp: bool,
     connect_opts: ConnectOpts,
     client_metadata: String,
     disable_reuse: bool,
+    /// Why the server would not understand us.
+    unusable: Option<String>,
 
     padding: SharedPadding,
     session_counter: AtomicU64,
@@ -105,20 +70,12 @@ impl AnytlsOutbound {
             .clone()
             .ok_or_else(|| anyhow!("anytls proxy missing password"))?;
 
-        // mihomo compat: anytls.go NewAnyTLS dials through whichever of these
-        // is configured. Plain TLS in its place is not what the config asked
-        // for, so the proxy fails to load instead.
-        for (block, keys) in UNIMPLEMENTED_SECURITY {
-            let configured = keys
-                .iter()
-                .any(|key| security_option(config, block, key).is_some_and(|v| !is_zero(v)));
-            if configured {
-                return Err(anyhow!(
-                    "anytls proxy {}: {block} is not implemented",
-                    config.name
-                ));
-            }
-        }
+        // mihomo compat: anytls.go NewAnyTLS dials through whichever layer is
+        // configured. Plain TLS in its place is not what the config asked for,
+        // so the proxy fails when it is dialed, as it does there with a pin
+        // that is none.
+        let unusable = unusable_security(config);
+        warn_if_unusable(config, unusable.as_deref());
 
         let password_sha256 = {
             let mut h = Sha256::new();
@@ -129,53 +86,21 @@ impl AnytlsOutbound {
             out
         };
 
-        let sni = config
-            .sni
-            .clone()
-            .or_else(|| config.servername.clone())
-            .unwrap_or_else(|| server.clone());
-
         // mihomo compat: `transport/anytls/session/client.go::NewClient` floor
         // values — anything ≤ 5 s gets pulled up to 30 s. Default 30 s for both
         // the idle timeout and the sweeper interval.
-        let idle_timeout_secs = config
-            .extra
-            .get("idle-session-timeout")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(30);
-        let idle_timeout = Duration::from_secs(if idle_timeout_secs <= 5 {
-            30
-        } else {
-            idle_timeout_secs
-        });
-        let check_interval_secs = config
-            .extra
-            .get("idle-session-check-interval")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(30);
-        let check_interval = Duration::from_secs(if check_interval_secs <= 5 {
-            30
-        } else {
-            check_interval_secs
-        });
-        let min_idle_sessions = config
-            .extra
-            .get("min-idle-session")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize;
+        let seconds = |name| -> Result<Duration> {
+            let seconds = config.option::<i64>(name)?.filter(|seconds| *seconds > 5);
+            Ok(Duration::from_secs(seconds.map_or(30, |s| s as u64)))
+        };
+        let idle_timeout = seconds("idle-session-timeout")?;
+        let check_interval = seconds("idle-session-check-interval")?;
+        let min_idle_sessions = config.option::<i64>("min-idle-session")?;
+        let min_idle_sessions = min_idle_sessions.unwrap_or(0).max(0) as usize;
         // mihomo compat: anytls.go `client-metadata` — what the settings frame
         // announces as `client`. Nothing unless the user asks for it.
-        let client_metadata = config
-            .extra
-            .get("client-metadata")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let disable_reuse = config
-            .extra
-            .get("disable-reuse")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let client_metadata = config.option("client-metadata")?.unwrap_or_default();
+        let disable_reuse = config.option("disable-reuse")?.unwrap_or(false);
 
         let idle_sessions = Arc::new(PlMutex::new(VecDeque::new()));
 
@@ -199,14 +124,19 @@ impl AnytlsOutbound {
             server,
             port,
             password_sha256,
-            sni,
-            alpn: config.alpn.clone().unwrap_or_default(),
-            skip_cert_verify: config.skip_cert_verify.unwrap_or(false),
-            fingerprint: config.client_fingerprint.clone(),
+            tls: match unusable {
+                Some(_) => TlsOptions::default(),
+                None => TlsOptions {
+                    alpn: config.alpn.clone().unwrap_or_default(),
+                    fingerprint: config.client_fingerprint.clone(),
+                    ..TlsOptions::for_node(config)?
+                },
+            },
             udp: config.udp.unwrap_or(false),
             connect_opts: ConnectOpts::from_proxy_config(config),
             client_metadata,
             disable_reuse,
+            unusable,
             padding: Arc::new(RwLock::new(Arc::new(PaddingFactory::default_scheme()))),
             session_counter: AtomicU64::new(0),
             idle_sessions,
@@ -242,17 +172,12 @@ impl AnytlsOutbound {
     }
 
     async fn dial_session(&self, dns: &DnsResolver) -> Result<Arc<Session>> {
-        let ip = dns.resolve_proxy_server(&self.server).await?;
-        let addr = std::net::SocketAddr::new(ip, self.port);
-        let tcp_stream = tcp::connect(addr, &self.connect_opts).await?;
+        if let Some(reason) = &self.unusable {
+            bail!(Unsupported(format!("AnyTLS: {reason}")));
+        }
+        let tcp_stream = dial_server(&self.server, self.port, dns, &self.connect_opts).await?;
 
-        let tls_opts = TlsOptions {
-            sni: self.sni.clone(),
-            skip_cert_verify: self.skip_cert_verify,
-            alpn: self.alpn.clone(),
-            fingerprint: self.fingerprint.clone(),
-        };
-        let tls_stream = tls::wrap_tls(tcp_stream, &tls_opts).await?;
+        let tls_stream = wrap_tls(tcp_stream, &self.tls).await?;
         let session = self.start_session(tls_stream).await?;
 
         let seq = self.session_counter.fetch_add(1, Ordering::AcqRel) + 1;
@@ -313,13 +238,13 @@ impl AnytlsOutbound {
         let session = self
             .get_or_create_session(dns)
             .await
-            .map_err(|e| anyhow!("failed to create session: {e:#}"))?;
+            .context("failed to create session")?;
         // A session whose stream cannot be opened is closed by its handle
         // going away here (mihomo CreateStream: `session.Close()`).
         let stream = session
             .open_stream()
             .await
-            .map_err(|e| anyhow!("failed to create stream: {e}"))?;
+            .map_err(|e| anyhow!("failed to create stream: {e:#}"))?;
         // Hook: on stream close, hand the session back to the idle pool —
         // also when the write below fails.
         let mut stream = PoolOnDrop {
@@ -389,7 +314,7 @@ impl OutboundHandler for AnytlsOutbound {
                 let ip = dns
                     .resolve_real_ip(host)
                     .await
-                    .map_err(|e| anyhow!("can't resolve ip: {e}"))?;
+                    .map_err(|e| anyhow!("can't resolve ip: {e:#}"))?;
                 Address::ip(SocketAddr::new(ip, *port))
             }
             Address::Ip(_) => target.clone(),
@@ -590,9 +515,9 @@ password: hunter2
     }
 
     async fn dns(hosts: &[(&str, &str)]) -> Arc<DnsResolver> {
-        let hosts: HashMap<String, String> = hosts
+        let hosts: HashMap<String, serde_yaml::Value> = hosts
             .iter()
-            .map(|(host, ip)| (host.to_string(), ip.to_string()))
+            .map(|(host, ip)| (host.to_string(), (*ip).into()))
             .collect();
         Arc::new(
             DnsResolver::with_hosts(&DnsConfig::default(), &hosts)
@@ -641,25 +566,48 @@ password: hunter2
 
     /// anytls.go NewAnyTLS dials through ECH / ShadowTLS / Restls / JLS when
     /// their options parse to a config. None exists here, so such a proxy
-    /// must not load as plain TLS. An all-zero block parses to nil upstream,
+    /// must not go through plain TLS. An all-zero block parses to nil upstream,
     /// and `reality-opts` is not an AnyTLS option at all.
+    ///
+    /// Regression: a single one of them, or a pin that is none, was reason not
+    /// to start.
     #[tokio::test]
-    async fn unimplemented_security_layers_fail_the_load() {
-        for (extra, block) in [
-            ("ech-opts: {enable: true}", "ech-opts"),
-            ("shadow-tls-opts: {password: secret}", "shadow-tls-opts"),
-            ("shadow-tls-opts: {version: 3}", "shadow-tls-opts"),
-            ("restls-opts: {version-hint: tls13}", "restls-opts"),
-            ("jls-opts: {username: user, password: secret}", "jls-opts"),
+    async fn what_a_server_would_not_understand_fails_the_dial() {
+        for (extra, reason) in [
+            ("ech-opts: {enable: true}", "ech-opts is not implemented"),
+            (
+                "shadow-tls-opts: {password: secret}",
+                "shadow-tls-opts is not implemented",
+            ),
+            (
+                "shadow-tls-opts: {version: 3}",
+                "shadow-tls-opts is not implemented",
+            ),
+            (
+                "restls-opts: {version-hint: tls13}",
+                "restls-opts is not implemented",
+            ),
+            (
+                "jls-opts: {username: user, password: secret}",
+                "jls-opts is not implemented",
+            ),
+            (
+                "certificate: a.pem, private-key: a.key",
+                "a client certificate is not implemented",
+            ),
+            (
+                "fingerprint: 'AA:BB'",
+                "fingerprint: fingerprint string length error,need sha256 fingerprint",
+            ),
         ] {
-            let error = AnytlsOutbound::from_config(&cfg_with(extra))
-                .err()
-                .expect(extra)
-                .to_string();
-            assert_eq!(
-                error,
-                format!("anytls proxy my-anytls: {block} is not implemented")
-            );
+            let extra = extra.replace(", private-key", "\nprivate-key");
+            let outbound = AnytlsOutbound::from_config(&cfg_with(&extra)).expect(&extra);
+            let target = Address::domain("a.example", 443);
+            let dialed = outbound.connect_stream(&target, &*dns(&[]).await).await;
+            let error = dialed.err().unwrap();
+            assert!(error.is::<Unsupported>());
+            let expected = format!("failed to create session: AnyTLS: {reason}");
+            assert_eq!(format!("{error:#}"), expected);
         }
         for extra in [
             "ech-opts: {enable: false, config: AAAA}",
@@ -668,7 +616,8 @@ password: hunter2
             "jls-opts: {username: '', password: ''}",
             "reality-opts: {public-key: AAAA}",
         ] {
-            AnytlsOutbound::from_config(&cfg_with(extra)).expect(extra);
+            let outbound = AnytlsOutbound::from_config(&cfg_with(extra)).expect(extra);
+            assert_eq!(outbound.unusable, None, "{extra}");
         }
     }
 

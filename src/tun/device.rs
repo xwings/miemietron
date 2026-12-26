@@ -1,9 +1,8 @@
-use anyhow::Result;
-use std::io;
+use anyhow::{Context, Result};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::{AsRawFd, RawFd};
-use std::pin::Pin;
-use std::task::{Context, Poll};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::config::TunConfig;
 
@@ -11,30 +10,19 @@ const IFF_TUN: libc::c_short = 0x0001;
 const IFF_NO_PI: libc::c_short = 0x1000;
 const TUNSETIFF: libc::c_ulong = 0x400454ca;
 
-/// TUN device wrapper with async I/O support.
+/// An open TUN device. Any thread may write packets to it.
 pub struct TunDevice {
-    fd: RawFd,
-    async_fd: tokio::io::unix::AsyncFd<RawFdWrapper>,
-}
-
-struct RawFdWrapper(RawFd);
-
-impl AsRawFd for RawFdWrapper {
-    fn as_raw_fd(&self) -> RawFd {
-        self.0
-    }
+    file: File,
 }
 
 impl TunDevice {
     pub fn open(config: &TunConfig) -> Result<Self> {
-        // Open /dev/net/tun
-        let fd = unsafe { libc::open(c"/dev/net/tun".as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
-        if fd < 0 {
-            return Err(anyhow::anyhow!(
-                "failed to open /dev/net/tun: {}",
-                io::Error::last_os_error()
-            ));
-        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open("/dev/net/tun")
+            .context("failed to open /dev/net/tun")?;
 
         // Set up interface
         let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
@@ -49,9 +37,8 @@ impl TunDevice {
             ifr.ifr_ifru.ifru_flags = IFF_TUN | IFF_NO_PI;
         }
 
-        let ret = unsafe { libc::ioctl(fd, TUNSETIFF as _, &ifr) };
+        let ret = unsafe { libc::ioctl(file.as_raw_fd(), TUNSETIFF as _, &ifr) };
         if ret < 0 {
-            unsafe { libc::close(fd) };
             return Err(anyhow::anyhow!(
                 "TUNSETIFF failed: {}",
                 io::Error::last_os_error()
@@ -69,95 +56,32 @@ impl TunDevice {
             set_address(&config.device, addr_str)?;
         }
 
-        let async_fd = tokio::io::unix::AsyncFd::new(RawFdWrapper(fd))?;
+        Ok(Self { file })
+    }
 
-        Ok(Self { fd, async_fd })
+    /// Read one IP packet, without waiting for it.
+    pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        (&self.file).read(buf)
+    }
+
+    /// Write one IP packet.
+    pub fn write(&self, packet: &[u8]) -> io::Result<usize> {
+        (&self.file).write(packet)
+    }
+
+    /// A stand-in, and the socket on which its packets come and go.
+    #[cfg(test)]
+    pub fn mock() -> (Self, std::os::unix::net::UnixDatagram) {
+        let (ours, theirs) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let file = File::from(std::os::fd::OwnedFd::from(ours));
+        (Self { file }, theirs)
     }
 }
 
 impl AsRawFd for TunDevice {
     fn as_raw_fd(&self) -> RawFd {
-        self.fd
-    }
-}
-
-impl Drop for TunDevice {
-    fn drop(&mut self) {
-        unsafe { libc::close(self.fd) };
-    }
-}
-
-impl AsyncRead for TunDevice {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        loop {
-            let mut guard = match self.async_fd.poll_read_ready(cx) {
-                Poll::Ready(Ok(guard)) => guard,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            };
-
-            let unfilled = buf.initialize_unfilled();
-            let n = unsafe {
-                libc::read(
-                    self.fd,
-                    unfilled.as_mut_ptr() as *mut libc::c_void,
-                    unfilled.len(),
-                )
-            };
-
-            if n >= 0 {
-                buf.advance(n as usize);
-                return Poll::Ready(Ok(()));
-            }
-
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::WouldBlock {
-                guard.clear_ready();
-                continue;
-            }
-            return Poll::Ready(Err(err));
-        }
-    }
-}
-
-impl AsyncWrite for TunDevice {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        loop {
-            let mut guard = match self.async_fd.poll_write_ready(cx) {
-                Poll::Ready(Ok(guard)) => guard,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            };
-
-            let n = unsafe { libc::write(self.fd, buf.as_ptr() as *const libc::c_void, buf.len()) };
-
-            if n >= 0 {
-                return Poll::Ready(Ok(n as usize));
-            }
-
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::WouldBlock {
-                guard.clear_ready();
-                continue;
-            }
-            return Poll::Ready(Err(err));
-        }
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+        self.file.as_raw_fd()
     }
 }
 

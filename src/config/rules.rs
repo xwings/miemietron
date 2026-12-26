@@ -19,11 +19,31 @@ pub struct RuleProviderConfig {
     #[serde(default)]
     pub path: Option<String>,
 
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::proxy::deserialize_update_interval"
+    )]
     pub interval: Option<u64>,
 
     #[serde(default)]
     pub format: Option<String>,
+
+    /// The outbound to download through, whatever the rules say.
+    #[serde(default)]
+    pub proxy: Option<String>,
+
+    /// Extra request headers for the download.
+    #[serde(default)]
+    pub header: HashMap<String, Vec<String>>,
+
+    /// The most bytes to download; 0 for any number.
+    #[serde(default)]
+    pub size_limit: usize,
+
+    /// The rules of an `inline` provider, and what stands in for a list that
+    /// is not there yet.
+    #[serde(default)]
+    pub payload: Vec<String>,
 
     // Catch-all
     #[serde(flatten)]

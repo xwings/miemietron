@@ -1,8 +1,9 @@
 use super::default_true;
-use serde::{Deserialize, Serialize};
+use serde::de::Error;
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct TunConfig {
     #[serde(default)]
@@ -23,7 +24,11 @@ pub struct TunConfig {
     pub gso_max_size: u32,
 
     // Addressing
-    #[serde(default = "default_inet4_address")]
+    /// mihomo compat: not an option any more, so nothing is wrong with it.
+    #[serde(
+        default = "default_inet4_address",
+        deserialize_with = "deserialize_addresses"
+    )]
     pub inet4_address: Vec<String>,
     #[serde(default)]
     pub inet6_address: Vec<String>,
@@ -79,6 +84,9 @@ pub struct TunConfig {
     // Timeouts
     #[serde(default = "default_udp_timeout")]
     pub udp_timeout: u64,
+    /// Seconds a ping session may be idle; 0 for the usual time.
+    #[serde(default)]
+    pub icmp_timeout: u64,
 
     // Advanced
     #[serde(default)]
@@ -144,6 +152,7 @@ impl Default for TunConfig {
             exclude_src_port: vec![],
             exclude_dst_port: vec![],
             udp_timeout: default_udp_timeout(),
+            icmp_timeout: 0,
             endpoint_independent_nat: false,
             disable_icmp_forwarding: false,
             ip_route2_table_index: default_ip_route2_table_index(),
@@ -189,6 +198,14 @@ fn default_inet4_address() -> Vec<String> {
     // connected route that doesn't interfere with nftables REDIRECT for the
     // full FakeIP /16 range. See mihomo config.go: tunAddressPrefix = PrefixFrom(addr, 30)
     vec!["198.18.0.1/30".to_string()]
+}
+
+fn deserialize_addresses<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let addresses = serde_yaml::Value::deserialize(deserializer)?;
+    super::string_list(&addresses).map_err(D::Error::custom)
 }
 
 fn default_udp_timeout() -> u64 {
@@ -338,6 +355,12 @@ ip-route2-rule-index: 32000
         assert!(config.disable_icmp_forwarding);
         assert_eq!(config.ip_route2_table_index, 200);
         assert_eq!(config.ip_route2_rule_index, 32000);
+    }
+
+    #[test]
+    fn the_address_may_stand_alone() {
+        let config: TunConfig = serde_yaml::from_str("inet4-address: 10.0.0.1/30").unwrap();
+        assert_eq!(config.inet4_address, ["10.0.0.1/30"]);
     }
 
     #[test]

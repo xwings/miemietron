@@ -1,188 +1,56 @@
-use anyhow::Result;
+use anyhow::{anyhow, bail, Result};
 use dashmap::DashMap;
-use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
+use ipnet::IpNet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use tracing::debug;
 
-/// One `fake-ip-filter` entry.
+use crate::common::domain_set::{DomainSet, DomainSetBuilder};
+use crate::config::DnsConfig;
+use crate::rules::filter::FilterEntry;
+
+/// The pools of fake-ip mode: one for `fake-ip-range` and one for
+/// `fake-ip-range6`, as far as the config has them.
 ///
-/// mihomo compat: config/config.go parseDomain — the `geosite:` / `rule-set:`
-/// prefix is tested case-insensitively and the names are what sits between
-/// the first and the second `:`, split at `,` (`geosite:cn,private`). Every
-/// other entry is a domain pattern.
-pub(super) enum FilterEntry<'a> {
-    Geosite(Vec<&'a str>),
-    RuleSet(Vec<&'a str>),
-    Domain(&'a str),
-}
-
-impl<'a> FilterEntry<'a> {
-    pub(super) fn parse(entry: &'a str) -> Self {
-        let has_prefix = |prefix: &str| {
-            entry
-                .get(..prefix.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+/// mihomo compat: config/config.go parseDNS.
+pub(super) fn pools(config: &DnsConfig) -> Result<Vec<FakeIpPool>> {
+    let mut pools = Vec::new();
+    for (option, version, range) in [
+        ("fake-ip-range", 4, Some(&config.fake_ip_range)),
+        ("fake-ip-range6", 6, config.fake_ip_range6.as_ref()),
+    ] {
+        let Some(range) = range.filter(|range| !range.is_empty()) else {
+            continue;
         };
-        let names = || {
-            entry
-                .split(':')
-                .nth(1)
-                .unwrap_or_default()
-                .split(',')
-                .collect()
-        };
-        if has_prefix("geosite:") {
-            Self::Geosite(names())
-        } else if has_prefix("rule-set:") {
-            Self::RuleSet(names())
-        } else {
-            Self::Domain(entry)
+        let pool = FakeIpPool::new(range, &config.fake_ip_filter, &config.fake_ip_filter_mode)?;
+        if pool.is_ipv6() != (version == 6) {
+            bail!("dns.{option} must be a IPv{version} prefix");
         }
+        pools.push(pool);
     }
-}
-
-/// Label of the node standing for any non-empty run of further labels.
-const SUBDOMAINS: &str = "+";
-/// Label of the node standing for exactly one label.
-const ANY_LABEL: &str = "*";
-
-/// Domain patterns matched label by label, with the semantics of mihomo's
-/// `trie.DomainSet` (component/trie/domain.go, domain_set.go):
-/// - names compare case-insensitively;
-/// - `*` stands for exactly one label, wherever it sits (`time.*.com`);
-/// - a leading `+.` matches the rest of the pattern and every subdomain of it;
-/// - a leading `.` matches subdomains only.
-#[derive(Default)]
-struct DomainSet {
-    /// Child nodes by label, walked from the top-level label down.
-    children: HashMap<String, DomainSet>,
-    /// A pattern ends at this node.
-    terminal: bool,
-}
-
-impl DomainSet {
-    /// mihomo compat: domain_set.go DomainSetBuilder.Insert.
-    fn insert(&mut self, pattern: &str) -> Result<()> {
-        let mut labels = valid_and_split_domain(pattern)?;
-        if labels[0] == SUBDOMAINS {
-            self.insert_labels(&labels[1..]);
-        } else if labels[0].is_empty() {
-            labels[0] = SUBDOMAINS.to_string();
-        }
-        self.insert_labels(&labels);
-        Ok(())
+    if pools.is_empty() {
+        bail!("disallow `fake-ip-range` and `fake-ip-range6` both empty with fake-ip mode");
     }
-
-    fn insert_labels(&mut self, labels: &[String]) {
-        let mut node = self;
-        for label in labels.iter().rev() {
-            node = node.children.entry(label.clone()).or_default();
-        }
-        node.terminal = true;
-    }
-
-    /// mihomo compat: domain_set.go Has.
-    fn has(&self, domain: &str) -> bool {
-        let domain = domain.to_lowercase();
-        let labels: Vec<&str> = domain.split('.').collect();
-        self.matches(&labels)
-    }
-
-    fn matches(&self, labels: &[&str]) -> bool {
-        let Some((label, rest)) = labels.split_last() else {
-            return self.terminal;
-        };
-        // An empty leftmost label (the empty name, a leading dot) leaves
-        // nothing for a wildcard to stand for.
-        let wildcard_fits = !(rest.is_empty() && label.is_empty());
-        if wildcard_fits && self.children.contains_key(SUBDOMAINS) {
-            return true;
-        }
-        self.children
-            .get(*label)
-            .is_some_and(|node| node.matches(rest))
-            || (wildcard_fits
-                && self
-                    .children
-                    .get(ANY_LABEL)
-                    .is_some_and(|node| node.matches(rest)))
-    }
-}
-
-/// Lower-case a domain pattern and split it into labels, rejecting a
-/// malformed one.
-///
-/// mihomo compat: component/trie/domain.go ValidAndSplitDomain, error texts
-/// included.
-fn valid_and_split_domain(domain: &str) -> Result<Vec<String>> {
-    let invalid = |reason: String| anyhow::anyhow!("invalid domain {domain:?}: {reason}");
-    if domain.is_empty() {
-        return Err(invalid("domain is empty".into()));
-    }
-    if domain.ends_with('.') {
-        return Err(invalid("trailing dot is not allowed".into()));
-    }
-    if domain.starts_with(char::is_whitespace) {
-        return Err(invalid("leading whitespace is not allowed".into()));
-    }
-    if domain.ends_with(char::is_whitespace) {
-        return Err(invalid("trailing whitespace is not allowed".into()));
-    }
-
-    let labels: Vec<String> = domain
-        .to_lowercase()
-        .split('.')
-        .map(str::to_string)
-        .collect();
-    // An empty first label is the ".example.com" form; any other is a typo.
-    if let Some(i) = labels.iter().skip(1).position(String::is_empty) {
-        return Err(invalid(format!("label {} is empty", i + 2)));
-    }
-    for (i, label) in labels.iter().enumerate() {
-        if label.contains('+') {
-            if label != "+" {
-                return Err(invalid(format!(
-                    "\"+\" wildcard must occupy the entire label {}",
-                    i + 1
-                )));
-            }
-            if i != 0 {
-                return Err(invalid(
-                    "\"+\" wildcard is only allowed in the first label".into(),
-                ));
-            }
-            if labels.len() == 1 {
-                return Err(invalid(
-                    "\"+\" wildcard must be followed by another label".into(),
-                ));
-            }
-        }
-        if label.contains('*') && label != "*" {
-            return Err(invalid(format!(
-                "\"*\" wildcard must occupy the entire label {}",
-                i + 1
-            )));
-        }
-    }
-    Ok(labels)
+    Ok(pools)
 }
 
 /// FakeIP pool: assigns fake IPs from a CIDR range to domains.
+///
+/// mihomo compat: component/fakeip/pool.go.
 pub struct FakeIpPool {
+    range: IpNet,
+
     // Ring buffer state
-    base: u32,         // First allocatable IP as u32 (network + 4)
+    base: u128,        // First allocatable IP (network + 4)
     size: u32,         // Number of allocatable addresses
     offset: AtomicU32, // Current position in ring
-
-    // Full CIDR range for `contains()` / `is_fake_ip()` checks
-    cidr_base: u32, // Network address of the CIDR
-    cidr_size: u32, // Total number of IPs in the CIDR
 
     // Bidirectional mappings
     ip_to_domain: DashMap<IpAddr, String>,
     domain_to_ip: DashMap<String, IpAddr>,
+    /// Whether the file the mappings are kept in has all of them.
+    is_saved: AtomicBool,
 
     // Domain patterns of the filter
     filter: DomainSet,
@@ -196,27 +64,31 @@ enum FilterMode {
 }
 
 impl FakeIpPool {
+    /// The most addresses of an IPv6 range to use: as many as an IPv4 /16
+    /// has, for each keeps its domain in memory.
+    const MOST_IPV6: u32 = 1 << 16;
+
     pub fn new(cidr: &str, filter: &[String], filter_mode: &str) -> Result<Self> {
-        let (base, prefix_len) = parse_cidr(cidr)?;
-        let total = 1u32.checked_shl(32 - prefix_len).unwrap_or(0);
+        let range: IpNet = cidr.parse().map_err(|_| anyhow!("invalid CIDR: {cidr}"))?;
+        // Everything is no range to tell fake addresses by.
+        if range.prefix_len() == 0 {
+            bail!("invalid fake-ip range: {cidr}");
+        }
 
         // mihomo compat: first allocatable IP is base+4 (skip .0 network,
         // .1 gateway, .2 and .3 reserved); the broadcast address (last IP of
         // the prefix) is never allocated (pool.go: offset cycles before
         // reaching `last`).
-        // Checked arithmetic: degenerate ranges (/0 makes `total` overflow to
-        // 0 above) fall through to the "too small" error instead of wrapping.
-        let first = base.saturating_add(4);
-        let last = total
-            .checked_sub(1)
-            .and_then(|t| base.checked_add(t))
-            .unwrap_or(0); // broadcast — excluded from allocation
-        if first >= last {
-            return Err(anyhow::anyhow!(
-                "fake-ip-range {cidr} is too small (need at least /29, got /{prefix_len})"
-            ));
+        let base = number(range.network()).saturating_add(4);
+        let usable = number(range.broadcast()).saturating_sub(base);
+        if usable == 0 {
+            bail!("fake-ip range {cidr} is too small");
         }
-        let size = last - first; // number of usable addresses
+        let most = match range {
+            IpNet::V4(_) => u32::MAX,
+            IpNet::V6(_) => Self::MOST_IPV6,
+        };
+        let size = u32::try_from(usable).map_or(most, |usable| usable.min(most));
 
         let mode = if filter_mode == "whitelist" {
             FilterMode::Whitelist
@@ -226,10 +98,10 @@ impl FakeIpPool {
 
         // mihomo compat: config.go parseDomain — the `geosite:` / `rule-set:`
         // entries belong to the resolver's checkers; an invalid pattern fails
-        // the config load. With `fake-ip-filter-mode: rule` (unsupported) the
-        // entries are rule lines, not patterns (config.go parseFakeIPRules).
-        let mut domains = DomainSet::default();
-        if !filter_mode.eq_ignore_ascii_case("rule") {
+        // the config load. With `fake-ip-filter-mode: rule` the entries are
+        // rules, for the rule engine.
+        let mut domains = DomainSetBuilder::default();
+        if filter_mode != "rule" {
             for (idx, entry) in filter.iter().enumerate() {
                 if let FilterEntry::Domain(pattern) = FilterEntry::parse(entry) {
                     domains
@@ -240,14 +112,14 @@ impl FakeIpPool {
         }
 
         Ok(Self {
-            base: first, // First allocatable IP (base+4)
+            range,
+            base,
             size,
-            cidr_base: base,
-            cidr_size: total,
             offset: AtomicU32::new(0),
             ip_to_domain: DashMap::new(),
             domain_to_ip: DashMap::new(),
-            filter: domains,
+            is_saved: AtomicBool::new(true),
+            filter: domains.build(),
             filter_mode: mode,
         })
     }
@@ -269,9 +141,7 @@ impl FakeIpPool {
         // typical /16 pool the ring takes ~65k allocations to wrap, so
         // evicting a still-active mapping is rare in practice.
         let start = self.offset.fetch_add(1, Ordering::Relaxed);
-        let idx = start % self.size;
-        let ip_u32 = self.base + idx;
-        let ip = IpAddr::V4(Ipv4Addr::from(ip_u32));
+        let ip = self.address(self.base + u128::from(start % self.size));
 
         // Evict old mapping for this IP slot
         if let Some((_, old_domain)) = self.ip_to_domain.remove(&ip) {
@@ -280,6 +150,7 @@ impl FakeIpPool {
 
         self.ip_to_domain.insert(ip, domain.to_string());
         self.domain_to_ip.insert(domain.to_string(), ip);
+        self.is_saved.store(false, Ordering::Release);
 
         debug!(
             "FakeIP: allocated {} for {} (pool usage: {}/{})",
@@ -297,30 +168,30 @@ impl FakeIpPool {
         self.ip_to_domain.get(ip).map(|v| v.value().clone())
     }
 
-    /// Check if an IP is within the full fake IP CIDR range.
-    /// This covers the entire prefix including gateway and reserved addresses.
-    pub fn contains(&self, ip: &IpAddr) -> bool {
-        match ip {
-            IpAddr::V4(v4) => {
-                let ip_u32 = u32::from(*v4);
-                ip_u32 >= self.cidr_base && ip_u32 < self.cidr_base + self.cidr_size
-            }
-            _ => false,
+    /// The address of the range's family that has this number.
+    fn address(&self, number: u128) -> IpAddr {
+        match self.range {
+            IpNet::V4(_) => Ipv4Addr::from(number as u32).into(),
+            IpNet::V6(_) => Ipv6Addr::from(number).into(),
         }
     }
 
+    /// Whether the pool has addresses for AAAA questions rather than A ones.
+    pub fn is_ipv6(&self) -> bool {
+        matches!(self.range, IpNet::V6(_))
+    }
+
+    /// Check if an IP is within the full fake IP CIDR range.
+    /// This covers the entire prefix including gateway and reserved addresses.
+    pub fn contains(&self, ip: &IpAddr) -> bool {
+        self.range.contains(ip)
+    }
+
     /// mihomo compat: enhancer.go IsFakeIP — inside the range but NOT the
-    /// gateway (base+1, the TUN device address) or the broadcast address.
+    /// gateway (network+1, the TUN device address) or the broadcast address.
     pub fn is_fake_ip(&self, ip: &IpAddr) -> bool {
-        match ip {
-            IpAddr::V4(v4) => {
-                let ip_u32 = u32::from(*v4);
-                self.contains(ip)
-                    && ip_u32 != self.cidr_base + 1
-                    && ip_u32 != self.cidr_base + self.cidr_size - 1
-            }
-            _ => false,
-        }
+        let gateway = number(self.range.network()) + 1;
+        self.contains(ip) && number(*ip) != gateway && *ip != self.range.broadcast()
     }
 
     /// Raw filter-pattern match (no filter-mode applied). The resolver ORs
@@ -334,19 +205,17 @@ impl FakeIpPool {
         self.filter_mode == FilterMode::Whitelist
     }
 
-    /// Carry all mappings over from the pool of the previous config.
+    /// Carry all mappings over from the pool of the previous config. Those of
+    /// another range are worth nothing: a name would keep an address that is
+    /// no fake one any more.
     ///
-    /// mihomo compat: pool.go `CloneFrom` (called from `PatchFrom` in
-    /// dns/enhancer.go on every config reload) — LruCache.CloneTo overwrites
-    /// the target store, so clear first, then copy both directions blindly
-    /// (mihomo does not re-validate entries against the new range either).
-    /// The ring offset is also carried: mihomo's cachefile store restores it
-    /// via restoreState, while its memory store restarts from the first IP
-    /// and immediately re-walks slots still held by the cloned mappings —
-    /// we deliberately keep the offset in both modes to avoid that reuse.
+    /// mihomo compat: pool.go CloneFrom, called from enhancer.go PatchFrom on
+    /// every reload, and restoreState.
     pub fn clone_from(&self, old: &FakeIpPool) {
-        self.ip_to_domain.clear();
-        self.domain_to_ip.clear();
+        self.clear();
+        if old.range != self.range {
+            return;
+        }
         for entry in old.ip_to_domain.iter() {
             self.ip_to_domain
                 .insert(*entry.key(), entry.value().clone());
@@ -357,6 +226,8 @@ impl FakeIpPool {
         }
         self.offset
             .store(old.offset.load(Ordering::Relaxed), Ordering::Relaxed);
+        let is_saved = old.is_saved.load(Ordering::Acquire);
+        self.is_saved.store(is_saved, Ordering::Release);
     }
 
     /// Clear all mappings.
@@ -364,12 +235,33 @@ impl FakeIpPool {
         self.ip_to_domain.clear();
         self.domain_to_ip.clear();
         self.offset.store(0, Ordering::Relaxed);
+        self.is_saved.store(false, Ordering::Release);
     }
 
-    /// Save the current domain<->IP mappings to disk as JSON.
+    /// The file the mappings are kept in.
+    pub fn file_name(&self) -> &'static str {
+        match self.range {
+            IpNet::V4(_) => "fakeip.json",
+            IpNet::V6(_) => "fakeip6.json",
+        }
+    }
+
+    /// Save the current domain<->IP mappings to disk as JSON, if there are
+    /// any the file does not have. Flash memory wears out.
     ///
     /// Format: `{ "offset": N, "mappings": { "domain": "ip", ... } }`
     pub fn save(&self, path: &Path) -> Result<()> {
+        if self.is_saved.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let written = self.write(path);
+        if written.is_err() {
+            self.is_saved.store(false, Ordering::Release);
+        }
+        written
+    }
+
+    fn write(&self, path: &Path) -> Result<()> {
         let mut mappings = std::collections::HashMap::new();
         for entry in self.domain_to_ip.iter() {
             mappings.insert(entry.key().clone(), entry.value().to_string());
@@ -433,23 +325,12 @@ impl FakeIpPool {
     }
 }
 
-fn parse_cidr(cidr: &str) -> Result<(u32, u32)> {
-    let parts: Vec<&str> = cidr.split('/').collect();
-    if parts.len() != 2 {
-        return Err(anyhow::anyhow!("invalid CIDR: {cidr}"));
+/// An address as a number, to count in.
+fn number(ip: IpAddr) -> u128 {
+    match ip {
+        IpAddr::V4(ip) => u32::from(ip).into(),
+        IpAddr::V6(ip) => ip.into(),
     }
-    let ip: Ipv4Addr = parts[0].parse()?;
-    let prefix_len: u32 = parts[1].parse()?;
-    if prefix_len > 32 {
-        return Err(anyhow::anyhow!("invalid CIDR: {cidr}"));
-    }
-
-    // Normalize to network address: mask off host bits.
-    // mihomo configs often use "198.18.0.1/16" instead of "198.18.0.0/16".
-    let raw = u32::from(ip);
-    let mask = (!0u32).checked_shl(32 - prefix_len).unwrap_or(0);
-    let base = raw & mask;
-    Ok((base, prefix_len))
 }
 
 #[cfg(test)]
@@ -544,6 +425,31 @@ mod tests {
     fn zero_prefix_rejected() {
         // /0 makes the pool-size computation degenerate — must error, not wrap
         assert!(FakeIpPool::new("0.0.0.0/0", &[], "blacklist").is_err());
+    }
+
+    /// mihomo compat: pool.go New, enhancer.go IsFakeIP.
+    #[test]
+    fn an_ipv6_range_is_used_like_an_ipv4_one() {
+        let pool = FakeIpPool::new("fd00:1::1/64", &[], "blacklist").unwrap();
+        let ip = |ip: &str| ip.parse::<IpAddr>().unwrap();
+        assert_eq!(pool.allocate("a.com"), ip("fd00:1::4"));
+        assert_eq!(pool.allocate("b.com"), ip("fd00:1::5"));
+        assert_eq!(pool.lookup_domain(&ip("fd00:1::4")).unwrap(), "a.com");
+        for (address, is_fake) in [
+            ("fd00:1::4", true),
+            ("fd00:1::ffff:0:0:1", true),
+            ("fd00:1::1", false),
+            ("fd00:1::ffff:ffff:ffff:ffff", false),
+            ("fd00:1:0:1::4", false),
+            ("198.18.0.4", false),
+        ] {
+            assert_eq!(pool.is_fake_ip(&ip(address)), is_fake, "{address}");
+        }
+        // Memory for all of it there is not.
+        pool.offset.store(FakeIpPool::MOST_IPV6, Ordering::Relaxed);
+        assert_eq!(pool.allocate("c.com"), ip("fd00:1::4"));
+        assert_eq!(pool.lookup_domain(&ip("fd00:1::4")).unwrap(), "c.com");
+        assert!(FakeIpPool::new("fd00::/126", &[], "blacklist").is_err());
     }
 
     #[test]
@@ -660,237 +566,6 @@ mod tests {
         assert!(should_bypass(&pool, "google.com"));
     }
 
-    /// The match tables of mihomo's own trie tests
-    /// (component/trie/domain_set_test.go, domain_test.go).
-    #[test]
-    fn domain_set_matches_like_mihomo() {
-        // (patterns, names that match, names that do not)
-        let long_labels = "label.".repeat(50);
-        let long_hit = format!("{long_labels}example.com");
-        let long_miss = format!("{long_labels}example.net");
-        let cases: &[(&[&str], &[&str], &[&str])] = &[
-            // TestDomainSet
-            (
-                &[
-                    "baidu.com",
-                    "google.com",
-                    "www.google.com",
-                    "test.a.net",
-                    "test.a.oc",
-                    "Mijia Cloud",
-                    ".qq.com",
-                    "+.cn",
-                ],
-                &[
-                    "test.cn",
-                    "cn",
-                    "Mijia Cloud",
-                    "test.a.net",
-                    "www.qq.com",
-                    "google.com",
-                ],
-                &["qq.com", "www.baidu.com"],
-            ),
-            // TestDomainSetForeach
-            (
-                &[".example.com", "+.example.org", "example.net"],
-                &[
-                    "www.example.com",
-                    "example.org",
-                    "www.example.org",
-                    "example.net",
-                ],
-                &["example.com", "www.example.net"],
-            ),
-            // TestDomainSetComplexWildcard
-            (
-                &[
-                    "+.baidu.com",
-                    "+.a.baidu.com",
-                    "www.baidu.com",
-                    "+.bb.baidu.com",
-                    "test.a.net",
-                    "test.a.oc",
-                    "www.qq.com",
-                ],
-                &["www.baidu.com", "test.test.baidu.com"],
-                &["google.com"],
-            ),
-            // TestDomainSetWildcard
-            (
-                &[
-                    "*.*.*.baidu.com",
-                    "www.baidu.*",
-                    "stun.*.*",
-                    "*.*.qq.com",
-                    "test.*.baidu.com",
-                    "*.apple.com",
-                ],
-                &[
-                    "www.baidu.com",
-                    "test.test.baidu.com",
-                    "test.test.qq.com",
-                    "stun.ab.cd",
-                ],
-                &[
-                    "test.baidu.com",
-                    "www.google.com",
-                    "a.www.google.com",
-                    "test.qq.com",
-                    "test.test.test.qq.com",
-                ],
-            ),
-            // TestDomainSetWildcardShadow
-            (
-                &["*.example.com", "dead.a.example.com"],
-                &["a.example.com"],
-                &["b.a.example.com"],
-            ),
-            (
-                &[
-                    "*.*.example.com",
-                    "dead.*.a.example.com",
-                    "dead.b.a.example.com",
-                ],
-                &["b.a.example.com"],
-                &["a.example.com"],
-            ),
-            (
-                &["*.*.*.example.com", "*.a.example.com"],
-                &["b.c.a.example.com"],
-                &["d.b.c.a.example.com"],
-            ),
-            // TestDomainSetCase
-            (
-                &["example.com", "EXAMPLE.COM", "+.mixed.example.org"],
-                &["EXAMPLE.COM", "ExAmPlE.cOm", "WWW.MIXED.EXAMPLE.ORG"],
-                &["EXAMPLE.NET"],
-            ),
-            // TestDomainSetUnicode
-            (
-                &["中文.example", "+.测试.cn"],
-                &["中文.example", "www.测试.cn"],
-                &["日本語.example"],
-            ),
-            // TestDomainSetOversizedKey
-            (
-                &["+.example.com"],
-                &[long_hit.as_str()],
-                &[long_miss.as_str()],
-            ),
-            // TestTrie_Wildcard
-            (
-                &[
-                    "*.example.com",
-                    "sub.*.example.com",
-                    "*.dev",
-                    ".org",
-                    ".example.net",
-                    ".apple.*",
-                    "+.foo.com",
-                    "+.stun.*.*",
-                    "+.stun.*.*.*",
-                    "+.stun.*.*.*.*",
-                    "stun.l.google.com",
-                ],
-                &[
-                    "sub.example.com",
-                    "sub.foo.example.com",
-                    "test.org",
-                    "test.example.net",
-                    "test.apple.com",
-                    "test.foo.com",
-                    "foo.com",
-                    "global.stun.website.com",
-                ],
-                &["foo.sub.example.com", "foo.example.dev", "example.com"],
-            ),
-            // TestTrie_Boundary
-            (&["*.dev"], &[], &["dev"]),
-            // TestTrie_WildcardBoundary
-            (&["+.*", "stun.*.*.*"], &["example.com"], &[]),
-            // TestTrie_InvalidWildcardPlacement, consistency: a lone `*` is
-            // any single-label name.
-            (&["*"], &["com"], &["example.com"]),
-            // Not in mihomo's tables, read off domain_set.go Has: a wildcard
-            // never stands for an empty leftmost label.
-            (
-                &["*", "+.example.com", "*.example.org"],
-                &[],
-                &["", ".example.com", ".example.org"],
-            ),
-        ];
-        for (patterns, hits, misses) in cases {
-            let mut set = DomainSet::default();
-            for pattern in *patterns {
-                set.insert(pattern).unwrap();
-            }
-            for name in *hits {
-                assert!(set.has(name), "{patterns:?} should match {name:?}");
-            }
-            for name in *misses {
-                assert!(!set.has(name), "{patterns:?} should not match {name:?}");
-            }
-        }
-    }
-
-    /// mihomo compat: component/trie/domain_test.go
-    /// TestTrie_InvalidWildcardPlacement, TestTrie_ValidAndSplitDomain and
-    /// TestTrie_Boundary — the rejected patterns and why.
-    #[test]
-    fn invalid_patterns_are_rejected_like_mihomo() {
-        for valid in [
-            "+.example.com",
-            "*.example.com",
-            "+.*",
-            "stun.*.*.*",
-            "*",
-            "a.*",
-            "*.a",
-        ] {
-            assert!(
-                valid_and_split_domain(valid).is_ok(),
-                "should accept {valid:?}"
-            );
-        }
-        assert_eq!(
-            valid_and_split_domain("GOOGLE.COM").unwrap(),
-            ["google", "com"]
-        );
-        assert_eq!(
-            valid_and_split_domain("Mijia Cloud").unwrap(),
-            ["mijia cloud"]
-        );
-
-        for (domain, reason) in [
-            (
-                "stun.+",
-                "\"+\" wildcard is only allowed in the first label",
-            ),
-            ("a.+.b", "\"+\" wildcard is only allowed in the first label"),
-            ("a.+", "\"+\" wildcard is only allowed in the first label"),
-            ("+", "\"+\" wildcard must be followed by another label"),
-            (
-                "+.+.com",
-                "\"+\" wildcard is only allowed in the first label",
-            ),
-            ("a+b.com", "\"+\" wildcard must occupy the entire label 1"),
-            ("a*b.com", "\"*\" wildcard must occupy the entire label 1"),
-            ("*a.com", "\"*\" wildcard must occupy the entire label 1"),
-            ("a*.com", "\"*\" wildcard must occupy the entire label 1"),
-            ("", "domain is empty"),
-            ("example.com.", "trailing dot is not allowed"),
-            (".", "trailing dot is not allowed"),
-            (" example.com", "leading whitespace is not allowed"),
-            ("example.com ", "trailing whitespace is not allowed"),
-            ("A..COM", "label 2 is empty"),
-            ("..dev", "label 2 is empty"),
-        ] {
-            let err = valid_and_split_domain(domain).unwrap_err().to_string();
-            assert_eq!(err, format!("invalid domain {domain:?}: {reason}"));
-        }
-    }
-
     /// mihomo compat: config.go parseDomain — an invalid fake-ip-filter
     /// pattern fails the config load, naming the entry.
     #[test]
@@ -910,27 +585,10 @@ mod tests {
         );
     }
 
-    /// mihomo compat: config.go parseDomain — `geosite:` / `rule-set:` are
-    /// recognised in any case and name comma-separated lists; such entries
-    /// are no domain patterns.
+    /// mihomo compat: config.go parseDomain — entries that name lists are no
+    /// domain patterns.
     #[test]
-    fn filter_entry_prefixes_and_comma_lists() {
-        let names = |entry| match FilterEntry::parse(entry) {
-            FilterEntry::Geosite(names) => ("geosite", names),
-            FilterEntry::RuleSet(names) => ("rule-set", names),
-            FilterEntry::Domain(pattern) => ("domain", vec![pattern]),
-        };
-        assert_eq!(names("geosite:cn"), ("geosite", vec!["cn"]));
-        assert_eq!(
-            names("GEOSITE:cn,private"),
-            ("geosite", vec!["cn", "private"])
-        );
-        assert_eq!(names("Rule-Set:a,B"), ("rule-set", vec!["a", "B"]));
-        assert_eq!(
-            names("geosite.example.com"),
-            ("domain", vec!["geosite.example.com"])
-        );
-
+    fn lists_are_left_to_the_resolver() {
         // A `+` in a rule-set name is no pattern error: the entry never
         // reaches the domain set.
         let filter = vec!["rule-set:cn+private".to_string(), "+.lan".to_string()];
@@ -1003,6 +661,18 @@ mod tests {
         assert_eq!(new.lookup_domain(&ip_b), Some("b.com".to_string()));
     }
 
+    /// Regression: after a reload with another range, known names kept their
+    /// addresses of the old one, which connections were not looked up in.
+    #[test]
+    fn nothing_is_carried_over_to_another_range() {
+        let old = make_pool();
+        let ip = old.allocate("a.com");
+        let new = FakeIpPool::new("198.19.0.0/16", &[], "blacklist").unwrap();
+        new.clone_from(&old);
+        assert_eq!(new.lookup_domain(&ip), None);
+        assert!(new.is_fake_ip(&new.allocate("a.com")));
+    }
+
     #[test]
     fn clone_from_carries_offset_so_new_domains_do_not_collide() {
         let old = make_pool();
@@ -1052,6 +722,34 @@ mod tests {
 
         // Clean up
         std::fs::remove_file(&tmp).ok();
+    }
+
+    /// Regression: the file was written anew every minute, whether there was
+    /// anything new or not.
+    #[test]
+    fn the_file_is_written_when_there_is_something_new() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("fakeip.json");
+        let is_written = |pool: &FakeIpPool| {
+            pool.save(&path).unwrap();
+            std::fs::remove_file(&path).is_ok()
+        };
+        let pool = make_pool();
+        assert!(!is_written(&pool));
+        pool.allocate("a.com");
+        assert!(is_written(&pool));
+        pool.allocate("a.com");
+        assert!(!is_written(&pool));
+
+        // The pool of the next config goes on with the file.
+        let next = make_pool();
+        next.clone_from(&pool);
+        assert!(!is_written(&next));
+        next.allocate("b.com");
+        assert!(next.save(&home.path().join("gone/fakeip.json")).is_err());
+        assert!(is_written(&next));
+        next.clear();
+        assert!(is_written(&next));
     }
 
     #[test]

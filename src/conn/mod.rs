@@ -1,20 +1,30 @@
+mod destination;
+mod inbound;
+pub mod nameserver;
 pub mod udp;
 
 use anyhow::Result;
 use dashmap::DashMap;
 use pin_project_lite::pin_project;
+use std::future::Future;
 use std::net::SocketAddr;
+use std::ops::Deref;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tracing::{debug, info, warn};
 
 use crate::common::addr::Address;
-use crate::rules::{process, Action, RuleMetadata};
-use crate::sniffer;
+use crate::proxy::{reject, ProxyManager, Unsupported};
+use crate::proxy_group::Flow;
+use crate::rules::process::{self, Process};
+use crate::rules::{Action, Outbounds, RuleMetadata};
+use crate::sniffer::{self, Policy, Protocol};
 use crate::AppState;
+use destination::Destination;
+pub use inbound::{Inbound, InboundType};
 
 /// Relay buffer pool matching mihomo's sing/bufio sync.Pool pattern.
 static RELAY_BUF_POOL: once_cell::sync::Lazy<RelayBufPool> =
@@ -223,40 +233,19 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for PeekableStream<T> {
     }
 }
 
-/// mihomo compat: map miemietron's internal inbound tag to mihomo's
-/// `Type.String()` value (`constant/metadata.go`). This is the vocabulary used
-/// for the `/connections` `type` field and for `IN-TYPE` rule matching — so
-/// `IN-TYPE,HTTP` / `IN-TYPE,SOCKS5` / `IN-TYPE,REDIR` behave like mihomo.
-pub(crate) fn inbound_type_display(conn_type: &'static str) -> &'static str {
-    match conn_type {
-        // A CONNECT request through the HTTP proxy is still Type HTTP in mihomo;
-        // the HTTPS type is reserved for a TLS-terminating listener (out of scope).
-        "http-proxy" | "http-connect" => "HTTP",
-        "socks5" => "Socks5",
-        "socks4" => "Socks4",
-        "redir" => "Redir",
-        "tproxy" => "TProxy",
-        "tun" => "Tun",
-        other => other,
+/// Whether lists the routing depends on have yet to arrive for the first time.
+/// Until then clients are turned away: without all the rules and proxies, a
+/// connection could go where it must not. The core's own ones go ahead, for
+/// they fetch the lists.
+///
+/// mihomo compat: tunnel.go isHandle, in the state `Inner` that executor.go
+/// ApplyConfig sets while it loads the providers.
+fn is_loading(rules: &crate::rules::RuleEngine, proxies: &crate::proxy::ProxyManager) -> bool {
+    let loading = rules.is_loading() || proxies.is_loading();
+    if loading {
+        debug!("[Inbound] not accepted: the lists of providers are still being loaded");
     }
-}
-
-/// Inbound listener port for a connection type (mihomo metadata.InPort),
-/// used for IN-PORT rule matching. Shared by the TCP and UDP paths.
-fn inbound_port(config: &crate::config::MiemieConfig, conn_type: &str) -> Option<u16> {
-    match conn_type {
-        "http-proxy" | "http-connect" => Some(config.port),
-        "socks5" => Some(config.socks_port),
-        "tun" | "redir" => Some(config.redir_port),
-        "tproxy" => Some(config.tproxy_port),
-        _ => {
-            if config.mixed_port > 0 {
-                Some(config.mixed_port)
-            } else {
-                None
-            }
-        }
-    }
+    loading
 }
 
 /// mihomo compat: `resolver.DefaultDNSTimeout`.
@@ -424,8 +413,9 @@ impl Retry {
         // couldn't-find-ip, ip-version, ipv6-disabled and reject-loopback
         // errors are terminal. Everything else (including transient
         // DNS-server failures) is retried; each retry re-resolves.
-        let text = error.to_string();
-        let stop = text.contains("couldn't find ip")
+        let text = format!("{error:#}");
+        let stop = error.is::<Unsupported>()
+            || text.contains("couldn't find ip")
             || text.contains("IP not found")
             || text.contains("ip version error")
             || text.contains("IPv6 disabled")
@@ -465,21 +455,22 @@ impl Retry {
 async fn dial_with_retry<S: AsyncRead + Unpin>(
     proxies: &crate::proxy::ProxyManager,
     route: &Route,
-    target: &Address,
+    destination: &Destination,
     dns: &crate::dns::DnsResolver,
-    src: SocketAddr,
+    inbound: &Inbound,
     early: &mut EarlyData<S>,
 ) -> Result<Dialed> {
     use crate::proxy::Handshake;
     use tokio::time::timeout;
 
+    let target = destination.stream_target();
     let mut retry = Retry::new(std::time::Duration::from_secs(5)); // C.DefaultTCPTimeout
     loop {
         let Some(remaining) = retry.remaining() else {
             return Err(retry.into_error());
         };
 
-        let path = proxies.resolve_action_path(&route.action)?;
+        let path = proxies.resolve_action_path(&route.action, &flow_of(inbound, destination))?;
         path.touch();
         let handler = &path.handler;
         debug!(
@@ -490,7 +481,7 @@ async fn dial_with_retry<S: AsyncRead + Unpin>(
         );
 
         let dialed = timeout(remaining, async {
-            let connect = handler.connect_stream(target, dns);
+            let connect = handler.connect_stream_from(inbound.client(), &target, dns);
             tokio::pin!(connect);
             // The client's 200 ms run while the outbound is being dialed.
             let mut remote = loop {
@@ -527,8 +518,11 @@ async fn dial_with_retry<S: AsyncRead + Unpin>(
             Ok(Err(error)) => error,
             Err(_elapsed) => anyhow::anyhow!("context deadline exceeded"),
         };
-        path.on_dial_failed(&format!("{error:#}"));
-        warn!("{}", format_dial_error("TCP", route, src, target, &error));
+        path.on_dial_failed("tcp", &error);
+        warn!(
+            "{}",
+            format_dial_error("TCP", route, inbound, destination, &error)
+        );
         if !retry.again(error).await {
             return Err(retry.into_error());
         }
@@ -575,36 +569,82 @@ struct Route {
     rule_payload: String,
 }
 
-/// mihomo compat: tunnel.go match() plus the GLOBAL/DIRECT mode short-circuits.
+impl Route {
+    fn without_rule(action: Action) -> Self {
+        Self {
+            action,
+            matched: false,
+            rule_type: String::new(),
+            rule_payload: String::new(),
+        }
+    }
+}
+
+/// What the outbounds are to the connection the rules are asked about.
+struct Ways<'a> {
+    proxies: &'a ProxyManager,
+    udp: bool,
+}
+
+impl Outbounds for Ways<'_> {
+    fn skips(&self, target: &Action) -> bool {
+        self.proxies.leads_to(target, reject::PASS)
+            || self.udp && !takes_datagrams(self.proxies, target)
+    }
+
+    fn passes_sub_rule(&self, target: &Action) -> bool {
+        self.proxies.leads_to(target, reject::PASS_RULE)
+    }
+}
+
+/// Whether the outbound `action` leads to takes datagrams. A name nothing is
+/// known by does: dialing it then says so, where passing over the rule would
+/// be a silent fallback.
 ///
-/// Resolves the destination IP first if a rule needs it, then matches the
-/// rule list.
+/// mihomo compat: tunnel.go match() — a matched rule whose adapter doesn't
+/// support UDP is skipped and evaluation continues with the later rules ("%s
+/// UDP is not supported").
+fn takes_datagrams(proxies: &ProxyManager, action: &Action) -> bool {
+    match action {
+        // DIRECT / REJECT support UDP in mihomo.
+        Action::Direct | Action::Reject | Action::RejectDrop => true,
+        Action::Proxy(name) => proxies.takes_datagrams(name).unwrap_or(true),
+    }
+}
+
+/// Pick the outbound for a connection. The destination is resolved by the
+/// first rule that needs its address, which it then keeps.
 ///
-/// The engine/resolver are passed in rather than re-read from AppState so a
+/// The components are passed in rather than re-read from AppState so a
 /// concurrent reload can't split one connection across two generations.
+///
+/// mihomo compat: tunnel.go resolveMetadata and match.
 async fn resolve_route(
     rules: &crate::rules::RuleEngine,
+    proxies: &ProxyManager,
     dns: &crate::dns::DnsResolver,
-    rule_meta: &mut RuleMetadata,
+    mut metadata: RuleMetadata,
+    destination: &mut Destination,
     mode: &str,
 ) -> Route {
-    let (action, rule_type, rule_payload) = if mode == "global" {
-        (
-            Action::Proxy("GLOBAL".to_string()),
-            "MATCH".to_string(),
-            String::new(),
-        )
-    } else if mode == "direct" {
-        (Action::Direct, "DIRECT".to_string(), String::new())
-    } else {
-        rules
-            .match_rules_resolving(rule_meta, None, |host| resolve_for_rules(dns, host))
-            .await
+    match mode {
+        "global" => return Route::without_rule(Action::Proxy("GLOBAL".to_string())),
+        "direct" => return Route::without_rule(Action::Direct),
+        _ => {}
+    }
+    let ways = Ways {
+        proxies,
+        udp: metadata.network == "udp",
     };
-
+    let (action, rule_type, rule_payload) = rules
+        .match_rules_resolving(&mut metadata, Some(&ways), |host| {
+            resolve_for_rules(dns, host)
+        })
+        .await;
+    destination.ip = metadata.dst_ip;
     Route {
         action,
-        matched: mode != "global" && mode != "direct" && !rule_type.is_empty(),
+        matched: !rule_type.is_empty(),
         rule_type,
         rule_payload,
     }
@@ -621,7 +661,7 @@ fn chain_display(chains: &[String]) -> String {
 }
 
 /// mihomo compat: tunnel.go:633 logMetadata — build the single info-level line
-/// emitted per connection/session. Split out from [`log_metadata`] so the exact
+/// emitted per connection/session. Split out from [`log_connection`] so the exact
 /// wording (which OpenClash's log parser reads) can be asserted in tests.
 ///
 /// `rule_type` is the raw config type ("DOMAIN-SUFFIX"); the display mapping
@@ -651,90 +691,105 @@ fn format_metadata_log(
     }
 }
 
-/// mihomo compat: the one info log per connection (tunnel.go:633 logMetadata),
-/// shared by the TCP and UDP paths.
-#[allow(clippy::too_many_arguments)]
-fn log_metadata(
-    network: &str,
-    src: impl std::fmt::Display,
-    target: impl std::fmt::Display,
+/// mihomo compat: the one info log per connection (tunnel.go logMetadata).
+fn log_connection(
+    source: impl std::fmt::Display,
+    destination: &Destination,
     mode: &str,
-    rule_type: &str,
-    rule_payload: &str,
-    chain: &str,
+    route: &Route,
+    info: &ConnectionInfo,
 ) {
-    info!(
-        "{}",
-        format_metadata_log(network, src, target, mode, rule_type, rule_payload, chain)
+    let network = info.metadata.network.to_uppercase();
+    let chain = chain_display(&info.chains);
+    if !info.metadata.special_proxy.is_empty() {
+        info!("[{network}] {source} --> {destination} using {chain}");
+        return;
+    }
+    let line = format_metadata_log(
+        &network,
+        source,
+        destination,
+        mode,
+        &route.rule_type,
+        &route.rule_payload,
+        &chain,
     );
+    info!("{line}");
 }
 
 /// Result of the preHandleMetadata + sniff phase of a TCP connection.
 struct SniffOutcome {
-    /// Destination host — from the inbound, the FakeIP/redir-host mapping, or
-    /// the sniffer.
-    domain: Option<String>,
-    /// mihomo compat: metadata.SniffHost — recorded for /connections even when
-    /// override-destination is false.
-    sniff_host: String,
-    /// The sniffed host replaced the metadata host; mihomo's replaceDomain also
-    /// blanks DstIP so rules match the new domain.
-    sniff_overrode: bool,
+    destination: Destination,
     /// Bytes consumed by the peek, to be replayed to the outbound.
     peek_buf: Vec<u8>,
 }
 
-/// Process that owns the source socket (mihomo metadata.Process / ProcessPath).
-///
-/// mihomo's FindProcessStrict defers the lookup until a PROCESS-NAME /
-/// PROCESS-PATH rule needs it; we look it up up-front, bounded by a 100ms
-/// timeout, so a slow /proc scan can't stall the connection.
-async fn detect_process(
-    config: &crate::config::MiemieConfig,
-    src: SocketAddr,
-) -> (Option<String>, Option<String>) {
-    let find_process_mode = config.find_process_mode.as_deref().unwrap_or("strict");
-    if find_process_mode == "off" {
-        return (None, None);
+/// The connection as the groups on its way see it.
+fn flow_of<'a>(inbound: &'a Inbound, destination: &'a Destination) -> Flow<'a> {
+    Flow {
+        host: destination.host.as_deref(),
+        dst_ip: destination.ip,
+        src_ip: inbound.src_ip(),
+        user: &inbound.user,
     }
-    let src_ip = src.ip();
-    let src_port = src.port();
+}
+
+/// What the rules see of a connection.
+fn rule_metadata(
+    network: &'static str,
+    inbound: &Inbound,
+    destination: &Destination,
+) -> RuleMetadata {
+    RuleMetadata {
+        domain: destination.host.clone(),
+        sniff_host: destination.sniff_host.clone(),
+        dst_ip: destination.ip,
+        src_ip: inbound.src_ip(),
+        dst_port: destination.port,
+        src_port: inbound.src.port(),
+        network,
+        in_port: inbound.address.map(|address| address.port()),
+        in_type: Some(inbound.kind.as_str()),
+        in_user: Some(inbound.user.clone()),
+        in_name: Some(inbound.name.to_string()),
+        dscp: inbound.dscp,
+        ..Default::default()
+    }
+}
+
+/// The process that owns the source socket, bounded by 100 ms so that a slow
+/// scan of /proc can't stall the connection.
+///
+/// mihomo compat: tunnel.go resolveMetadata — `strict`, the default, has the
+/// process looked up when a rule asks for it. Whether one does is known
+/// beforehand here: the scan would cost every connection something.
+async fn detect_process(
+    runtime: &crate::api::RuntimeConfig,
+    rules: &crate::rules::RuleEngine,
+    network: &'static str,
+    src: SocketAddr,
+) -> Process {
+    let wanted = match runtime.find_process_mode.as_str() {
+        "off" => false,
+        "always" => true,
+        _ => rules.asks_for_process(),
+    };
+    if !wanted {
+        return Process::default();
+    }
     match tokio::time::timeout(
         std::time::Duration::from_millis(100),
-        tokio::task::spawn_blocking(move || process::lookup_process(&src_ip, src_port)),
+        tokio::task::spawn_blocking(move || process::lookup_process(network, src)),
     )
     .await
     {
-        Ok(Ok(Some((name, path)))) => (Some(name), Some(path)),
-        _ => (None, None),
+        Ok(Ok(Some(process))) => process,
+        _ => Process::default(),
     }
 }
 
-fn hosts_ip(
-    config: &crate::config::MiemieConfig,
-    dns: &crate::dns::DnsResolver,
-    domain: Option<&str>,
-) -> Option<std::net::IpAddr> {
-    let domain = domain?;
-    config
-        .hosts
-        .iter()
-        .find(|(host, _)| host.eq_ignore_ascii_case(domain))
-        .and_then(|(_, ip)| ip.parse().ok())
-        .filter(|ip| !dns.is_fake_ip(ip))
-}
-
-fn sniff_tcp(
-    data: &[u8],
-    config: &crate::config::SnifferConfig,
-    port: u16,
-) -> sniffer::SniffAttempt {
-    let protocol = if data.first() == Some(&0x16) {
-        "TLS"
-    } else {
-        "HTTP"
-    };
-    if config.protocol_override(protocol, port).is_none() {
+fn sniff_tcp(data: &[u8], policy: &Policy, port: u16) -> sniffer::SniffAttempt {
+    if policy.replaces(Protocol::of_stream(data), port).is_none() {
         return sniffer::SniffAttempt::Fail;
     }
     sniffer::sniff_domain_ex(data)
@@ -758,60 +813,76 @@ const SNIFF_PEEK_SIZE: usize = 1024;
 /// Bounds server-speaks-first protocols so they can't stall the dial.
 const SNIFF_PEEK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Bidirectional relay matching mihomo's N.Relay (sing/bufio.Copy).
-/// Conditional flush: only when read < buf size (interactive data).
-async fn relay_bidirectional<A, B>(a: A, b: B)
+/// Carry what client and remote send each other. When one of them has nothing
+/// more to send the other hears of it, and may go on. When the connection of
+/// one breaks, that is the end for both.
+///
+/// mihomo compat: common/net/sing.go Relay. It also ends when a write to the
+/// remote fails; here the client still gets what the remote had sent by then.
+async fn relay_bidirectional<A, B>(client: A, remote: B)
 where
-    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    A: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    B: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let (mut a_read, mut a_write) = tokio::io::split(a);
-    let (mut b_read, mut b_write) = tokio::io::split(b);
+    let (client_read, client_write) = tokio::io::split(client);
+    let (remote_read, remote_write) = tokio::io::split(remote);
 
     // Both directions run as futures inside THIS task (not detached spawns) so
     // that aborting the relay task genuinely drops both stream halves and
     // closes the connections (close_connection / close_all rely on this).
-    let a_to_b = async move {
-        let mut buf = RELAY_BUF_POOL.get();
-        loop {
-            let n = match a_read.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(_) => break,
-            };
-            if b_write.write_all(&buf[..n]).await.is_err() {
-                break;
-            }
-            if n < buf.len() && b_write.flush().await.is_err() {
-                break;
-            }
-        }
-        let _ = b_write.shutdown().await;
-        RELAY_BUF_POOL.put(buf);
-    };
+    let _ = tokio::try_join!(
+        pump(client_read, remote_write),
+        pump(remote_read, client_write)
+    );
+}
 
-    let b_to_a = async move {
-        let mut buf = RELAY_BUF_POOL.get();
-        loop {
-            let n = match b_read.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(_) => break,
-            };
-            if a_write.write_all(&buf[..n]).await.is_err() {
-                break;
+/// Carry one direction until its end. An error is one of `reader`.
+async fn pump(
+    mut reader: impl AsyncRead + Unpin,
+    mut writer: impl AsyncWrite + Unpin,
+) -> std::io::Result<()> {
+    let mut buf = RELAY_BUF_POOL.get();
+    let end = loop {
+        match read_or_flush(&mut reader, &mut buf, &mut writer).await {
+            Ok(0) => break Ok(()),
+            Ok(n) => {
+                if writer.write_all(&buf[..n]).await.is_err() {
+                    break Ok(());
+                }
             }
-            if n < buf.len() && a_write.flush().await.is_err() {
-                break;
-            }
+            // Many servers close a TLS connection without announcing it.
+            //
+            // mihomo compat: Go's crypto/tls readRecordOrCCS.
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break Ok(()),
+            Err(error) => break Err(error),
         }
-        let _ = a_write.shutdown().await;
-        RELAY_BUF_POOL.put(buf);
     };
+    RELAY_BUF_POOL.put(buf);
+    end?;
+    let _ = writer.shutdown().await;
+    Ok(())
+}
 
-    tokio::join!(a_to_b, b_to_a);
+/// Read what there is. While there is nothing, see to it that all that was
+/// written gets sent: an encrypted stream takes a record whole, and keeps what
+/// its connection has no room for until it is written to again, or flushed.
+async fn read_or_flush(
+    reader: &mut (impl AsyncRead + Unpin),
+    buf: &mut [u8],
+    writer: &mut (impl AsyncWrite + Unpin),
+) -> std::io::Result<usize> {
+    let mut is_flushed = false;
+    std::future::poll_fn(|cx| {
+        let mut buf = ReadBuf::new(buf);
+        if let Poll::Ready(read) = Pin::new(&mut *reader).poll_read(cx, &mut buf) {
+            return Poll::Ready(read.map(|()| buf.filled().len()));
+        }
+        if !is_flushed {
+            is_flushed = Pin::new(&mut *writer).poll_flush(cx).is_ready();
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 /// Connection manager — mihomo tunnel/tunnel.go equivalent.
@@ -842,14 +913,110 @@ pub struct ConnectionInfo {
     pub rule_payload: String,
 }
 
+impl ConnectionInfo {
+    /// mihomo compat: tunnel/statistic/tracker.go `TrackerInfo`.
+    fn new(
+        network: &'static str,
+        inbound: &Inbound,
+        destination: &Destination,
+        route: &Route,
+        chains: Vec<String>,
+    ) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string().into(),
+            metadata: ConnectionMetadata {
+                network,
+                conn_type: inbound.kind.as_str(),
+                source_ip: inbound.src_ip(),
+                destination_ip: destination.ip,
+                source_port: inbound.src.port(),
+                destination_port: destination.port,
+                inbound_ip: inbound.address.map(|address| address.ip()),
+                inbound_port: inbound.address.map_or(0, |address| address.port()),
+                inbound_name: inbound.name,
+                inbound_user: inbound.user.clone(),
+                host: destination.host.clone().unwrap_or_default(),
+                dns_mode: destination.dns_mode.as_str(),
+                process: Process::default(),
+                special_proxy: String::new(),
+                special_rules: "",
+                remote_destination: destination.stream_target().to_string(),
+                dscp: inbound.dscp,
+                sniff_host: destination.sniff_host.clone().unwrap_or_default(),
+            },
+            upload: 0,
+            download: 0,
+            start: chrono::Utc::now().to_rfc3339(),
+            chains,
+            // mihomo compat: RuleType.String() ("DomainSuffix"), not the
+            // config syntax.
+            rule: crate::rules::rule_type_display(&route.rule_type).to_string(),
+            rule_payload: route.rule_payload.clone(),
+        }
+    }
+}
+
+/// Lists a connection in `/connections` for as long as this exists, however
+/// it ends, and tells when the controller closes it.
+struct Tracked<M: Deref<Target = ConnectionManager>> {
+    manager: M,
+    id: Arc<str>,
+    traffic: Arc<Traffic>,
+    /// Ends when the controller closes the connection.
+    closer: tokio::task::JoinHandle<()>,
+}
+
+impl<M: Deref<Target = ConnectionManager>> Tracked<M> {
+    fn new(manager: M, info: ConnectionInfo) -> Self {
+        let id = info.id.clone();
+        let traffic = Traffic::new(manager.app.stats.clone(), 0);
+        let closer = tokio::spawn(std::future::pending::<()>());
+        manager.connections.insert(
+            id.clone(),
+            ConnEntry {
+                info,
+                traffic: traffic.clone(),
+                abort: closer.abort_handle(),
+            },
+        );
+        manager.app.stats.add_connection();
+        Self {
+            manager,
+            id,
+            traffic,
+            closer,
+        }
+    }
+
+    /// Whether the controller closed the connection. Until then `cx` is woken
+    /// when it does.
+    fn poll_closed(&mut self, cx: &mut Context<'_>) -> bool {
+        self.closer.is_finished() || Pin::new(&mut self.closer).poll(cx).is_ready()
+    }
+}
+
+impl<M: Deref<Target = ConnectionManager>> Drop for Tracked<M> {
+    fn drop(&mut self) {
+        self.closer.abort();
+        self.manager.connections.remove(&self.id);
+        self.manager.app.stats.remove_connection();
+    }
+}
+
 /// Serialize Arc<str> as a plain string.
 fn ser_arc_str<S: serde::Serializer>(val: &Arc<str>, s: S) -> Result<S::Ok, S::Error> {
     s.serialize_str(val)
 }
 
 /// Serialize IpAddr as string without intermediate String allocation.
-fn ser_ip<S: serde::Serializer>(ip: &std::net::IpAddr, s: S) -> Result<S::Ok, S::Error> {
-    s.collect_str(ip)
+fn ser_known_ip<S: serde::Serializer>(
+    ip: &Option<std::net::IpAddr>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    match ip {
+        Some(ip) => s.collect_str(ip),
+        None => s.serialize_str(""),
+    }
 }
 
 /// Serialize u16 as string without intermediate String allocation.
@@ -862,21 +1029,31 @@ pub struct ConnectionMetadata {
     pub network: &'static str,
     #[serde(rename = "type")]
     pub conn_type: &'static str,
-    #[serde(rename = "sourceIP", serialize_with = "ser_ip")]
-    pub source_ip: std::net::IpAddr,
-    #[serde(rename = "destinationIP", serialize_with = "ser_ip")]
-    pub destination_ip: std::net::IpAddr,
+    /// None (an empty string) for the core's own connections.
+    #[serde(rename = "sourceIP", serialize_with = "ser_known_ip")]
+    pub source_ip: Option<std::net::IpAddr>,
+    /// Unknown (an empty string) while only the host is.
+    #[serde(rename = "destinationIP", serialize_with = "ser_known_ip")]
+    pub destination_ip: Option<std::net::IpAddr>,
     #[serde(rename = "sourcePort", serialize_with = "ser_port_str")]
     pub source_port: u16,
     #[serde(rename = "destinationPort", serialize_with = "ser_port_str")]
     pub destination_port: u16,
+    #[serde(rename = "inboundIP", serialize_with = "ser_known_ip")]
+    pub inbound_ip: Option<std::net::IpAddr>,
+    #[serde(rename = "inboundPort", serialize_with = "ser_port_str")]
+    pub inbound_port: u16,
+    #[serde(rename = "inboundName")]
+    pub inbound_name: &'static str,
+    #[serde(rename = "inboundUser")]
+    pub inbound_user: String,
     pub host: String,
     #[serde(rename = "dnsMode")]
     pub dns_mode: &'static str,
-    #[serde(rename = "processPath")]
-    pub process_path: String,
+    #[serde(flatten)]
+    pub process: Process,
     #[serde(rename = "specialProxy")]
-    pub special_proxy: &'static str,
+    pub special_proxy: String,
     #[serde(rename = "specialRules")]
     pub special_rules: &'static str,
     #[serde(rename = "remoteDestination")]
@@ -894,65 +1071,53 @@ impl ConnectionManager {
         }
     }
 
-    /// Handle a new TCP connection from the TUN stack (conn_type "tun").
-    /// Other inbounds (redir, tproxy, HTTP, SOCKS5) must use
-    /// [`Self::handle_tcp_typed`] / [`Self::handle_tcp_with_host`] so IN-TYPE
-    /// rules and the `/connections` type field see the real inbound.
+    /// Carry the connection of a client to `target`.
     pub async fn handle_tcp(
         &self,
-        src: SocketAddr,
-        dst: SocketAddr,
+        inbound: Inbound,
+        target: Address,
         stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     ) -> Result<()> {
-        self.handle_tcp_typed(src, dst, stream, "tun").await
+        self.carry(inbound, target, stream, None).await
     }
 
-    /// Handle a TCP connection with an explicit host override (for HTTP/SOCKS
-    /// proxies where the domain is already known from the request).
-    pub async fn handle_tcp_with_host(
+    /// Carry a connection the core makes for itself. It goes where the rules
+    /// send it, or through the outbound `special_proxy` names.
+    ///
+    /// mihomo compat: listener/inner/tcp.go HandleTcp.
+    pub async fn handle_inner(
         &self,
-        src: SocketAddr,
-        dst: SocketAddr,
         stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-        conn_type: &'static str,
-        host_override: Option<String>,
+        target: Address,
+        special_proxy: Option<String>,
     ) -> Result<()> {
-        self.handle_tcp_inner(src, dst, stream, conn_type, host_override)
+        self.carry(Inbound::of_the_core(), target, stream, special_proxy)
             .await
     }
 
-    /// Inner implementation that also accepts a connection-type tag (e.g. "tun",
-    /// "http-proxy", "socks5").
-    pub async fn handle_tcp_typed(
-        &self,
-        src: SocketAddr,
-        dst: SocketAddr,
-        stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-        conn_type: &'static str,
-    ) -> Result<()> {
-        self.handle_tcp_inner(src, dst, stream, conn_type, None)
-            .await
+    /// The running config.
+    pub fn config(&self) -> Arc<crate::config::MiemieConfig> {
+        self.app.config()
     }
 
-    async fn handle_tcp_inner(
+    pub fn dns_resolver(&self) -> Arc<crate::dns::DnsResolver> {
+        self.app.dns_resolver()
+    }
+
+    async fn carry(
         &self,
-        src: SocketAddr,
-        dst: SocketAddr,
+        inbound: Inbound,
+        target: Address,
         mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-        conn_type: &'static str,
-        host_override: Option<String>,
+        special_proxy: Option<String>,
     ) -> Result<()> {
-        // mihomo compat: fixMetadata — unmap IPv4-mapped IPv6 addresses.
-        // Matches mihomo's `metadata.DstIP = metadata.DstIP.Unmap()`.
-        let dst = match dst.ip() {
-            std::net::IpAddr::V6(v6) => {
-                if let Some(v4) = v6.to_ipv4_mapped() {
-                    SocketAddr::new(std::net::IpAddr::V4(v4), dst.port())
-                } else {
-                    dst
-                }
+        let src = inbound.src;
+        let (dst, host) = match target {
+            // mihomo compat: fixMetadata — unmap IPv4-mapped IPv6 addresses.
+            Address::Ip(addr) => (SocketAddr::new(addr.ip().to_canonical(), addr.port()), None),
+            Address::Domain(host, port) => {
+                ((std::net::Ipv4Addr::UNSPECIFIED, port).into(), Some(host))
             }
-            _ => dst,
         };
 
         // Snapshot current state from AppState (cheap Arc clones).
@@ -960,154 +1125,71 @@ impl ConnectionManager {
         let dns = self.app.dns_resolver();
         let rules = self.app.rule_engine();
         let proxies = self.app.proxy_manager();
-        let config = self.app.config();
+        let policy = self.app.sniffer();
+        if !inbound.is_the_core() && is_loading(&rules, &proxies) {
+            return Ok(());
+        }
 
-        // Read current mode from runtime config
-        let mode = {
-            let rt = self.app.runtime_config.read();
-            rt.mode.clone()
-        };
+        let runtime = self.app.runtime_config.read().clone();
 
-        let Some(sniffed) = self
-            .sniff_and_override(src, dst, &mut stream, &config, &dns, host_override)
+        let Some(SniffOutcome {
+            mut destination,
+            peek_buf,
+        }) = self
+            .sniff_and_override(&inbound, dst, &mut stream, &policy, &dns, host)
             .await
         else {
             return Ok(());
         };
-        let SniffOutcome {
-            domain,
-            sniff_host,
-            sniff_overrode,
-            peek_buf,
-        } = sniffed;
 
         // mihomo compat: the client's 200 ms to speak first start here, as
         // soon as sniffing is over, and run while the outbound is dialed.
         let mut early = EarlyData::new(stream, peek_buf);
 
-        // Build the target address. Domain takes priority (always set for
-        // FakeIP connections thanks to the early check above). For non-FakeIP
-        // traffic without a domain (raw IP connections), use the IP directly.
-        let target = if let Some(ref domain) = domain {
-            Address::domain(domain, dst.port())
-        } else {
-            Address::ip(dst)
+        let source = inbound.to_string();
+        // mihomo compat: listener/inner/tcp.go — the core is the process, too.
+        let process = match inbound.is_the_core() {
+            true => Process {
+                name: source.clone(),
+                ..Default::default()
+            },
+            false => detect_process(&runtime, &rules, "tcp", src).await,
         };
-
-        let (proc_name, proc_path) = detect_process(&config, src).await;
-
-        // Determine inbound listener port from connection type and config
-        let in_port = inbound_port(&config, conn_type);
-
-        // mihomo compat: clear dst_ip when domain is known and IP is a FakeIP
-        // or unresolved placeholder (tunnel.go:288-290). preHandleMetadata sets
-        // DstIP = netip.Addr{} for FakeIP so IP-CIDR rules don't match the
-        // FakeIP range. Same for HTTP proxy 0.0.0.0 placeholder, and for a
-        // sniff override (dispatcher.go replaceDomain blanks DstIP).
-        let rule_dst_ip = if domain.is_some()
-            && (sniff_overrode || dns.is_fake_ip(&dst.ip()) || dst.ip().is_unspecified())
-        {
-            None
-        } else {
-            Some(dst.ip())
+        destination.apply_hosts(&dns);
+        let metadata = RuleMetadata {
+            process: process.clone(),
+            ..rule_metadata("tcp", &inbound, &destination)
         };
-
-        // mihomo compat: resolveMetadata — a hosts-mapped domain resolves once
-        // here; the IP is used both for rule matching (set BEFORE matching,
-        // tunnel.go:329-332, so IP-CIDR/GEOIP rules match the hosts-mapped
-        // address) and for the dial target override below.
-        let hosts_ip = hosts_ip(&config, &dns, domain.as_deref());
-
-        let mut rule_meta = RuleMetadata {
-            domain: domain.clone(),
-            dst_ip: hosts_ip.or(rule_dst_ip),
-            src_ip: Some(src.ip()),
-            dst_port: dst.port(),
-            src_port: src.port(),
-            network: "tcp",
-            process_name: proc_name,
-            process_path: proc_path.clone(),
-            in_port,
-            in_type: Some(inbound_type_display(conn_type)),
-            ..Default::default()
+        let mut route = match &special_proxy {
+            Some(name) => Route::without_rule(Action::Proxy(name.clone())),
+            None => {
+                let mode = &runtime.mode;
+                resolve_route(&rules, &proxies, &dns, metadata, &mut destination, mode).await
+            }
         };
-
-        let route = resolve_route(&rules, &dns, &mut rule_meta, &mode).await;
-
+        // The list that fills a group may have no other way than through that
+        // group. Clients get an error from an empty one instead, for which
+        // mihomo dials them directly as well (`COMPATIBLE`, groupbase.go
+        // GetProxies).
+        if inbound.is_the_core() && proxies.is_empty_group(&route.action) {
+            route.action = Action::Direct;
+        }
         debug!(
-            "TCP {} -> {} ({}) => {:?} [{}]",
-            src,
-            target,
-            domain.as_deref().unwrap_or(""),
-            route.action,
-            route.rule_type
+            "TCP {} -> {} => {:?} [{}]",
+            source, destination, route.action, route.rule_type
         );
-
-        // Determine the rule string for the connection entry.
-        // mihomo compat: the /connections `rule` field uses RuleType.String()
-        // display form (e.g. "DomainSuffix", "Match"), not config syntax.
-        let rule_str = crate::rules::rule_type_display(&route.rule_type).to_string();
-
-        // mihomo compat: apply the hosts override (resolved once above) to the
-        // dial target: if host is in DefaultHosts and the resolved IP is not a
-        // FakeIP, override DstIP.
-        let target = if let Some(ip) = hosts_ip {
-            debug!(
-                "Hosts override: {} -> {}",
-                domain.as_deref().unwrap_or(""),
-                ip
-            );
-            Address::ip(SocketAddr::new(ip, dst.port()))
-        } else {
-            target
-        };
 
         let Dialed {
             remote,
             path,
             early_sent,
-        } = dial_with_retry(&proxies, &route, &target, &dns, src, &mut early).await?;
-        let Route {
-            rule_type,
-            rule_payload,
-            ..
-        } = route;
+        } = dial_with_retry(&proxies, &route, &destination, &dns, &inbound, &mut early).await?;
 
-        let conn_id: Arc<str> = uuid::Uuid::new_v4().to_string().into();
-        let conn_info = ConnectionInfo {
-            id: conn_id.clone(),
-            metadata: ConnectionMetadata {
-                network: "tcp",
-                conn_type: inbound_type_display(conn_type),
-                source_ip: src.ip(),
-                destination_ip: dst.ip(),
-                source_port: src.port(),
-                destination_port: dst.port(),
-                host: domain.clone().unwrap_or_default(),
-                dns_mode: if domain.is_some() { "fake-ip" } else { "" },
-                process_path: proc_path.unwrap_or_default(),
-                special_proxy: "",
-                special_rules: "",
-                remote_destination: target.to_string(),
-                dscp: 0,
-                sniff_host,
-            },
-            upload: 0,
-            download: 0,
-            start: chrono::Utc::now().to_rfc3339(),
-            chains: path.chains(),
-            rule: rule_str,
-            rule_payload,
-        };
-        log_metadata(
-            "TCP",
-            src,
-            &target,
-            &mode,
-            &rule_type,
-            &conn_info.rule_payload,
-            &chain_display(&conn_info.chains),
-        );
+        let mut conn_info =
+            ConnectionInfo::new("tcp", &inbound, &destination, &route, path.chains());
+        conn_info.metadata.process = process;
+        conn_info.metadata.special_proxy = special_proxy.unwrap_or_default();
+        log_connection(&source, &destination, &runtime.mode, &route, &conn_info);
 
         // What went out with the request header is done with; anything else
         // the client already sent is replayed ahead of the stream.
@@ -1166,69 +1248,48 @@ impl ConnectionManager {
     /// 2. If that failed AND the sniffing gates allow, sniff TLS SNI / HTTP Host
     /// 3. Only drop if BOTH failed for a FakeIP destination
     ///
-    /// `None` means the connection must be dropped: either the peer sent nothing
-    /// within the peek deadline, or the destination is a FakeIP with no
-    /// recoverable domain.
+    /// `None` means the connection must be dropped: the destination is a FakeIP
+    /// whose domain neither step found. A client that says nothing within the
+    /// peek deadline is no reason to.
     async fn sniff_and_override<S>(
         &self,
-        src: SocketAddr,
+        inbound: &Inbound,
         dst: SocketAddr,
         stream: &mut S,
-        config: &crate::config::MiemieConfig,
+        policy: &Policy,
         dns: &crate::dns::DnsResolver,
-        host_override: Option<String>,
+        host: Option<String>,
     ) -> Option<SniffOutcome>
     where
         S: tokio::io::AsyncRead + Unpin,
     {
-        let domain_from_inbound = host_override.is_some();
-        let mut domain = host_override.or_else(|| dns.reverse_lookup(&dst.ip()));
-        let is_fakeip_dst = dns.is_fake_ip(&dst.ip());
-        let mut pre_handle_failed = domain.is_none() && is_fakeip_dst;
-        // mihomo DNSMode classification: a domain recovered from the ip→host
-        // mapping under redir-host is DNSMapping; a fake-ip recovery is
-        // DNSFakeIP (never sniffed unless force-domain matches).
-        let domain_from_mapping = domain.is_some() && !domain_from_inbound && !is_fakeip_dst;
+        let src = inbound.src;
+        let mut destination = Destination::new(dst, host);
+        let mut pre_handle_failed = false;
+        if let Err(e) = destination.recover_host(dns) {
+            debug!("[Metadata PreHandle] error: {}", e);
+            pre_handle_failed = true;
+        }
 
-        let sniff_cfg = config.sniffer.as_ref();
-        let sniff_enabled = sniff_cfg.is_some_and(|s| s.tcp_enabled(dst.port()));
+        let sniffing = self.app.runtime_config.read().sniffing;
+        let should_sniff = sniffing
+            && policy.sniffs_streams(dst.port())
+            && destination.wants_sniffing(inbound.src_ip(), policy);
 
         // mihomo compat: check if the existing domain is in the force-domain list.
         // If so, never skip sniffing and never cache failures.
         // Matches mihomo's `forceSniffer := sd.forceSniff(metadata)`.
-        let force_sniffer = sniff_cfg
-            .map(|s| domain.as_deref().is_some_and(|d| s.is_force_domain(d)))
-            .unwrap_or(false);
-
-        // mihomo compat: dispatcher.go shouldOverride — sniffing only runs when
-        // (no host && parse-pure-ip), (mapping-recovered && force-dns-mapping),
-        // or the existing host matches force-domain. A client-supplied host or
-        // a fake-ip-recovered domain is NOT sniffed otherwise.
-        let (parse_pure_ip, force_dns_mapping) = sniff_cfg
-            .map(|s| (s.parse_pure_ip, s.force_dns_mapping))
-            .unwrap_or((true, true));
-        let should_override = (domain.is_none() && parse_pure_ip)
-            || (domain_from_mapping && force_dns_mapping)
-            || force_sniffer;
+        let host = destination.host.as_deref();
+        let force_sniffer = should_sniff && host.is_some_and(|host| policy.insists_on(host));
 
         // mihomo compat: skip list check — skip sniffing for destinations that
         // have repeatedly failed, unless forced. Matches mihomo's skipList check
         // in TCPSniff: `if count, ok := sd.skipList.Get(dst); ok && count > 5`.
         let sniff_cache = &self.app.sniff_cache;
-        let skip_sniff = if !force_sniffer {
-            sniff_cache.should_skip(dst)
-        } else {
-            false
-        };
+        let skip_sniff = should_sniff && !force_sniffer && sniff_cache.should_skip(dst);
 
         let mut peek_buf: Vec<u8> = Vec::new();
-        // mihomo compat: metadata.SniffHost — recorded for /connections even
-        // when override-destination is false.
-        let mut sniff_host = String::new();
-        // Set when the sniffed host replaces the metadata host — mihomo's
-        // replaceDomain also blanks DstIP so rules match the new domain.
-        let mut sniff_overrode = false;
-        if sniff_enabled && should_override && !skip_sniff {
+        if should_sniff && !skip_sniff {
             use tokio::io::AsyncReadExt;
             let mut tmp = [0u8; SNIFF_PEEK_SIZE];
             // mihomo compat: dispatcher.go sniffDomain — the first peek has a
@@ -1250,7 +1311,7 @@ impl ConnectionManager {
             let (mut verdict, cache_failure) = match first {
                 Ok(Ok(n)) if n > 0 => {
                     peek_buf.extend_from_slice(&tmp[..n]);
-                    (sniff_tcp(&peek_buf, sniff_cfg.unwrap(), dst.port()), true)
+                    (sniff_tcp(&peek_buf, policy, dst.port()), true)
                 }
                 failed => {
                     let (error, cache_failure) = match failed {
@@ -1289,45 +1350,26 @@ impl ConnectionManager {
                     }
                     Ok(Ok(n)) => peek_buf.extend_from_slice(&tmp[..n]),
                 }
-                verdict = sniff_tcp(&peek_buf, sniff_cfg.unwrap(), dst.port());
+                verdict = sniff_tcp(&peek_buf, policy, dst.port());
             }
 
             match verdict {
                 sniffer::SniffAttempt::Found(sniffed) => {
-                    // mihomo compat: TCPSniff — IP literals are rejected
-                    // (sniffDomain netip.ParseAddr) and the host must pass
-                    // domainCanReplace (valid domain name, not skip-domain).
-                    let can_replace = sniffed.parse::<std::net::IpAddr>().is_err()
-                        && sniffer::is_domain_name(&sniffed)
-                        && !sniff_cfg
-                            .map(|s| s.is_skip_domain(&sniffed))
-                            .unwrap_or(false);
-                    if can_replace {
+                    if policy.accepts(&sniffed) {
                         sniff_cache.record_success(dst);
-                        let protocol = if peek_buf.first() == Some(&0x16) {
-                            "TLS"
-                        } else {
-                            "HTTP"
-                        };
-                        let override_dst = sniff_cfg
-                            .unwrap()
-                            .protocol_override(protocol, dst.port())
-                            .unwrap_or(false);
+                        let protocol = Protocol::of_stream(&peek_buf);
+                        let override_dst = policy.replaces(protocol, dst.port()) == Some(true);
                         if override_dst {
                             debug!(
-                                "[Sniffer] Sniff TCP [{}]-->[{}] success, replace domain [{:?}]-->[{}]",
-                                src, dst, domain, sniffed
+                                "[Sniffer] Sniff TCP [{}]-->[{}] success, replace domain [{}]-->[{}]",
+                                src,
+                                destination,
+                                destination.host.as_deref().unwrap_or(""),
+                                sniffed
                             );
-                            sniff_host = sniffed.clone();
-                            domain = Some(sniffed);
                             pre_handle_failed = false;
-                            sniff_overrode = true;
-                        } else {
-                            // mihomo compat: override-destination false only
-                            // sets SniffHost — rules keep matching the original
-                            // host/IP, so the sniffed name is NOT adopted.
-                            sniff_host = sniffed;
                         }
+                        destination.sniffed(sniffed, override_dst);
                     } else {
                         debug!("[Sniffer] Skip sni[{}]", sniffed);
                     }
@@ -1342,119 +1384,24 @@ impl ConnectionManager {
                     );
                 }
             }
-        } else if skip_sniff && sniff_enabled && should_override {
+        } else if should_sniff {
             debug!("[Sniffer] Skip sniffing[{}] due to multiple failures", dst);
         }
 
-        // mihomo compat: only drop if preHandle failed AND sniffing didn't recover
+        // Unlike mihomo, a sniffed host that does not replace the destination
+        // is no way out: what is left to dial would be the fake IP.
         if pre_handle_failed {
-            debug!("fake DNS record {} missing, sniffing failed", dst.ip());
+            debug!(
+                "[Metadata PreHandle] failed to sniff a domain for connection {} --> {}, give up",
+                src, destination
+            );
             return None;
         }
 
         Some(SniffOutcome {
-            domain,
-            sniff_host,
-            sniff_overrode,
+            destination,
             peek_buf,
         })
-    }
-
-    /// Resolve a UDP datagram's destination through the rule engine.
-    ///
-    /// `conn_type` is the inbound tag ("socks5" / "tproxy" / "tun") so IN-TYPE
-    /// and IN-PORT rules see the real inbound. `domain_override` carries a
-    /// client-supplied domain target (SOCKS5 UDP ATYP_DOMAIN) so DOMAIN rules
-    /// can match; `dst` is a placeholder 0.0.0.0 in that case.
-    ///
-    /// Returns the route and what is then known of the destination.
-    async fn resolve_udp_route(
-        &self,
-        src: SocketAddr,
-        dst: SocketAddr,
-        conn_type: &'static str,
-        domain: Option<String>,
-        sniff_overrode: bool,
-    ) -> udp::UdpRoute {
-        let dns = self.app.dns_resolver();
-        let rules = self.app.rule_engine();
-        let config = self.app.config();
-
-        let mode = {
-            let rt = self.app.runtime_config.read();
-            rt.mode.clone()
-        };
-
-        // mihomo compat: clear FakeIP from dst_ip (same as TCP path); an
-        // inbound-supplied domain uses an unspecified placeholder IP that must
-        // not leak into IP rules either.
-        let rule_dst_ip = if sniff_overrode
-            || dns.is_fake_ip(&dst.ip())
-            || (domain.is_some() && dst.ip().is_unspecified())
-        {
-            None
-        } else {
-            Some(dst.ip())
-        };
-
-        let mut rule_meta = RuleMetadata {
-            domain: domain.clone(),
-            dst_ip: hosts_ip(&config, &dns, domain.as_deref()).or(rule_dst_ip),
-            src_ip: Some(src.ip()),
-            dst_port: dst.port(),
-            src_port: src.port(),
-            network: "udp",
-            process_name: None,
-            process_path: None,
-            in_port: inbound_port(&config, conn_type),
-            in_type: Some(inbound_type_display(conn_type)),
-            ..Default::default()
-        };
-
-        // mihomo compat: global mode routes to proxies["GLOBAL"]
-        let proxies = self.app.proxy_manager();
-        let (action, rule_type, rule_payload) = if mode == "global" {
-            (
-                Action::Proxy("GLOBAL".to_string()),
-                String::new(),
-                String::new(),
-            )
-        } else if mode == "direct" {
-            (Action::Direct, String::new(), String::new())
-        } else {
-            // mihomo compat: tunnel.go match() — a matched rule whose adapter
-            // doesn't support UDP is skipped and evaluation continues with the
-            // later rules ("%s UDP is not supported").
-            let adapter_udp_ok = |action: &Action| -> bool {
-                match action {
-                    // DIRECT / REJECT support UDP in mihomo.
-                    Action::Direct | Action::Reject | Action::RejectDrop => true,
-                    // Unresolvable names are NOT skipped here — resolve_action
-                    // reports them loudly downstream (no silent fallback).
-                    Action::Proxy(name) => proxies
-                        .resolve(name)
-                        .map(|h| h.supports_udp())
-                        .unwrap_or(true),
-                }
-            };
-            rules
-                .match_rules_resolving(&mut rule_meta, Some(&adapter_udp_ok), |host| {
-                    resolve_for_rules(&dns, host)
-                })
-                .await
-        };
-
-        udp::UdpRoute {
-            route: Route {
-                action,
-                matched: mode != "global" && mode != "direct" && !rule_type.is_empty(),
-                rule_type,
-                rule_payload,
-            },
-            mode,
-            domain,
-            dst_ip: rule_meta.dst_ip,
-        }
     }
 
     /// Get a snapshot of all active connections (for API).
@@ -1486,10 +1433,10 @@ impl ConnectionManager {
     /// spawns), so aborting drops both stream halves and closes the TCP
     /// connections immediately.
     pub fn close_all(&self) {
-        for entry in self.connections.iter() {
-            entry.value().abort.abort();
-        }
-        self.connections.clear();
+        self.connections.retain(|_, entry| {
+            entry.abort.abort();
+            false
+        });
     }
 
     /// Close a specific connection by ID, aborting its relay task.
@@ -1559,8 +1506,13 @@ impl StatsManager {
 /// the inbounds and the tunnel.
 #[cfg(test)]
 pub(crate) mod test_support {
-    use super::{ConnectionManager, StatsManager};
+    use super::ConnectionManager;
     use std::sync::Arc;
+
+    /// A client at 127.0.0.1:40000.
+    pub(crate) fn client(kind: super::InboundType) -> super::Inbound {
+        super::Inbound::new(kind, "test", ([127, 0, 0, 1], 40000).into())
+    }
 
     pub(crate) async fn manager(yaml: &str) -> ConnectionManager {
         ConnectionManager::new(app_state(yaml).await)
@@ -1568,34 +1520,15 @@ pub(crate) mod test_support {
 
     /// The shared state a config boots into.
     pub(crate) async fn app_state(yaml: &str) -> Arc<crate::AppState> {
-        let config = crate::MiemieConfig::parse_str(yaml).unwrap();
         let home = tempfile::tempdir().unwrap();
-        let state_store = Arc::new(crate::proxy_group::proxy_state::ProxyStateStore::new());
-        let (dns, rules, proxies) =
-            crate::build_components(&config, home.path(), state_store.clone())
-                .await
-                .unwrap();
-        let (restart_tx, _) = tokio::sync::mpsc::channel(1);
-        Arc::new(crate::AppState {
-            config: parking_lot::RwLock::new(Arc::new(config.clone())),
-            rule_engine: parking_lot::RwLock::new(rules),
-            proxy_manager: parking_lot::RwLock::new(Arc::new(proxies)),
-            dns_resolver: parking_lot::RwLock::new(Arc::new(dns)),
-            stats: Arc::new(StatsManager::new()),
-            runtime_config: parking_lot::RwLock::new(crate::api::RuntimeConfig {
-                mode: config.mode,
-                log_level: config.log_level,
-                allow_lan: None,
-                find_process_mode: None,
-                sniffing: None,
-                tcp_concurrent: None,
-            }),
-            home_dir: home.path().to_path_buf(),
-            config_path: parking_lot::RwLock::new(home.path().join("config.yaml")),
-            restart_tx,
-            proxy_state_store: state_store,
-            sniff_cache: Arc::new(crate::sniffer::SniffCache::new()),
-        })
+        app_state_in(home.path(), yaml).await
+    }
+
+    /// The same with a home directory that stays.
+    pub(crate) async fn app_state_in(home: &std::path::Path, yaml: &str) -> Arc<crate::AppState> {
+        let config = crate::MiemieConfig::parse_str(yaml).unwrap();
+        let (home, path) = (home.to_path_buf(), home.join("config.yaml"));
+        crate::AppState::boot(config, home, path).await.unwrap().0
     }
 }
 
@@ -1626,6 +1559,66 @@ mod tests {
         request
     }
 
+    /// Regression: `PASS`, which OpenClash offers for groups and rules, was a
+    /// name nobody knew, so every connection it was chosen for failed.
+    ///
+    /// mihomo compat: tunnel.go match() and logic.go matchSubRules.
+    #[tokio::test]
+    async fn a_rule_may_leave_the_connection_to_the_next_one() {
+        let manager = test_support::manager(
+            "proxies: [{name: node, type: http, server: 127.0.0.1, port: 1}]
+proxy-groups:
+- {name: Off, type: select, proxies: [PASS, node]}
+- {name: Outer, type: select, proxies: [Off]}
+- {name: SubOff, type: select, proxies: [PASS-RULE, node]}
+sub-rules:
+  some: ['DOMAIN,a.sub.example,PASS-RULE', 'DOMAIN,b.sub.example,SubOff', 'DOMAIN,c.sub.example,PASS', 'MATCH,REJECT']
+rules:
+- DOMAIN,one.example,PASS
+- DOMAIN,two.example,Outer
+- DOMAIN,three.example,PASS-RULE
+- SUB-RULE,(DOMAIN-SUFFIX,sub.example),some
+- DOMAIN,four.example,COMPATIBLE
+- NETWORK,udp,node
+- MATCH,DIRECT
+",
+        )
+        .await;
+        let (rules, proxies) = (manager.app.rule_engine(), manager.app.proxy_manager());
+        let dns = manager.app.dns_resolver();
+        let way = |network: &'static str, host: &'static str| {
+            let (rules, proxies, dns) = (&rules, &proxies, &dns);
+            async move {
+                let mut destination = Destination::of(&Address::Domain(host.into(), 443));
+                let inbound = test_support::client(InboundType::Http);
+                let metadata = rule_metadata(network, &inbound, &destination);
+                let route =
+                    resolve_route(rules, proxies, dns, metadata, &mut destination, "rule").await;
+                let outbound = proxies.resolve_action(&route.action).unwrap();
+                (route.rule_type, outbound.proto().to_string())
+            }
+        };
+        let check = |host, rule: &'static str, proto: &'static str| {
+            let way = way("tcp", host);
+            async move { assert_eq!(way.await, (rule.into(), proto.into()), "{host}") }
+        };
+        check("one.example", "MATCH", "Direct").await;
+        check("two.example", "MATCH", "Direct").await;
+        check("a.sub.example", "SUB-RULE", "Reject").await;
+        check("b.sub.example", "SUB-RULE", "Reject").await;
+        check("c.sub.example", "MATCH", "Direct").await;
+        check("four.example", "DOMAIN", "Compatible").await;
+        // It means nothing outside of sub-rules, and dialing it is a refusal.
+        check("three.example", "DOMAIN", "PassRule").await;
+        // The other reason to go on: the node takes no datagrams.
+        assert_eq!(way("udp", "one.example").await.0, "MATCH");
+
+        proxies.get_group("Off").unwrap().select("node");
+        proxies.get_group("SubOff").unwrap().select("node");
+        check("two.example", "DOMAIN", "Http").await;
+        check("b.sub.example", "SUB-RULE", "Http").await;
+    }
+
     /// Hand `inbound` to the tunnel as a connection to 10.1.2.3:25.
     fn relay(
         manager: ConnectionManager,
@@ -1633,11 +1626,10 @@ mod tests {
     ) -> tokio::task::JoinHandle<Result<()>> {
         tokio::spawn(async move {
             manager
-                .handle_tcp_typed(
-                    "127.0.0.1:40000".parse().unwrap(),
-                    "10.1.2.3:25".parse().unwrap(),
+                .handle_tcp(
+                    test_support::client(InboundType::Socks5),
+                    Address::Ip("10.1.2.3:25".parse().unwrap()),
                     inbound,
-                    "socks5",
                 )
                 .await
         })
@@ -1676,6 +1668,29 @@ mod tests {
         assert_eq!(&server.await.unwrap(), b"EHLO\r\n");
     }
 
+    /// mihomo compat: adapter/outbound/reject.go. Taken for a failed dial, a
+    /// rejection kept the client waiting for ten attempts, some two seconds.
+    #[tokio::test(start_paused = true)]
+    async fn a_rejected_client_does_not_wait() {
+        for (outbound, seconds) in [("REJECT", 0), ("Ads", 0), ("REJECT-DROP", 60)] {
+            let manager = test_support::manager(&format!(
+                "proxy-groups: [{{name: Ads, type: select, proxies: [REJECT]}}]\nrules: ['MATCH,{outbound}']\n"
+            ))
+            .await;
+            let (mut client, inbound) = tokio::io::duplex(4096);
+            let started = tokio::time::Instant::now();
+            let relay = relay(manager, inbound);
+            assert_eq!(client.read(&mut [0; 16]).await.unwrap(), 0);
+            assert_eq!(
+                started.elapsed().as_secs_f64().round() as u64,
+                seconds,
+                "{outbound}"
+            );
+            drop(client);
+            relay.await.unwrap().unwrap();
+        }
+    }
+
     /// What the client says within the peek leaves in the same write as the
     /// request header, and is not relayed a second time.
     #[tokio::test]
@@ -1705,6 +1720,249 @@ mod tests {
         assert_eq!(rest, b" again");
     }
 
+    /// Regression: with `override-destination: false` the rules were not shown
+    /// the sniffed host. A connection to the address of a domestic site then
+    /// matched no domain rule, and took the way of whatever came after them.
+    ///
+    /// mihomo compat: metadata.go RuleHost puts the sniffed host first; the
+    /// setting only decides on where the connection goes.
+    #[tokio::test]
+    async fn the_rules_see_the_sniffed_host_whether_or_not_it_replaces_the_destination() {
+        const HELLO: &[u8] = b"GET / HTTP/1.1\r\nHost: www.domestic.example\r\n\r\n";
+        const NAME: &str = "www.domestic.example";
+        // The last one with sniffing turned off through the controller.
+        for (option, sniffing, host, sniff_host, rule) in [
+            (
+                "override-destination: false",
+                true,
+                "",
+                NAME,
+                "DomainSuffix",
+            ),
+            (
+                "override-destination: true",
+                true,
+                NAME,
+                NAME,
+                "DomainSuffix",
+            ),
+            ("override-destination: true", false, "", "", "Match"),
+            ("skip-src-address: [127.0.0.0/24]", true, "", "", "Match"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let port = addr.port();
+            let manager = Arc::new(
+                test_support::manager(&format!(
+                    "hosts: {{www.domestic.example: 127.0.0.1}}\nsniffer: {{enable: true, parse-pure-ip: true, {option}, sniff: {{HTTP: {{ports: [{port}]}}}}}}\nrules: ['DOMAIN-SUFFIX,domestic.example,DIRECT', 'MATCH,DIRECT']\n"
+                ))
+                .await,
+            );
+            manager.app.runtime_config.write().sniffing = sniffing;
+            let (mut client, inbound) = tokio::io::duplex(4096);
+            client.write_all(HELLO).await.unwrap();
+            let tunnel = manager.clone();
+            let relay = tokio::spawn(async move {
+                let client = test_support::client(InboundType::Redir);
+                tunnel.handle_tcp(client, addr.into(), inbound).await
+            });
+
+            let (mut server, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                    .await
+                    .expect("goes direct")
+                    .unwrap();
+            let mut request = [0; HELLO.len()];
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, HELLO);
+            let listed = manager.snapshot().connections;
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].rule, rule);
+            assert_eq!(listed[0].metadata.host, host);
+            assert_eq!(listed[0].metadata.sniff_host, sniff_host);
+            relay.abort();
+        }
+    }
+
+    /// See `hosts_decide_where_a_name_leads`. The rules get to know.
+    #[tokio::test]
+    async fn rules_see_the_address_a_host_is_pinned_to() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let manager = test_support::manager("hosts: {nas.lan: 127.0.0.1}\nrules: ['IP-CIDR,127.0.0.0/8,DIRECT,no-resolve', 'MATCH,REJECT']\n").await;
+        let limit = std::time::Duration::from_secs(5);
+        let (_near, far) = tokio::io::duplex(64);
+        let client = test_support::client(InboundType::Http);
+        let relay = manager.handle_tcp(client, Address::domain("nas.lan", port), far);
+        tokio::select! {
+            ended = relay => panic!("{ended:?}"),
+            accepted = tokio::time::timeout(limit, server.accept()) => {
+                accepted.expect("goes direct").unwrap();
+            }
+        }
+
+        let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = sink.local_addr().unwrap().port();
+        let (packets, queue) = tokio::sync::mpsc::channel(1);
+        let packet = udp::UdpPacket {
+            host: Some("nas.lan".to_string()),
+            ..udp::UdpPacket::new(([0, 0, 0, 0], port).into(), b"hello".to_vec())
+        };
+        packets.send(packet).await.unwrap();
+        let client = test_support::client(InboundType::Socks5);
+        let relay = manager.handle_udp(client, queue, |_, _| async { Ok(()) });
+        let mut buf = [0; 8];
+        tokio::select! {
+            ended = relay => panic!("{ended:?}"),
+            arrived = tokio::time::timeout(limit, sink.recv_from(&mut buf)) => {
+                arrived.expect("goes direct").unwrap();
+            }
+        }
+    }
+
+    /// Regression: `find-process-mode` was only shown as changed after `PATCH
+    /// /configs`.
+    #[tokio::test]
+    async fn processes_are_looked_up_as_the_controller_says() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let destination = server.local_addr().unwrap();
+        let config = "{find-process-mode: 'off', rules: ['MATCH,DIRECT']}";
+        let manager = &test_support::manager(config).await;
+        // The process of a client, as the connection list has it.
+        let look_up = |mode: &'static str| async move {
+            manager.app.runtime_config.write().find_process_mode = mode.to_string();
+            let client = tokio::net::TcpStream::connect(destination).await.unwrap();
+            let source = client.local_addr().unwrap();
+            let (_near, far) = tokio::io::duplex(64);
+            let inbound = Inbound::new(InboundType::Redir, "test", source);
+            let listed = async {
+                loop {
+                    let listed = manager.snapshot().connections.into_iter();
+                    let mut listed = listed.map(|connection| connection.metadata);
+                    if let Some(found) = listed.find(|found| found.source_port == source.port()) {
+                        return found.process.name;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            };
+            tokio::select! {
+                ended = manager.handle_tcp(inbound, destination.into(), far) => panic!("{ended:?}"),
+                name = listed => name
+            }
+        };
+        assert_eq!(look_up("off").await, "");
+        // A lookup that takes too long is given up.
+        for _ in 0..5 {
+            if !look_up("always").await.is_empty() {
+                return;
+            }
+        }
+        panic!("not looked up");
+    }
+
+    /// mihomo compat: tunnel.go isHandle, in the state executor.go sets while
+    /// the providers load. Without all rules a client could be sent the wrong
+    /// way; the core itself has to get the lists.
+    #[tokio::test]
+    async fn clients_are_turned_away_until_the_first_lists_are_there() {
+        use crate::resource::http::{test_support::Server, HttpClient};
+
+        let server = Server::start("list").await;
+        let port = server.port();
+        let manager = Arc::new(
+            test_support::manager(&format!(
+                "rule-providers: {{names: {{type: http, url: 'http://127.0.0.1:{port}/', path: names, behavior: domain}}}}\nrules: ['MATCH,DIRECT']\n"
+            ))
+            .await,
+        );
+        let connect = || async {
+            let (mut client, inbound) = tokio::io::duplex(4096);
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let dst = SocketAddr::from(([127, 0, 0, 1], port));
+            let socks = test_support::client(InboundType::Socks5);
+            let relay = manager.handle_tcp(socks, dst.into(), inbound);
+            let read = async move {
+                let mut answer = String::new();
+                client.read_to_string(&mut answer).await.unwrap();
+                answer
+            };
+            let (relayed, answer) = tokio::join!(relay, read);
+            relayed.unwrap();
+            answer
+        };
+        assert_eq!(connect().await, "");
+
+        let http = HttpClient::new(manager.clone());
+        let timeout = std::time::Duration::from_secs(5);
+        let content = http.get(&server.url("/"), timeout).await.unwrap();
+        assert_eq!(content, b"list");
+
+        // One failed attempt is enough to go on without the list: it may be
+        // long until there is one.
+        let provider = manager.app.rule_engine().providers()["names"].clone();
+        assert!(provider.update(&http).await.is_err());
+        assert!(connect().await.ends_with("list"));
+    }
+
+    /// mihomo compat: listener/inner/tcp.go, constant/metadata.go — how the
+    /// connections of the core itself are listed.
+    #[tokio::test]
+    async fn the_connections_of_the_core_are_listed_as_its_own() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let manager = Arc::new(
+            test_support::manager(
+                "hosts: {list.example: 127.0.0.1}\nproxies: [{name: node, type: direct}]\nproxy-providers: {later: {type: http, url: 'http://127.0.0.1:1/'}}\nproxy-groups: [{name: Empty, type: select, use: [later]}]\nrules: ['PROCESS-NAME,mihomo,DIRECT', 'MATCH,REJECT']\n",
+            )
+            .await,
+        );
+        for (special_proxy, chain) in [
+            (None, "DIRECT"),
+            (Some("node"), "node"),
+            (Some("Empty"), "DIRECT"),
+        ] {
+            let (_ours, theirs) = tokio::io::duplex(4096);
+            let tunnel = manager.clone();
+            let special_proxy = special_proxy.map(str::to_string);
+            let proxy = special_proxy.clone();
+            let relay = tokio::spawn(async move {
+                let target = Address::domain("list.example", port);
+                tunnel.handle_inner(theirs, target, proxy).await
+            });
+            let _server = listener.accept().await.unwrap();
+            // The dial is over before the connection is listed.
+            while manager.connections.is_empty() {
+                tokio::task::yield_now().await;
+            }
+            let listed = manager.snapshot().connections;
+            assert_eq!(listed[0].chains, [chain]);
+            let metadata = serde_json::to_value(&listed[0].metadata).unwrap();
+            for (field, expected) in [
+                ("type", "Inner"),
+                ("sourceIP", ""),
+                ("sourcePort", "0"),
+                ("host", "list.example"),
+                ("specialProxy", special_proxy.as_deref().unwrap_or_default()),
+            ] {
+                assert_eq!(metadata[field], expected, "{field}");
+            }
+            let rule = if special_proxy.is_some() {
+                ""
+            } else {
+                "Process"
+            };
+            assert!(listed[0].rule.starts_with(rule));
+            relay.abort();
+            while !manager.connections.is_empty() {
+                manager.close_all();
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
     /// mihomo compat: every group dials through its member, so a rule's
     /// target is resolved — and reported in `chains` — through each of them.
     #[tokio::test]
@@ -1713,7 +1971,8 @@ mod tests {
             "proxies:\n  - {{name: node, type: vless, server: 127.0.0.1, port: 1, uuid: {VLESS_UUID}}}\nproxy-groups:\n  - {{name: Auto, type: url-test, proxies: [node]}}\n  - {{name: Outer, type: select, proxies: [Auto]}}\nrules: ['MATCH,Outer']\n"
         ))
         .await;
-        let path = manager.app.proxy_manager().resolve_path("Outer").unwrap();
+        let proxies = manager.app.proxy_manager();
+        let path = proxies.resolve_path("Outer", None).unwrap();
         assert_eq!(path.chains(), ["node", "Auto", "Outer"]);
         let kinds: Vec<_> = path.groups.iter().map(|group| group.group_type()).collect();
         assert_eq!(kinds, ["Selector", "URLTest"]);
@@ -1761,10 +2020,13 @@ mod tests {
     where
         S: tokio::io::AsyncRead + Unpin,
     {
-        let (config, dns) = (manager.app.config(), manager.app.dns_resolver());
-        let (src, dst) = ("127.0.0.1:40000".parse().unwrap(), dst.parse().unwrap());
+        let (policy, dns) = (manager.app.sniffer(), manager.app.dns_resolver());
+        let (client, dst) = (
+            test_support::client(InboundType::Redir),
+            dst.parse().unwrap(),
+        );
         manager
-            .sniff_and_override(src, dst, stream, &config, &dns, None)
+            .sniff_and_override(&client, dst, stream, &policy, &dns, None)
             .await;
     }
 
@@ -1996,6 +2258,16 @@ mod tests {
                 "{text}"
             );
         }
+        // Regression: a cause under a description of what failed was missed.
+        let mut retry = Retry::new(std::time::Duration::from_secs(5));
+        let error = anyhow::anyhow!("couldn't find ip").context("failed to create session");
+        assert!(!retry.again(error).await);
+
+        // Regression: a node with an option that is missing here was dialed
+        // ten times before the client heard of it.
+        let error = anyhow::Error::from(Unsupported("vless: flow".to_string()));
+        let mut retry = Retry::new(std::time::Duration::from_secs(5));
+        assert!(!retry.again(error.context("dial")).await);
     }
 
     #[tokio::test]
@@ -2056,17 +2328,25 @@ mod tests {
             metadata: ConnectionMetadata {
                 network: "tcp",
                 conn_type: "tun",
-                source_ip: "192.168.1.1".parse().unwrap(),
-                destination_ip: "1.2.3.4".parse().unwrap(),
+                source_ip: Some("192.168.1.1".parse().unwrap()),
+                destination_ip: Some("1.2.3.4".parse().unwrap()),
                 source_port: 12345,
                 destination_port: 443,
+                inbound_ip: Some("1.2.3.4".parse().unwrap()),
+                inbound_port: 7893,
+                inbound_name: "DEFAULT-MIXED",
+                inbound_user: "me".to_string(),
                 host: "example.com".to_string(),
                 dns_mode: "fake-ip",
-                process_path: "".to_string(),
-                special_proxy: "",
+                process: Process {
+                    uid: 1000,
+                    name: "curl".to_string(),
+                    path: "/usr/bin/curl".to_string(),
+                },
+                special_proxy: String::new(),
                 special_rules: "",
                 remote_destination: "example.com:443".to_string(),
-                dscp: 0,
+                dscp: 46,
                 sniff_host: "example.com".to_string(),
             },
             upload: 100,
@@ -2085,13 +2365,19 @@ mod tests {
         assert_eq!(json["metadata"]["destinationIP"], "1.2.3.4");
         assert_eq!(json["metadata"]["sourcePort"], "12345");
         assert_eq!(json["metadata"]["destinationPort"], "443");
+        assert_eq!(json["metadata"]["inboundIP"], "1.2.3.4");
+        assert_eq!(json["metadata"]["inboundPort"], "7893");
+        assert_eq!(json["metadata"]["inboundName"], "DEFAULT-MIXED");
+        assert_eq!(json["metadata"]["inboundUser"], "me");
         assert_eq!(json["metadata"]["host"], "example.com");
         assert_eq!(json["metadata"]["dnsMode"], "fake-ip");
-        assert_eq!(json["metadata"]["processPath"], "");
+        assert_eq!(json["metadata"]["uid"], 1000);
+        assert_eq!(json["metadata"]["process"], "curl");
+        assert_eq!(json["metadata"]["processPath"], "/usr/bin/curl");
         assert_eq!(json["metadata"]["specialProxy"], "");
         assert_eq!(json["metadata"]["specialRules"], "");
         assert_eq!(json["metadata"]["remoteDestination"], "example.com:443");
-        assert_eq!(json["metadata"]["dscp"], 0);
+        assert_eq!(json["metadata"]["dscp"], 46);
         assert_eq!(json["metadata"]["sniffHost"], "example.com");
         assert_eq!(json["upload"], 100);
         assert_eq!(json["download"], 200);
@@ -2122,30 +2408,6 @@ mod tests {
         stats.add_download(200);
         assert_eq!(stats.upload_total(), 150);
         assert_eq!(stats.download_total(), 200);
-    }
-
-    /// C1 regression: each inbound type maps to its own listener port and
-    /// mihomo Type.String() — redir/tproxy must not be lumped in as "tun".
-    #[test]
-    fn inbound_port_per_type() {
-        let config: crate::config::MiemieConfig = serde_yaml::from_str(
-            "port: 7890\nsocks-port: 7891\nredir-port: 7892\ntproxy-port: 7895\nmixed-port: 7893\n",
-        )
-        .unwrap();
-        assert_eq!(inbound_port(&config, "http-connect"), Some(7890));
-        assert_eq!(inbound_port(&config, "socks5"), Some(7891));
-        assert_eq!(inbound_port(&config, "redir"), Some(7892));
-        assert_eq!(inbound_port(&config, "tun"), Some(7892));
-        assert_eq!(inbound_port(&config, "tproxy"), Some(7895));
-    }
-
-    #[test]
-    fn inbound_type_display_maps_mihomo_names() {
-        assert_eq!(inbound_type_display("http-connect"), "HTTP");
-        assert_eq!(inbound_type_display("socks5"), "Socks5");
-        assert_eq!(inbound_type_display("redir"), "Redir");
-        assert_eq!(inbound_type_display("tproxy"), "TProxy");
-        assert_eq!(inbound_type_display("tun"), "Tun");
     }
 
     #[test]
@@ -2235,6 +2497,135 @@ mod tests {
             result.is_ok(),
             "200 concurrent relays (8KB each) should complete within 10s"
         );
+    }
+
+    /// A stream that keeps what it is given until it is flushed, as an
+    /// encrypted one does with the end of it when its connection is full.
+    struct Hoarder {
+        stream: tokio::io::DuplexStream,
+        kept: Vec<u8>,
+    }
+
+    impl tokio::io::AsyncRead for Hoarder {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.stream).poll_read(cx, buf)
+        }
+    }
+
+    impl tokio::io::AsyncWrite for Hoarder {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.kept.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            let this = &mut *self;
+            while !this.kept.is_empty() {
+                let written =
+                    std::task::ready!(Pin::new(&mut this.stream).poll_write(cx, &this.kept))?;
+                this.kept.drain(..written);
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.stream).poll_shutdown(cx)
+        }
+    }
+
+    /// Regression: only a read that did not fill the buffer was followed by a
+    /// flush, so the end of a request of just the wrong size never left.
+    #[tokio::test]
+    async fn the_end_of_a_message_is_not_held_back() {
+        for size in [1, RELAY_BUF_SIZE - 1, RELAY_BUF_SIZE, 2 * RELAY_BUF_SIZE] {
+            let (mut client, inbound) = tokio::io::duplex(4 * RELAY_BUF_SIZE);
+            let (stream, mut server) = tokio::io::duplex(1000);
+            let kept = Vec::new();
+            tokio::spawn(relay_bidirectional(inbound, Hoarder { stream, kept }));
+            client.write_all(&vec![7; size]).await.unwrap();
+            let mut request = vec![0; size];
+            let arrived = server.read_exact(&mut request);
+            let arrived = tokio::time::timeout(std::time::Duration::from_secs(1), arrived).await;
+            assert!(arrived.is_ok(), "{size} bytes");
+        }
+    }
+
+    /// Regression: the connection to a server that keeps silent outlived the
+    /// client, for as long as the kernel took to give it up.
+    ///
+    /// mihomo compat: common/net/sing.go Relay.
+    #[tokio::test]
+    async fn a_connection_that_breaks_ends_the_other_one() {
+        async fn connected() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
+            (client.await.unwrap(), listener.accept().await.unwrap().0)
+        }
+        for client_breaks in [true, false] {
+            let (client, inbound) = connected().await;
+            let (remote, server) = connected().await;
+            let relay = tokio::spawn(relay_bidirectional(inbound, remote));
+            let (broken, mut other) = match client_breaks {
+                true => (client, server),
+                false => (server, client),
+            };
+            // Reset it instead of closing it.
+            socket2::SockRef::from(&broken)
+                .set_linger(Some(std::time::Duration::ZERO))
+                .unwrap();
+            drop(broken);
+            let ended = async {
+                relay.await.unwrap();
+                other.read(&mut [0; 1]).await
+            };
+            let end = tokio::time::timeout(std::time::Duration::from_secs(1), ended).await;
+            assert!(matches!(end, Ok(Ok(0))), "{client_breaks}: {end:?}");
+        }
+    }
+
+    /// Many servers just close the connection below TLS, which is no error to
+    /// Go either (crypto/tls readRecordOrCCS).
+    #[tokio::test]
+    async fn a_tls_server_need_not_announce_the_end() {
+        struct Answer(Option<&'static [u8]>);
+        impl AsyncRead for Answer {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                let Some(data) = self.0.take() else {
+                    return Poll::Ready(Err(std::io::ErrorKind::UnexpectedEof.into()));
+                };
+                buf.put_slice(data);
+                Poll::Ready(Ok(()))
+            }
+        }
+        let answer = Answer(Some(b"answer"));
+        let (request, mut server) = tokio::io::duplex(100);
+        let (mut client, inbound) = tokio::io::duplex(100);
+        let remote = tokio::io::join(answer, request);
+        tokio::spawn(relay_bidirectional(inbound, remote));
+        let mut received = Vec::new();
+        let answered = client.read_to_end(&mut received);
+        let end = tokio::time::timeout(std::time::Duration::from_secs(1), answered).await;
+        assert_eq!((end.is_ok(), &received[..]), (true, &b"answer"[..]));
+
+        client.write_all(b"more").await.unwrap();
+        let mut more = [0; 4];
+        server.read_exact(&mut more).await.unwrap();
+        assert_eq!(&more, b"more");
     }
 
     /// Stress test: relay with one side that drops immediately.

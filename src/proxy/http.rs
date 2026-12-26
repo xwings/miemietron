@@ -10,12 +10,12 @@ use std::collections::HashMap;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tracing::debug;
 
-use super::{OutboundHandler, ProxyStream};
+use super::{dial_server, OutboundHandler, ProxyStream};
 use crate::common::addr::Address;
 use crate::config::proxy::ProxyConfig;
 use crate::dns::DnsResolver;
-use crate::transport::tcp::{self, ConnectOpts};
-use crate::transport::tls::{self, TlsOptions};
+use crate::transport::tcp::ConnectOpts;
+use crate::transport::tls::{wrap_tls, TlsOptions};
 
 pub struct HttpOutbound {
     name: String,
@@ -23,9 +23,7 @@ pub struct HttpOutbound {
     port: u16,
     username: Option<String>,
     password: Option<String>,
-    tls: bool,
-    sni: Option<String>,
-    skip_cert_verify: bool,
+    tls: Option<TlsOptions>,
     headers: HashMap<String, String>,
     connect_opts: ConnectOpts,
 }
@@ -42,24 +40,12 @@ impl HttpOutbound {
             .ok_or_else(|| anyhow!("http proxy missing port"))?;
 
         // Parse username/password from config fields
-        let username = config
-            .extra
-            .get("username")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+        let username = config.option("username")?;
         let password = config.password.clone();
 
-        // Parse headers from extra
-        let headers = config
-            .extra
-            .get("headers")
-            .and_then(|v| v.as_mapping())
-            .map(|m| {
-                m.iter()
-                    .filter_map(|(k, v)| Some((k.as_str()?.to_string(), v.as_str()?.to_string())))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let headers = config.option("headers")?.unwrap_or_default();
+        let has_tls = config.tls == Some(true);
+        let tls = has_tls.then(|| TlsOptions::for_node(config)).transpose()?;
 
         Ok(Self {
             name: config.name.clone(),
@@ -67,9 +53,7 @@ impl HttpOutbound {
             port,
             username,
             password,
-            tls: config.tls.unwrap_or(false),
-            sni: config.sni.clone(),
-            skip_cert_verify: config.skip_cert_verify.unwrap_or(false),
+            tls,
             headers,
             connect_opts: ConnectOpts::from_proxy_config(config),
         })
@@ -95,19 +79,11 @@ impl OutboundHandler for HttpOutbound {
         target: &Address,
         dns: &DnsResolver,
     ) -> Result<Box<dyn ProxyStream>> {
-        let ip = dns.resolve_proxy_server(&self.server).await?;
-        let addr = std::net::SocketAddr::new(ip, self.port);
-        let stream = tcp::connect(addr, &self.connect_opts).await?;
+        let stream = dial_server(&self.server, self.port, dns, &self.connect_opts).await?;
         debug!("HTTP proxy connected to {}:{}", self.server, self.port);
 
-        if self.tls {
-            let tls_opts = TlsOptions {
-                sni: self.sni.clone().unwrap_or_else(|| self.server.clone()),
-                skip_cert_verify: self.skip_cert_verify,
-                alpn: vec![],
-                fingerprint: None,
-            };
-            let tls_stream = tls::wrap_tls(stream, &tls_opts).await?;
+        if let Some(tls) = &self.tls {
+            let tls_stream = wrap_tls(stream, tls).await?;
             self.send_connect(tls_stream, target).await
         } else {
             self.send_connect(stream, target).await

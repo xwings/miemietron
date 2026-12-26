@@ -4,10 +4,13 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 use anyhow::Result;
 use clap::Parser;
+use futures_util::future::join_all;
+use nix::sys::resource::{getrlimit, setrlimit, Resource};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::signal;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
 mod api;
@@ -16,9 +19,11 @@ mod config;
 mod conn;
 mod dns;
 mod inbound;
+mod logging;
 mod ntp;
 mod proxy;
 mod proxy_group;
+mod resource;
 mod rules;
 mod sniffer;
 mod stack;
@@ -27,91 +32,10 @@ mod transport;
 mod tun;
 
 use config::MiemieConfig;
+use resource::http::HttpClient;
+use rules::provider::Behavior;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// Log formatter matching mihomo's logrus output format.
-/// OpenClash parses lines containing `level=` or starting with `time=`.
-/// Format: `time="2026-04-06T14:29:34+08:00" level=info msg="..."`
-struct MihomoLogFormat;
-
-impl<S, N> tracing_subscriber::fmt::FormatEvent<S, N> for MihomoLogFormat
-where
-    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
-    N: for<'a> tracing_subscriber::fmt::FormatFields<'a> + 'static,
-{
-    fn format_event(
-        &self,
-        _ctx: &tracing_subscriber::fmt::FmtContext<'_, S, N>,
-        mut writer: tracing_subscriber::fmt::format::Writer<'_>,
-        event: &tracing::Event<'_>,
-    ) -> std::fmt::Result {
-        use tracing::Level;
-
-        let now = chrono::Local::now();
-        let level = match *event.metadata().level() {
-            Level::ERROR => "error",
-            Level::WARN => "warning",
-            Level::INFO => "info",
-            Level::DEBUG => "debug",
-            Level::TRACE => "trace",
-        };
-
-        write!(
-            writer,
-            "time=\"{}\" level={} msg=\"",
-            now.format("%+"),
-            level
-        )?;
-
-        // Collect the message fields
-        let mut visitor = MessageVisitor(&mut writer);
-        event.record(&mut visitor);
-
-        writeln!(writer, "\"")
-    }
-}
-
-/// Visitor that writes field values into the msg string.
-struct MessageVisitor<'a, W: std::fmt::Write>(&'a mut W);
-
-impl<'a, W: std::fmt::Write> MessageVisitor<'a, W> {
-    /// mihomo compat: everything the visitor writes lands inside `msg="..."`,
-    /// so `"`, `\`, and newlines must be escaped (logrus escapes quoted
-    /// values) or a proxy name/error breaks the line OpenClash parses.
-    fn write_escaped(&mut self, s: &str) {
-        for c in s.chars() {
-            let _ = match c {
-                '"' => self.0.write_str("\\\""),
-                '\\' => self.0.write_str("\\\\"),
-                '\n' => self.0.write_str("\\n"),
-                '\r' => self.0.write_str("\\r"),
-                _ => self.0.write_char(c),
-            };
-        }
-    }
-}
-
-impl<'a, W: std::fmt::Write> tracing::field::Visit for MessageVisitor<'a, W> {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        let s = format!("{value:?}");
-        if field.name() == "message" {
-            self.write_escaped(&s);
-        } else {
-            let _ = write!(self.0, " {}=", field.name());
-            self.write_escaped(&s);
-        }
-    }
-
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        if field.name() == "message" {
-            self.write_escaped(value);
-        } else {
-            let _ = write!(self.0, " {}=", field.name());
-            self.write_escaped(value);
-        }
-    }
-}
 
 /// Miemietron - High-performance proxy kernel (Meta compatible)
 #[derive(Parser, Debug)]
@@ -179,14 +103,6 @@ fn default_home_dir() -> PathBuf {
     PathBuf::from(home).join(".config").join("mihomo")
 }
 
-fn resolve_config_path(cli: &Cli) -> PathBuf {
-    if let Some(ref f) = cli.config_file {
-        return f.clone();
-    }
-    let home = cli.home_dir.clone().unwrap_or_else(default_home_dir);
-    home.join("config.yaml")
-}
-
 /// Decode a `--config <base64>` value and parse it as YAML.
 ///
 /// mihomo compat: `main.go::main()` does
@@ -211,69 +127,116 @@ fn version_string() -> String {
     format!("Mihomo Meta v{VERSION} {os}/{arch} (miemietron)")
 }
 
+/// Whether this machine has an IPv6 address others could be reached from.
+///
+/// mihomo compat: config/utils.go verifyIP6.
+fn has_ipv6() -> bool {
+    let is_usable = |ip: &std::net::IpAddr| ip.is_ipv6() && common::addr::is_global_unicast(ip);
+    common::addr::interface_addresses().map_or(true, |ips| ips.iter().any(is_usable))
+}
+
+/// What a config is made into.
+struct Components {
+    dns: dns::DnsResolver,
+    rules: Arc<rules::RuleEngine>,
+    proxies: proxy::ProxyManager,
+    sniffer: sniffer::Policy,
+}
+
 /// Build the core components from a config: DNS resolver, rule engine (with
 /// geosite + rule-set checkers wired into the resolver for fake-ip-filter
-/// bypass), and proxy manager (with saved selections restored when
-/// store-selected is on). Shared by `Engine::run`, `Engine::validate`, and
-/// `AppState::reload_from_config`.
+/// bypass), proxy manager (with saved selections restored when
+/// store-selected is on) and sniffer policy. Shared by `AppState::boot`,
+/// `Engine::validate`, and `AppState::reload_from_config`.
+///
+/// Missing geo databases are downloaded if `http` has a tunnel to do that
+/// through. The rest is left to [`AppState::update_providers`].
 async fn build_components(
     config: &MiemieConfig,
     home_dir: &std::path::Path,
     state_store: Arc<proxy_group::proxy_state::ProxyStateStore>,
-) -> Result<(
-    dns::DnsResolver,
-    Arc<rules::RuleEngine>,
-    proxy::ProxyManager,
-)> {
-    let mut dns_resolver = dns::DnsResolver::with_hosts(&config.dns, &config.hosts).await?;
+    http: &HttpClient,
+) -> Result<Components> {
+    api::ui::download_dir(config, home_dir)?;
+    for option in config.options_without_effect() {
+        warn!("`{option}` is not supported and has no effect");
+    }
 
-    let mut rule_engine = rules::RuleEngine::with_home_dir_geox(
-        &config.rules,
-        &config.rule_providers,
-        home_dir,
-        config.geox_url.as_ref(),
-    )
-    .await?;
-    rule_engine.set_sub_rules(&config.sub_rules);
-    let rule_engine = Arc::new(rule_engine);
+    // mihomo compat: executor.go updateDNS — `c.IPv6 && generalIPv6`, and
+    // config.go parseIPV6.
+    let range6 = config.dns.fake_ip_range6.clone();
+    let dns_config = config::DnsConfig {
+        ipv6: config.dns.ipv6 && config.ipv6,
+        fake_ip_range6: range6.filter(|_| config.ipv6 && has_ipv6()),
+        ..config.dns.clone()
+    };
+    let mut dns_resolver = dns::DnsResolver::with_hosts(&dns_config, &config.hosts).await?;
+    dns_resolver.set_ipv6(config.ipv6);
+    // At boot there is no tunnel before there are components: `Engine::start`.
+    if let Some(tunnel) = http.tunnel() {
+        dns_resolver.connect_to(tunnel);
+    }
+    let rule_engine = Arc::new(rules::RuleEngine::from_config(config, home_dir)?);
+    let mut geo_lookups = dns_resolver.geo_lookups();
 
-    // Wire geosite + rule-set checkers into the DNS resolver so
-    // "geosite:cn" / "rule-set:..." entries in fake-ip-filter correctly
-    // bypass FakeIP, resolving those domains to real IPs instead.
+    // Wire the engine's checkers into the DNS resolver so that "geosite:cn"
+    // and "rule-set:..." work in fake-ip-filter (those domains bypass FakeIP)
+    // and nameserver-policy, and the fallback filter has a GeoIP database.
     {
         let re = rule_engine.clone();
-        dns_resolver
-            .set_geosite_checker(move |domain, code| re.geosite_matcher().lookup(domain, code));
+        dns_resolver.set_geosite_checker(move |domain, code| re.geodata().is_in_site(domain, code));
         let re = rule_engine.clone();
         dns_resolver
             .set_ruleset_checker(move |domain, name| re.provider_domain_match(name, domain));
-        for name in dns_resolver.fakeip_ruleset_names() {
-            if !rule_engine.has_provider(name) {
-                error!(
-                    "dns.fake-ip-filter references rule-set '{}' but the provider did not load; entry is inert (mihomo fails the config load here)",
-                    name
-                );
-            }
+        let re = rule_engine.clone();
+        dns_resolver.set_geoip_checker(move |ip, country| re.is_in_country(ip, country));
+        if dns_config.enhanced_mode == "fake-ip" && dns_config.fake_ip_filter_mode == "rule" {
+            let rules = rule_engine.parse_fake_ip_rules(&dns_config.fake_ip_filter)?;
+            rules
+                .iter()
+                .for_each(|rule| rule.add_lookups(&mut geo_lookups));
+            let re = rule_engine.clone();
+            dns_resolver.set_fake_ip_rules(move |domain| re.keeps_real_ip(&rules, domain));
+        }
+        // mihomo compat: config.go parseDomainRuleSet.
+        for name in dns_resolver.rule_sets() {
+            rule_engine.check_rule_set(name, Behavior::Domain)?;
         }
     }
+
+    let sniffer = config.sniffer.clone().unwrap_or_default();
+    let sniffer = sniffer::Policy::new(&sniffer, &rule_engine)?;
+    sniffer.add_lookups(&mut geo_lookups);
 
     let proxy_manager = proxy::ProxyManager::with_state_store(
         &config.proxies,
         &config.proxy_groups,
         &config.proxy_providers,
-        &proxy::ProxyGlobalOpts {
-            routing_mark: config.routing_mark,
-            tcp_concurrent: config.tcp_concurrent,
-            keep_alive_idle: config.keep_alive_idle,
-            keep_alive_interval: config.keep_alive_interval,
-            disable_keep_alive: config.disable_keep_alive,
-        },
+        home_dir,
         state_store,
-    )
-    .await?;
+    )?;
+    rule_engine.check_targets(config, |name| proxy_manager.is_configured(name))?;
+    restore_selections(&proxy_manager, config, home_dir);
 
-    // Restore saved proxy selections if store-selected is enabled.
-    // mihomo compat: store-selected defaults to true when unset (config.go:568).
+    // Last, as it may take a while and nothing can go wrong any more.
+    let http = http.tunnel().map(|_| http);
+    rule_engine.load_geodata(geo_lookups, http).await;
+
+    Ok(Components {
+        dns: dns_resolver,
+        rules: rule_engine,
+        proxies: proxy_manager,
+        sniffer,
+    })
+}
+
+/// Restore saved proxy selections if store-selected is enabled.
+/// mihomo compat: store-selected defaults to true when unset (config.go:568).
+fn restore_selections(
+    proxy_manager: &proxy::ProxyManager,
+    config: &MiemieConfig,
+    home_dir: &std::path::Path,
+) {
     let store_selected = config
         .profile
         .as_ref()
@@ -286,8 +249,6 @@ async fn build_components(
             info!("Restored {} saved proxy selections", saved.selected.len());
         }
     }
-
-    Ok((dns_resolver, rule_engine, proxy_manager))
 }
 
 /// Shared application state that supports hot-reload.
@@ -301,6 +262,7 @@ pub struct AppState {
     pub rule_engine: parking_lot::RwLock<Arc<rules::RuleEngine>>,
     pub proxy_manager: parking_lot::RwLock<Arc<proxy::ProxyManager>>,
     pub dns_resolver: parking_lot::RwLock<Arc<dns::DnsResolver>>,
+    pub sniffer: parking_lot::RwLock<Arc<sniffer::Policy>>,
     pub stats: Arc<conn::StatsManager>,
     pub runtime_config: parking_lot::RwLock<api::RuntimeConfig>,
     pub home_dir: PathBuf,
@@ -312,9 +274,51 @@ pub struct AppState {
     /// mihomo compat: skip list for destinations that repeatedly fail sniffing.
     /// Matches mihomo's `skipList` in `component/sniffer/dispatcher.go`.
     pub sniff_cache: Arc<sniffer::SniffCache>,
+    /// The health checks of the current groups, and the downloads the current
+    /// config asks for. Those of the ones before end when these are replaced.
+    pub health_checks: parking_lot::Mutex<JoinSet<()>>,
+    pub downloads: parking_lot::Mutex<JoinSet<()>>,
+    /// Where clients come in.
+    pub listeners: tokio::sync::Mutex<inbound::Listeners>,
+    pub tun: tokio::sync::Mutex<tun::Tun>,
+    /// Held while components are being replaced, which happens one at a time.
+    pub reloading: tokio::sync::Mutex<()>,
 }
 
 impl AppState {
+    /// What a config boots into, and the requests for a restart.
+    async fn boot(
+        config: MiemieConfig,
+        home_dir: PathBuf,
+        config_path: PathBuf,
+    ) -> Result<(Arc<Self>, mpsc::Receiver<()>)> {
+        let proxy_state_store = Arc::new(proxy_group::proxy_state::ProxyStateStore::new());
+        // There is no tunnel yet to download anything through.
+        let http = HttpClient::default();
+        let new = build_components(&config, &home_dir, proxy_state_store.clone(), &http).await?;
+        let (restart_tx, restart_rx) = mpsc::channel(1);
+        let state = Self {
+            runtime_config: parking_lot::RwLock::new((&config).into()),
+            config: parking_lot::RwLock::new(Arc::new(config)),
+            rule_engine: parking_lot::RwLock::new(new.rules),
+            proxy_manager: parking_lot::RwLock::new(Arc::new(new.proxies)),
+            dns_resolver: parking_lot::RwLock::new(Arc::new(new.dns)),
+            sniffer: parking_lot::RwLock::new(Arc::new(new.sniffer)),
+            stats: Arc::new(conn::StatsManager::new()),
+            home_dir,
+            config_path: parking_lot::RwLock::new(config_path),
+            restart_tx,
+            proxy_state_store,
+            sniff_cache: Arc::new(sniffer::SniffCache::new()),
+            health_checks: Default::default(),
+            downloads: Default::default(),
+            listeners: Default::default(),
+            tun: Default::default(),
+            reloading: Default::default(),
+        };
+        Ok((Arc::new(state), restart_rx))
+    }
+
     /// Snapshot the current config Arc (cheap clone).
     pub fn config(&self) -> Arc<MiemieConfig> {
         self.config.read().clone()
@@ -335,29 +339,149 @@ impl AppState {
         self.dns_resolver.read().clone()
     }
 
+    /// Snapshot what is currently sniffed.
+    pub fn sniffer(&self) -> Arc<sniffer::Policy> {
+        self.sniffer.read().clone()
+    }
+
     /// Get the proxy state store (delay history and alive state).
     pub fn proxy_state_store(&self) -> &Arc<proxy_group::proxy_state::ProxyStateStore> {
         &self.proxy_state_store
     }
 
-    /// Perform a full hot-reload from a new config.
-    /// Builds new RuleEngine, ProxyManager, and DnsResolver, then swaps them in.
-    pub async fn reload_from_config(&self, new_config: MiemieConfig) -> Result<()> {
+    /// Start the health checks of the current groups.
+    fn start_health_checks(&self) {
+        let checks =
+            proxy_group::health::spawn_health_checks(self.proxy_manager(), self.dns_resolver());
+        if !checks.is_empty() {
+            info!("Spawned {} health check tasks", checks.len());
+        }
+        *self.health_checks.lock() = checks;
+    }
+
+    /// Have the listeners and the TUN that the current config asks for.
+    async fn update_inbound(&self, tunnel: &Arc<conn::ConnectionManager>) {
+        let config = self.config();
+        self.listeners.lock().await.update(&config, tunnel).await;
+        self.tun.lock().await.update(&config, tunnel).await;
+    }
+
+    /// Change where clients come in and who may, until the next reload.
+    ///
+    /// mihomo compat: hub/route/configs.go patchConfigs.
+    pub async fn change_inbound(
+        &self,
+        tunnel: &Arc<conn::ConnectionManager>,
+        change: impl FnOnce(&mut MiemieConfig),
+    ) {
+        let _reloading = self.reloading.lock().await;
+        let mut config = MiemieConfig::clone(&self.config());
+        change(&mut config);
+        *self.config.write() = Arc::new(config);
+        self.update_inbound(tunnel).await;
+    }
+
+    /// Start what works on the current components, or ends what did on the ones
+    /// before.
+    ///
+    /// mihomo compat: executor.go ApplyConfig, from updateDNS on.
+    async fn start_services(self: &Arc<Self>, http: &HttpClient) {
+        let config = self.config();
+        dns::recreate_server(&config.dns, self.dns_resolver()).await;
+        ntp::recreate_service(&config.ntp, self.clone());
+        if let Some(tunnel) = http.tunnel() {
+            self.update_inbound(tunnel).await;
+        }
+        self.start_background(http);
+    }
+
+    /// Start what works on the current components in the background.
+    fn start_background(self: &Arc<Self>, http: &HttpClient) {
+        self.start_health_checks();
+        let mut downloads = JoinSet::new();
+        downloads.spawn(self.clone().update_providers(http.clone()));
+        downloads.spawn(api::ui::download_if_missing(self.clone(), http.clone()));
+        *self.downloads.lock() = downloads;
+    }
+
+    /// Keep the lists of the current providers and the geo databases up to
+    /// date.
+    async fn update_providers(self: Arc<Self>, http: HttpClient) {
+        let rules = self.rule_engine();
+        let proxies = self.proxy_manager();
+        // mihomo compat: executor.go ApplyConfig loads the proxies first. The
+        // way to a list of rules may lead through one of them.
+        let missing = proxies.providers().values().filter(|p| p.is_pending());
+        let loaded = join_all(missing.map(|p| p.next_update(&http))).await;
+        if loaded.contains(&Some(true)) {
+            self.rebuild_proxies().await;
+        }
+
+        let update_rules = rules.providers().values().map(|provider| async {
+            while let Some(changed) = provider.next_update(&http).await {
+                if changed {
+                    // There may be new ones about countries.
+                    rules.load_geodata(Default::default(), Some(&http)).await;
+                }
+            }
+        });
+        let update_proxies = proxies.providers().values().map(|provider| async {
+            while let Some(changed) = provider.next_update(&http).await {
+                if changed {
+                    self.rebuild_proxies().await;
+                }
+            }
+        });
+        let geo_interval = rules::geodata::update_interval(&self.config());
+        tokio::join!(
+            join_all(update_rules),
+            join_all(update_proxies),
+            rules.geodata().keep_updated(geo_interval, &http),
+        );
+    }
+
+    /// Put the groups together anew after the list of a proxy provider
+    /// changed. What is chosen in them stays.
+    pub async fn rebuild_proxies(&self) {
+        let _reloading = self.reloading.lock().await;
+        let config = self.config();
+        let before = self.proxy_manager();
+        let state_store = self.proxy_state_store.clone();
+        match before.renewed(&config.proxies, &config.proxy_groups, state_store) {
+            Ok(proxies) => {
+                proxies.keep_selections(&before);
+                restore_selections(&proxies, &config, &self.home_dir);
+                *self.proxy_manager.write() = Arc::new(proxies);
+                self.start_health_checks();
+            }
+            Err(e) => error!("Proxy groups stay as they are: {e:#}"),
+        }
+    }
+
+    /// Replace all components by those of a new config. Unless forced to, this
+    /// leaves the listeners alone.
+    pub async fn reload_from_config(
+        self: &Arc<Self>,
+        mut new_config: MiemieConfig,
+        http: &HttpClient,
+        force: bool,
+    ) -> Result<()> {
+        let _reloading = self.reloading.lock().await;
+
         // Build new components from the new config, reusing the existing proxy
         // state store so delay history survives reloads.
-        let (new_dns, new_rules, new_proxies) =
-            build_components(&new_config, &self.home_dir, self.proxy_state_store.clone()).await?;
+        let state_store = self.proxy_state_store.clone();
+        let new = build_components(&new_config, &self.home_dir, state_store, http).await?;
 
         // mihomo compat: executor.go updateDNS calls PatchFrom on the old
         // enhancer — fake-ip pool mappings and the ip→host mapping survive
         // the reload, so fake IPs already handed to clients keep resolving
         // to the same domains instead of being reallocated from scratch.
-        new_dns.patch_from(&self.dns_resolver());
+        new.dns.patch_from(&self.dns_resolver());
 
-        let rule_count = new_rules.rule_count();
-        let proxy_count = new_proxies.proxy_count();
+        let rule_count = new.rules.rule_count();
+        let proxy_count = new.proxies.proxy_count();
 
-        // Swap in the new components atomically
         {
             let mut rt = self.runtime_config.write();
             if rt.mode != new_config.mode {
@@ -365,34 +489,34 @@ impl AppState {
                     "Config reload: mode changed {} -> {}",
                     rt.mode, new_config.mode
                 );
-                rt.mode = new_config.mode.clone();
             }
             if rt.log_level != new_config.log_level {
                 info!(
                     "Config reload: log-level changed {} -> {}",
                     rt.log_level, new_config.log_level
                 );
-                rt.log_level = new_config.log_level.clone();
-                api::reload_log_level(&new_config.log_level);
+                logging::set_level(&new_config.log_level);
             }
+            *rt = (&new_config).into();
         }
 
-        // mihomo compat: executor.go:412 — re-apply the global outbound interface
-        // on reload, clearing it when the new config drops the key.
-        transport::tcp::set_default_outbound_interface(new_config.interface_name.clone());
+        transport::tcp::configure(&new_config);
         proxy_group::set_unified_delay(new_config.unified_delay);
+        if !force {
+            new_config.keep_listeners(&self.config());
+        }
 
-        *self.dns_resolver.write() = Arc::new(new_dns);
-        *self.rule_engine.write() = new_rules;
-        *self.proxy_manager.write() = Arc::new(new_proxies);
-        // mihomo compat: executor.go updateDNS → dns.ReCreateServer — the
-        // listener answers from the resolver just swapped in, re-binds when
-        // `dns.listen` changed and stops when DNS got disabled.
-        dns::recreate_server(&new_config.dns, self.dns_resolver()).await;
-        // mihomo compat: executor.go updateNTP runs on every reload, after
-        // DNS, against the components just swapped in.
-        ntp::recreate_service(&new_config.ntp, self.dns_resolver(), self.proxy_manager());
-        *self.config.write() = Arc::new(new_config);
+        // The old ones go once nobody waits for the locks any more.
+        let old = (
+            std::mem::replace(&mut *self.dns_resolver.write(), Arc::new(new.dns)),
+            std::mem::replace(&mut *self.rule_engine.write(), new.rules),
+            std::mem::replace(&mut *self.proxy_manager.write(), Arc::new(new.proxies)),
+            std::mem::replace(&mut *self.sniffer.write(), Arc::new(new.sniffer)),
+            std::mem::replace(&mut *self.config.write(), Arc::new(new_config)),
+        );
+        self.start_services(http).await;
+        drop(old);
+        release_memory();
 
         info!(
             "Config reload complete: {} rules, {} proxies",
@@ -403,20 +527,49 @@ impl AppState {
     }
 
     /// Perform a full hot-reload from a config file path.
-    pub async fn reload_from_path(&self, path: &std::path::Path) -> Result<()> {
+    pub async fn reload_from_path(
+        self: &Arc<Self>,
+        path: &std::path::Path,
+        http: &HttpClient,
+        force: bool,
+    ) -> Result<()> {
         info!("Reloading config from: {}", path.display());
         let new_config = MiemieConfig::load(path)?;
-        self.reload_from_config(new_config).await
+        self.reload_from_config(new_config, http, force).await
     }
 
     /// Perform a full hot-reload from a YAML string.
-    pub async fn reload_from_str(&self, yaml: &str) -> Result<()> {
+    pub async fn reload_from_str(
+        self: &Arc<Self>,
+        yaml: &str,
+        http: &HttpClient,
+        force: bool,
+    ) -> Result<()> {
         let new_config = MiemieConfig::parse_str(yaml)?;
-        self.reload_from_config(new_config).await
+        self.reload_from_config(new_config, http, force).await
+    }
+
+    /// Read the config anew, whether anything about it changed or not.
+    async fn restart(self: &Arc<Self>, http: &HttpClient) {
+        let path = self.config_path.read().clone();
+        if let Err(e) = self.reload_from_path(&path, http, true).await {
+            error!("Config reload failed: {e:#}");
+        }
     }
 }
 
-fn main() -> Result<()> {
+/// Give the memory back that nothing uses any more. Setting up a config takes
+/// far more than running it, and jemalloc would keep that for a long time.
+///
+/// mihomo compat: executor.go ApplyConfig, `runtime.GC()`.
+fn release_memory() {
+    // 4096 stands for all arenas (MALLCTL_ARENAS_ALL).
+    let name = c"arena.4096.purge".as_ptr();
+    let null = std::ptr::null_mut();
+    unsafe { tikv_jemalloc_sys::mallctl(name, null, null.cast(), null, 0) };
+}
+
+fn main() -> std::io::Result<()> {
     // mihomo compat: OpenClash launches mihomo with `procd_set_param group "nogroup"`
     // (GID 65534). OpenClash's nftables rules use `skgid == 65534` and iptables
     // rules use `-m owner --gid-owner 65534` to bypass the proxy's own outgoing
@@ -443,10 +596,26 @@ fn main() -> Result<()> {
         }
     }
 
-    tokio::runtime::Builder::new_multi_thread()
+    let _ = allow_open_files();
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
-        .block_on(async_main())
+        .build()?;
+    if let Err(error) = runtime.block_on(async_main()) {
+        // mihomo compat: main.go with the error of `hub.Parse`.
+        logging::report("fatal", &format!("Parse config error: {error:#}"));
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// Let the core have as many files open as it is entitled to. Each connection
+/// takes two, and shells tend to start programs with 1024.
+///
+/// mihomo compat: Go's os package does that to every program (os/rlimit.go).
+fn allow_open_files() -> nix::Result<()> {
+    let (_, most) = getrlimit(Resource::RLIMIT_NOFILE)?;
+    setrlimit(Resource::RLIMIT_NOFILE, most, most)
 }
 
 /// mihomo/Go `flag` uses single-dash long flags (`-ext-ctl`, `-age-secret-key`,
@@ -491,6 +660,10 @@ async fn async_main() -> Result<()> {
         return Ok(());
     }
 
+    // Store home_dir for GeoIP/GeoSite loading. It must not depend on the
+    // working directory, which is about to change.
+    let home_dir = std::path::absolute(cli.home_dir.clone().unwrap_or_else(default_home_dir))?;
+
     // -d: set working directory (OpenClash always passes -d /etc/openclash)
     if let Some(ref home) = cli.home_dir {
         if home.exists() {
@@ -500,75 +673,13 @@ async fn async_main() -> Result<()> {
         }
     }
 
-    // Load config FIRST so we can use its log-level for tracing init.
-    //
-    // mihomo compat: precedence in main.go::main() is
-    //   1. `--config <base64>` (or `CLASH_CONFIG_STRING` env) — base64-decode
-    //      the value into the raw config bytes.
-    //   2. `-f -` — read raw config from stdin.
-    //   3. `-f <path>` — read raw config from file.
-    let config_path = resolve_config_path(&cli);
-    let mut config = if let Some(ref s) = cli.config_string {
-        decode_base64_config(s)?
-    } else if cli.config_file.as_deref() == Some(std::path::Path::new("-")) {
-        use std::io::Read;
-        let mut buf = String::new();
-        std::io::stdin()
-            .read_to_string(&mut buf)
-            .map_err(|e| anyhow::anyhow!("failed to read config from stdin: {e}"))?;
-        MiemieConfig::parse_str(&buf)?
-    } else {
-        MiemieConfig::load(&config_path)?
-    };
-
-    // Initialize logging with the broadcast layer for the /logs API.
-    // Honor config's log-level (like mihomo), but RUST_LOG env var overrides.
-    {
-        use tracing_subscriber::layer::SubscriberExt;
-        use tracing_subscriber::util::SubscriberInitExt;
-
-        let log_level = match config.log_level.as_str() {
-            "silent" => "off",
-            "error" => "error",
-            "warning" | "warn" => "warn",
-            "debug" => "debug",
-            "trace" => "trace",
-            _ => "info",
-        };
-
-        let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(log_level));
-
-        // Wrap the filter in a reload layer so PATCH /configs {"log-level"} can
-        // change the effective verbosity at runtime (OpenClash's debug-log
-        // feature flips to `debug`, collects, then restores).
-        let (reloadable_filter, reload_handle) = tracing_subscriber::reload::Layer::new(env_filter);
-        api::set_log_reload_fn(Box::new(move |level: &str| {
-            let target = match level {
-                "silent" => "off",
-                "error" => "error",
-                "warning" | "warn" => "warn",
-                "debug" => "debug",
-                "trace" => "trace",
-                _ => "info",
-            };
-            let _ = reload_handle.modify(|f| *f = tracing_subscriber::EnvFilter::new(target));
-        }));
-
-        // mihomo compat: output logs in logrus format so OpenClash can parse them.
-        // Format: time="2026-04-06T14:29:34+08:00" level=info msg="..."
-        let fmt_layer = tracing_subscriber::fmt::layer()
-            .with_ansi(false)
-            .event_format(MihomoLogFormat);
-
-        let broadcast_layer = api::logs::BroadcastLayer::new(api::logs::global_log_broadcast());
-
-        tracing_subscriber::registry()
-            .with(reloadable_filter)
-            .with(fmt_layer)
-            .with(broadcast_layer)
-            .init();
-    }
+    // Load the config first, logging starts at its log-level.
+    let config_path = cli
+        .config_file
+        .clone()
+        .unwrap_or_else(|| home_dir.join("config.yaml"));
+    let config = read_config(&cli, &config_path);
+    logging::init(config.as_ref().map_or("info", |config| &config.log_level));
 
     // Log process identity for OpenClash firewall bypass debugging
     #[cfg(unix)]
@@ -583,53 +694,65 @@ async fn async_main() -> Result<()> {
 
     info!("Loading config from: {}", config_path.display());
 
-    // Apply CLI overrides
-    if let Some(ref addr) = cli.ext_ctl {
+    // -t: mihomo compat — run the full parse (proxies, groups, rules, providers,
+    // DNS), not just a YAML shape check, then exit. This is the pre-switch safety
+    // net; a config that would abort at startup must fail `-t` too (main.go:164).
+    // OpenClash looks for the words below in what is printed, and installs a
+    // subscription it does not find "test failed" for.
+    if cli.test_config {
+        let file = config_path.display().to_string();
+        let tested = match config {
+            Ok(config) => Engine::new(config, home_dir, config_path).validate().await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = tested {
+            logging::report("error", &format!("{e:#}"));
+            println!("configuration file {file} test failed");
+            std::process::exit(1);
+        }
+        println!("configuration file {file} test is successful");
+        return Ok(());
+    }
+
+    info!("Starting miemietron {}...", VERSION);
+
+    Engine::new(config?, home_dir, config_path).run().await
+}
+
+/// The config the command line asks for, with what that says besides.
+///
+/// mihomo compat: precedence in main.go::main() is
+///   1. `--config <base64>` (or `CLASH_CONFIG_STRING` env) — base64-decode
+///      the value into the raw config bytes.
+///   2. `-f -` — read raw config from stdin.
+///   3. `-f <path>` — read raw config from file.
+fn read_config(cli: &Cli, path: &std::path::Path) -> Result<MiemieConfig> {
+    let mut config = if let Some(encoded) = &cli.config_string {
+        decode_base64_config(encoded)?
+    } else if cli.config_file.as_deref() == Some(std::path::Path::new("-")) {
+        let yaml = std::io::read_to_string(std::io::stdin())
+            .map_err(|e| anyhow::anyhow!("failed to read config from stdin: {e}"))?;
+        MiemieConfig::parse_str(&yaml)?
+    } else {
+        MiemieConfig::load(path)?
+    };
+    if let Some(addr) = &cli.ext_ctl {
         config.external_controller = Some(addr.clone());
     }
-    if let Some(ref addr) = cli.ext_ctl_unix {
+    if let Some(addr) = &cli.ext_ctl_unix {
         config.external_controller_unix = Some(addr.clone());
     }
-    if let Some(ref s) = cli.secret {
-        config.secret = Some(s.clone());
+    if let Some(secret) = &cli.secret {
+        config.secret = Some(secret.clone());
     }
-    if let Some(ref dir) = cli.ext_ui {
+    if let Some(dir) = &cli.ext_ui {
         config.external_ui = Some(dir.clone());
     }
     // mihomo compat: -m only overrides to true (main.go: `if geodataMode { ... }`)
     if cli.geodata_mode {
         config.geodata_mode = true;
     }
-
-    // Store home_dir for GeoIP/GeoSite loading
-    let home_dir = cli.home_dir.clone().unwrap_or_else(default_home_dir);
-
-    let engine = Engine::new(config, home_dir, config_path);
-
-    // -t: mihomo compat — run the full parse (proxies, groups, rules, providers,
-    // DNS), not just a YAML shape check, then exit. This is the pre-switch safety
-    // net; a config that would abort at startup must fail `-t` too (main.go:164).
-    if cli.test_config {
-        match engine.validate().await {
-            Ok(()) => {
-                println!(
-                    "configuration file {} test is successful",
-                    engine.config_path.display()
-                );
-                return Ok(());
-            }
-            Err(e) => {
-                println!("configuration file test failed: {e}");
-                std::process::exit(1);
-            }
-        }
-    }
-
-    info!("Starting miemietron {}...", VERSION);
-
-    engine.run().await?;
-
-    Ok(())
+    Ok(config)
 }
 
 pub struct Engine {
@@ -655,380 +778,162 @@ impl Engine {
     /// would (including geox-url provider downloads).
     async fn validate(&self) -> Result<()> {
         let state_store = Arc::new(proxy_group::proxy_state::ProxyStateStore::new());
-        let _ = build_components(&self.config, &self.home_dir, state_store).await?;
+        let http = HttpClient::default();
+        let _ = build_components(&self.config, &self.home_dir, state_store, &http).await?;
         Ok(())
     }
 
     async fn run(self) -> Result<()> {
-        let home_dir = self.home_dir;
-        let config_path = self.config_path;
+        let mut core = self.start().await?;
+        release_memory();
+        info!("Miemietron started successfully");
+        core.wait().await;
+        info!("Shutting down...");
+        core.stop().await;
+        info!("Goodbye!");
+        Ok(())
+    }
 
-        // mihomo compat: inbound listeners keep-alive follows disable-keep-alive
-        // (keepalive.SetDisableKeepAlive applies to inbound ListenConfig too).
-        transport::tcp::set_inbound_keepalive_disabled(self.config.disable_keep_alive);
-        proxy_group::set_unified_delay(self.config.unified_delay);
-
-        // mihomo compat: executor.go:412 `dialer.DefaultInterface.Store(general.Interface)`
-        // — the top-level `interface-name` is the global fallback every outbound
-        // dial binds to when it doesn't name its own interface (dialer.go:89-91).
-        // Must be set before any listener or the TUN starts.
+    async fn start(self) -> Result<Core> {
+        // Must be set before any listener or the TUN starts, and before
+        // anything is dialed.
         if let Some(iface) = self.config.interface_name.as_deref() {
             info!("Binding outbound sockets to interface {}", iface);
         }
-        transport::tcp::set_default_outbound_interface(self.config.interface_name.clone());
+        transport::tcp::configure(&self.config);
+        proxy_group::set_unified_delay(self.config.unified_delay);
 
-        // Build proxy state store (shared between ProxyManager and AppState)
-        let proxy_state_store = Arc::new(proxy_group::proxy_state::ProxyStateStore::new());
-
-        // Build DNS resolver, rule engine (checkers wired), and proxy manager
-        let (dns_resolver_inner, rule_engine, proxy_manager) =
-            build_components(&self.config, &home_dir, proxy_state_store.clone()).await?;
-        info!("DNS resolver started");
-        info!("Rule engine loaded with {} rules", rule_engine.rule_count());
-
-        // Load FakeIP persistence if enabled
-        let store_fake_ip = self
-            .config
-            .profile
-            .as_ref()
-            .map(|p| p.store_fake_ip)
-            .unwrap_or(false);
-        let fakeip_path = home_dir.join("cache").join("fakeip.json");
-        if store_fake_ip {
-            if let Some(parent) = fakeip_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Err(e) = dns_resolver_inner.load_fakeip(&fakeip_path) {
-                warn!("Failed to load FakeIP cache: {}", e);
-            }
-        }
-        let dns_resolver = Arc::new(dns_resolver_inner);
-        let proxy_manager = Arc::new(proxy_manager);
-
+        let (app, restart_requests) =
+            AppState::boot(self.config, self.home_dir, self.config_path).await?;
+        let config = app.config();
+        info!(
+            "Rule engine loaded with {} rules",
+            app.rule_engine().rule_count()
+        );
         info!(
             "Proxy manager loaded with {} proxies",
-            proxy_manager.proxy_count()
+            app.proxy_manager().proxy_count()
         );
-
-        // Build shared application state
-        let stats = Arc::new(conn::StatsManager::new());
-        let (restart_tx, mut restart_rx) = mpsc::channel::<()>(1);
-        let app_state = Arc::new(AppState {
-            config: parking_lot::RwLock::new(Arc::new(self.config.clone())),
-            rule_engine: parking_lot::RwLock::new(rule_engine.clone()),
-            proxy_manager: parking_lot::RwLock::new(proxy_manager.clone()),
-            dns_resolver: parking_lot::RwLock::new(dns_resolver.clone()),
-            stats: stats.clone(),
-            runtime_config: parking_lot::RwLock::new(api::RuntimeConfig {
-                mode: self.config.mode.clone(),
-                log_level: self.config.log_level.clone(),
-                allow_lan: None,
-                find_process_mode: None,
-                sniffing: None,
-                tcp_concurrent: None,
-            }),
-            home_dir: home_dir.clone(),
-            config_path: parking_lot::RwLock::new(config_path.clone()),
-            restart_tx,
-            proxy_state_store,
-            sniff_cache: Arc::new(sniffer::SniffCache::new()),
-        });
-
-        // Start connection manager
-        let conn_manager = Arc::new(conn::ConnectionManager::new(app_state.clone()));
-
-        // Config snapshot for listener setup below
-        let config = app_state.config();
-
-        // Start API server (logs "API server listening on ..." after bind)
-        let api_secret = config.secret.clone();
-        let api_handle = if let Some(ref addr) = config.external_controller {
-            let addr = addr.clone();
-            let api_state = api::ApiState {
-                app: app_state.clone(),
-                conn_manager: conn_manager.clone(),
-            };
-            Some(tokio::spawn(async move {
-                if let Err(e) = api::start_server(&addr, api_secret, api_state).await {
-                    error!("API server error: {}", e);
-                }
-            }))
-        } else {
-            None
-        };
-
-        // Start API server on a unix socket (external-controller-unix /
-        // --ext-ctl-unix). mihomo compat: `hub/route/server.go::startUnix` —
-        // relative paths resolve against the home dir (`C.Path.Resolve`).
-        let api_unix_handle = if let Some(ref path) = config.external_controller_unix {
-            let path = {
-                let p = PathBuf::from(path);
-                if p.is_absolute() {
-                    p
-                } else {
-                    home_dir.join(p)
-                }
-            };
-            let api_state = api::ApiState {
-                app: app_state.clone(),
-                conn_manager: conn_manager.clone(),
-            };
-            Some(tokio::spawn(async move {
-                if let Err(e) = api::start_unix_server(&path, api_state).await {
-                    error!("API unix server error: {}", e);
-                }
-            }))
-        } else {
-            None
-        };
-
-        // Start TUN device
-        let tun_handle = if config.tun.enable {
-            let mut tun_config = config.tun.clone();
-            // mihomo compat: derive TUN inet4 address from FakeIP range with /30 prefix.
-            // This prevents the TUN connected route from covering the FakeIP range,
-            // which would intercept traffic that should go through nftables REDIRECT.
-            if config.dns.enhanced_mode == "fake-ip" && !config.dns.fake_ip_range.is_empty() {
-                if let Some(addr) = config.dns.fake_ip_range.split('/').next() {
-                    let tun_addr = format!("{addr}/30");
-                    tun_config.inet4_address = vec![tun_addr];
-                }
-            }
-            let cm = conn_manager.clone();
-            // The dns-hijack outlives config reloads: it asks for the resolver
-            // of the moment instead of keeping the boot-time one.
-            let state = app_state.clone();
-            let dns: dns::ResolverProvider = Arc::new(move || state.dns_resolver());
-            let dns_listen = if config.dns.enable {
-                Some(config.dns.listen.clone())
-            } else {
-                None
-            };
-            Some(tokio::spawn(async move {
-                if let Err(e) = tun::run_tun(tun_config, cm, dns, dns_listen).await {
-                    error!("TUN error: {}", e);
-                }
-            }))
-        } else {
-            info!("TUN mode disabled");
-            None
-        };
-
-        // Start DNS listener (every reload re-creates it: reload_from_config)
-        dns::recreate_server(&config.dns, app_state.dns_resolver()).await;
-
-        // Start inbound proxy listeners (HTTP, SOCKS5, mixed-port, redir-port, tproxy-port)
-        let mut inbound_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
-
-        // Shared authentication list for inbound proxy connections
-        let auth_list: Arc<Vec<String>> = Arc::new(config.authentication.clone());
-
-        let bind_ip: std::net::IpAddr = if config.allow_lan {
-            if config.bind_address == "*" {
-                std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
-            } else {
-                config
-                    .bind_address
-                    .parse()
-                    .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
-            }
-        } else {
-            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
-        };
-
-        if config.mixed_port > 0 {
-            let addr = std::net::SocketAddr::new(bind_ip, config.mixed_port);
-            let cm = conn_manager.clone();
-            let auth = auth_list.clone();
-            inbound_handles.push(tokio::spawn(async move {
-                if let Err(e) = inbound::run_mixed_proxy(addr, cm, auth).await {
-                    error!("Mixed proxy error: {}", e);
-                }
-            }));
-            info!("Mixed proxy (HTTP+SOCKS5) on {}", addr);
-        }
-
-        if config.port > 0 {
-            let addr = std::net::SocketAddr::new(bind_ip, config.port);
-            let cm = conn_manager.clone();
-            let auth = auth_list.clone();
-            inbound_handles.push(tokio::spawn(async move {
-                if let Err(e) = inbound::http::run_http_proxy(addr, cm, auth).await {
-                    error!("HTTP proxy error: {}", e);
-                }
-            }));
-            info!("HTTP proxy on {}", addr);
-        }
-
-        if config.socks_port > 0 {
-            let addr = std::net::SocketAddr::new(bind_ip, config.socks_port);
-            let cm = conn_manager.clone();
-            let auth = auth_list.clone();
-            inbound_handles.push(tokio::spawn(async move {
-                if let Err(e) = inbound::socks::run_socks_proxy(addr, cm, auth).await {
-                    error!("SOCKS5 proxy error: {}", e);
-                }
-            }));
-            info!("SOCKS5 proxy on {}", addr);
-        }
-
-        // redir-port: transparent TCP proxy for iptables REDIRECT (used by OpenClash)
-        if config.redir_port > 0 {
-            let port = config.redir_port;
-            let cm = conn_manager.clone();
-            inbound_handles.push(tokio::spawn(async move {
-                if let Err(e) = inbound::redir::run_redir_listener(port, cm).await {
-                    error!("Redir proxy error: {}", e);
-                }
-            }));
-            info!(
-                "Transparent TCP (redir-port) on 0.0.0.0:{}",
-                config.redir_port
-            );
-        }
-
-        // tproxy-port: transparent TCP+UDP proxy for iptables TPROXY (used by OpenClash)
-        if config.tproxy_port > 0 {
-            // TCP TPROXY listener
-            let port = config.tproxy_port;
-            let cm = conn_manager.clone();
-            inbound_handles.push(tokio::spawn(async move {
-                if let Err(e) = inbound::redir::run_tproxy_tcp_listener(port, cm).await {
-                    error!("TPROXY TCP proxy error: {}", e);
-                }
-            }));
-
-            // UDP TPROXY listener
-            let port = config.tproxy_port;
-            let cm = conn_manager.clone();
-            let dns = dns_resolver.clone();
-            inbound_handles.push(tokio::spawn(async move {
-                if let Err(e) = tun::run_tproxy_udp_listener(port, cm, dns).await {
-                    error!("TPROXY UDP proxy error: {}", e);
-                }
-            }));
-
-            info!(
-                "Transparent TCP+UDP (tproxy-port) on 0.0.0.0:{}",
-                config.tproxy_port
-            );
-        }
-
-        // Spawn background health checks for url-test and fallback groups.
-        // All health checks connect through each proxy via connect_stream()
-        // to measure true end-to-end latency, matching mihomo's behavior.
         if config.unified_delay {
             info!("unified-delay enabled: delay tests will measure a second HEAD over the established connection");
         }
-        let health_handles = proxy_group::health::spawn_health_checks(
-            proxy_manager.list_live_groups(),
-            proxy_manager.proxies_map().clone(),
-            dns_resolver.clone(),
-        );
-        if !health_handles.is_empty() {
-            info!("Spawned {} health check tasks", health_handles.len());
+
+        // Load FakeIP persistence if enabled
+        let store_fake_ip = config.profile.as_ref().is_some_and(|p| p.store_fake_ip);
+        let fake_ip_dir = store_fake_ip.then(|| app.home_dir.join("cache"));
+        if let Some(dir) = &fake_ip_dir {
+            let _ = std::fs::create_dir_all(dir);
+            if let Err(e) = app.dns_resolver().load_fakeip(dir) {
+                warn!("Failed to load FakeIP cache: {}", e);
+            }
         }
 
-        // mihomo compat: executor.go updateNTP, after DNS is up (ac017cd).
-        ntp::recreate_service(
-            &config.ntp,
-            app_state.dns_resolver(),
-            app_state.proxy_manager(),
-        );
+        let conn_manager = Arc::new(conn::ConnectionManager::new(app.clone()));
+        app.dns_resolver().connect_to(&conn_manager);
+        let http = HttpClient::new(conn_manager.clone());
 
-        // Spawn periodic FakeIP persistence task (every 60s).
-        // Read the resolver from AppState each tick — a config reload swaps
-        // in a new resolver, and holding the boot-time Arc here would keep
-        // saving the orphaned pre-reload pool forever.
-        let fakeip_save_handle = if store_fake_ip {
-            let state = app_state.clone();
-            let path = fakeip_path.clone();
-            Some(tokio::spawn(async move {
+        // The controllers come first, as in mihomo: whatever takes its time
+        // can be watched.
+        let mut tasks = JoinSet::new();
+        let api_state = api::ApiState {
+            app: app.clone(),
+            conn_manager,
+        };
+        if let Some(addr) = config.external_controller.clone() {
+            let (secret, state) = (config.secret.clone(), api_state.clone());
+            tasks.spawn(async move {
+                if let Err(e) = api::start_server(&addr, secret, state).await {
+                    error!("API server error: {}", e);
+                }
+            });
+        }
+        // external-controller-unix / --ext-ctl-unix. mihomo compat:
+        // `hub/route/server.go::startUnix` — relative paths resolve against
+        // the home dir (`C.Path.Resolve`).
+        if let Some(path) = &config.external_controller_unix {
+            let path = app.home_dir.join(path);
+            tasks.spawn(async move {
+                if let Err(e) = api::start_unix_server(&path, api_state).await {
+                    error!("API unix server error: {}", e);
+                }
+            });
+        }
+
+        app.start_services(&http).await;
+
+        // Save new fake IPs every 60 s. The resolver is asked for each time, as
+        // a reload brings another one.
+        if let Some(dir) = fake_ip_dir.clone() {
+            let app = app.clone();
+            tasks.spawn(async move {
                 let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
                 loop {
                     interval.tick().await;
-                    if let Err(e) = state.dns_resolver().save_fakeip(&path) {
+                    let (resolver, dir) = (app.dns_resolver(), dir.clone());
+                    let saving = tokio::task::spawn_blocking(move || resolver.save_fakeip(&dir));
+                    if let Ok(Err(e)) = saving.await {
                         warn!("Failed to save FakeIP cache: {}", e);
                     }
                 }
-            }))
-        } else {
-            None
-        };
+            });
+        }
 
-        info!("Miemietron started successfully");
+        Ok(Core {
+            app,
+            http,
+            restart_requests,
+            tasks,
+            fake_ip_dir,
+        })
+    }
+}
 
-        // Wait for shutdown, reload signal, or API-triggered restart.
+/// The core while it runs. It holds no component itself, which would outlive
+/// the reload that replaces it.
+struct Core {
+    app: Arc<AppState>,
+    http: HttpClient,
+    restart_requests: mpsc::Receiver<()>,
+    tasks: JoinSet<()>,
+    /// Where the fake IPs are kept, if they are.
+    fake_ip_dir: Option<PathBuf>,
+}
+
+impl Core {
+    /// Reload when somebody asks for it, until it is time to go.
+    async fn wait(&mut self) {
         // Signal streams are installed once, outside the loop: a stream
         // created per-iteration would drop signals delivered while a reload
         // is in progress (reloads can take seconds).
         let mut signals = Signals::install();
         loop {
             tokio::select! {
-                sig = signals.recv() => {
-                    match sig {
-                        Signal::Shutdown => {
-                            info!("Shutting down...");
-                            break;
-                        }
-                        Signal::Reload => {
-                            info!("SIGHUP received, performing full config reload...");
-                            let path = app_state.config_path.read().clone();
-                            if let Err(e) = app_state.reload_from_path(&path).await {
-                                error!("Config reload failed: {}", e);
-                            }
-                        }
+                signal = signals.recv() => match signal {
+                    Signal::Shutdown => return,
+                    Signal::Reload => {
+                        info!("SIGHUP received, performing full config reload...");
                     }
-                }
-                _ = restart_rx.recv() => {
+                },
+                _ = self.restart_requests.recv() => {
                     info!("Restart requested via API, performing full config reload...");
-                    let path = app_state.config_path.read().clone();
-                    if let Err(e) = app_state.reload_from_path(&path).await {
-                        error!("Config reload (restart) failed: {}", e);
-                    }
                 }
             }
+            self.app.restart(&self.http).await;
         }
+    }
 
-        // Save FakeIP state on shutdown (current resolver, not the boot-time
-        // one — reloads may have swapped it)
-        if store_fake_ip {
-            if let Err(e) = app_state.dns_resolver().save_fakeip(&fakeip_path) {
-                warn!("Failed to save FakeIP cache on shutdown: {}", e);
-            } else {
-                info!("FakeIP cache saved");
+    async fn stop(mut self) {
+        if let Some(dir) = &self.fake_ip_dir {
+            match self.app.dns_resolver().save_fakeip(dir) {
+                Ok(()) => info!("FakeIP cache saved"),
+                Err(e) => warn!("Failed to save FakeIP cache on shutdown: {}", e),
             }
         }
-
-        // Cleanup
-        if let Some(h) = fakeip_save_handle {
-            h.abort();
-        }
-        for h in inbound_handles {
-            h.abort();
-        }
-        for h in health_handles {
-            h.abort();
-        }
-        if let Some(h) = tun_handle {
-            h.abort();
-        }
-        if let Some(h) = api_handle {
-            h.abort();
-        }
-        if let Some(h) = api_unix_handle {
-            h.abort();
-        }
-
-        // Clean up iptables and routing rules
-        if config.tun.enable {
-            if let Err(e) = tun::cleanup(&config.tun).await {
-                warn!("TUN cleanup error: {}", e);
-            }
-        }
-
-        info!("Goodbye!");
-        Ok(())
+        self.tasks.abort_all();
+        self.app.health_checks.lock().abort_all();
+        self.app.downloads.lock().abort_all();
+        self.app.listeners.lock().await.close().await;
+        self.app.tun.lock().await.close().await;
     }
 }
 
@@ -1086,15 +991,388 @@ impl Signals {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::listen::test_support::free_addr;
+    use crate::conn::test_support::{app_state, app_state_in};
+    use crate::dns::upstream::test_support::counting_nameserver;
+    use crate::resource::http::test_support::Server;
+    use crate::rules::test_support::{countries, geosite};
 
+    /// Wait up to five seconds for something the background tasks bring about.
+    async fn eventually(what: &str, mut is_so: impl FnMut() -> bool) {
+        for _ in 0..500 {
+            if is_so() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("{what}: not within five seconds");
+    }
+
+    /// Regression: started from a shell, the core ran out of files at some 500
+    /// connections.
     #[test]
-    fn log_msg_escapes_logrus_breakers() {
-        // A `"`, `\`, or newline inside msg="..." would break the logrus
-        // line OpenClash parses.
-        let mut out = String::new();
-        let mut v = MessageVisitor(&mut out);
-        v.write_escaped("proxy \"A\\B\"\nline2\r");
-        assert_eq!(out, "proxy \\\"A\\\\B\\\"\\nline2\\r");
+    fn the_core_may_open_all_the_files_it_is_entitled_to() {
+        let limits = || getrlimit(Resource::RLIMIT_NOFILE).unwrap();
+        let (_, most) = limits();
+        setrlimit(Resource::RLIMIT_NOFILE, most - 1, most).unwrap();
+        allow_open_files().unwrap();
+        assert_eq!(limits(), (most, most));
+    }
+
+    /// Regression: whatever ran since the start kept the components of the
+    /// config it was started with, so that a router had two sets of all lists
+    /// in memory from the first reload on.
+    #[tokio::test]
+    async fn nothing_is_left_of_a_config_after_a_reload() {
+        let home = tempfile::tempdir().unwrap();
+        let server = Server::start("").await;
+        let [mixed, api, dns] = [(); 3].map(|()| free_addr());
+        let yaml = format!(
+            "mixed-port: {}\nexternal-controller: {api}\ndns: {{enable: true, listen: '{dns}', nameserver: ['127.0.0.1#Auto']}}\nproxies: [{{name: node, type: direct}}]\nproxy-groups: [{{name: Auto, type: url-test, proxies: [node], url: '{}', interval: 1, lazy: false}}]\nrule-providers: {{names: {{type: http, url: '{}', path: names, behavior: domain, interval: 3600}}}}\nrules: ['RULE-SET,names,REJECT', 'MATCH,Auto']\n",
+            mixed.port(),
+            server.url("/"),
+            server.url("/names"),
+        );
+        let path = home.path().join("config.yaml");
+        let config = MiemieConfig::parse_str(&yaml).unwrap();
+        let engine = Engine::new(config, home.path().to_path_buf(), path);
+        let core = engine.start().await.unwrap();
+        let app = core.app.clone();
+        eventually("a health check", || !server.requests().is_empty()).await;
+        let old = (
+            Arc::downgrade(&app.config()),
+            Arc::downgrade(&app.rule_engine()),
+            Arc::downgrade(&app.proxy_manager()),
+            Arc::downgrade(&app.dns_resolver()),
+        );
+        app.reload_from_str(&yaml, &core.http, true).await.unwrap();
+        eventually("the end of the config", || old.0.strong_count() == 0).await;
+        eventually("the end of the rules", || old.1.strong_count() == 0).await;
+        eventually("the end of the nodes", || old.2.strong_count() == 0).await;
+        eventually("the end of the resolver", || old.3.strong_count() == 0).await;
+        core.stop().await;
+    }
+
+    /// Regression: no reload moved them.
+    ///
+    /// mihomo compat: executor.go updateListeners.
+    #[tokio::test]
+    async fn listeners_follow_a_forced_reload_only() {
+        let [first, second] = [(); 2].map(|()| free_addr());
+        let yaml = |port: std::net::SocketAddr| format!("mode: global\nport: {}", port.port());
+        let app = app_state(&format!("port: {}", first.port())).await;
+        let http = HttpClient::new(Arc::new(conn::ConnectionManager::new(app.clone())));
+        app.start_services(&http).await;
+        let is_taken = |addr| move || common::listen::tcp(addr).is_err();
+        eventually("a listener", is_taken(first)).await;
+
+        app.reload_from_str(&yaml(second), &http, false)
+            .await
+            .unwrap();
+        let config = app.config();
+        assert_eq!((&config.mode[..], config.port), ("global", first.port()));
+        assert!(is_taken(first)());
+        app.reload_from_str(&yaml(second), &http, true)
+            .await
+            .unwrap();
+        eventually("a listener that moved", is_taken(second)).await;
+        assert!(!is_taken(first)());
+        app.listeners.lock().await.close().await;
+    }
+
+    /// Regression: the health checks started at boot went on after a reload,
+    /// on the nodes of the old config, and those of the new were never tested.
+    #[tokio::test]
+    async fn health_checks_follow_a_reload() {
+        let (old, new) = (Server::start("").await, Server::start("").await);
+        let config = |server: &Server| {
+            format!(
+                "proxies: [{{name: node, type: direct}}]\nproxy-groups: [{{name: Auto, type: url-test, proxies: [node], url: '{}', interval: 1, lazy: false}}]\n",
+                server.url("/")
+            )
+        };
+        let app = app_state(&config(&old)).await;
+        let http = HttpClient::default();
+        app.start_background(&http);
+        eventually("the first check", || !old.requests().is_empty()).await;
+
+        app.reload_from_str(&config(&new), &http, true)
+            .await
+            .unwrap();
+        eventually("a check after the reload", || !new.requests().is_empty()).await;
+        let before = old.requests().len();
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert_eq!(old.requests().len(), before);
+    }
+
+    /// The resolver a reload brings reaches its nameservers through the tunnel
+    /// just as the one of the boot did.
+    #[tokio::test]
+    async fn a_reload_connects_the_new_resolver_to_the_tunnel() {
+        let (server, _) = counting_nameserver([203, 0, 113, 9]).await;
+        let app = app_state("{}").await;
+        let tunnel = Arc::new(conn::ConnectionManager::new(app.clone()));
+        let yaml = format!(
+            "dns: {{enable: true, nameserver: ['{server}#node']}}\nproxies: [{{name: node, type: direct}}]\n"
+        );
+        let http = HttpClient::new(tunnel.clone());
+        app.reload_from_str(&yaml, &http, true).await.unwrap();
+        let ip = app.dns_resolver().resolve_real_ip("www.example.com").await;
+        assert_eq!(ip.unwrap().to_string(), "203.0.113.9");
+    }
+
+    /// The lists of providers are downloaded once the core is up, the proxies
+    /// first, and the groups and rules have what is in them.
+    #[tokio::test]
+    async fn lists_that_are_not_there_yet_arrive_after_the_start() {
+        let nodes = Server::start("proxies: [{name: a, type: direct}]").await;
+        let names = Server::start("payload: [+.cn]").await;
+        let home = tempfile::tempdir().unwrap();
+        let app = app_state_in(
+            home.path(),
+            &format!(
+                "proxy-providers: {{nodes: {{type: http, url: '{}', path: nodes}}}}\nrule-providers: {{names: {{type: http, url: '{}', path: names, behavior: domain}}}}\nproxy-groups: [{{name: Pick, type: select, use: [nodes]}}]\nrules: ['RULE-SET,names,DIRECT', 'MATCH,Pick']\n",
+                nodes.url("/nodes"),
+                names.url("/names"),
+            ),
+        )
+        .await;
+        let tunnel = Arc::new(conn::ConnectionManager::new(app.clone()));
+        assert!(app.proxy_manager().is_loading() && app.rule_engine().is_loading());
+
+        app.start_background(&HttpClient::new(tunnel));
+        let rules = app.rule_engine();
+        eventually("the rules", || !rules.is_loading()).await;
+        assert!(!app.proxy_manager().is_loading());
+        let pick = app.proxy_manager().get_group("Pick").unwrap();
+        assert_eq!(
+            (pick.all(), pick.now()),
+            (vec!["a".to_string()], "a".to_string())
+        );
+        assert!(rules.provider_domain_match("names", "www.cn"));
+        // One download each: the rules waited for the proxies.
+        assert_eq!((nodes.requests().len(), names.requests().len()), (1, 1));
+    }
+
+    /// Regression: a list was downloaded once and never again.
+    #[tokio::test]
+    async fn lists_are_kept_up_to_date() {
+        let nodes = Server::start("proxies: [{name: a, type: direct}]").await;
+        let names = Server::start("payload: [+.a]").await;
+        let home = tempfile::tempdir().unwrap();
+        let yaml = format!(
+            "proxy-providers: {{nodes: {{type: http, url: '{}', path: nodes, interval: 1}}}}\nrule-providers: {{names: {{type: http, url: '{}', path: names, behavior: domain, interval: 1}}}}\nproxy-groups: [{{name: Pick, type: select, use: [nodes]}}]\nrules: ['RULE-SET,names,DIRECT', 'MATCH,Pick']\n",
+            nodes.url("/"),
+            names.url("/"),
+        );
+        let app = app_state_in(home.path(), &yaml).await;
+        app.start_background(&HttpClient::default());
+        let rules = app.rule_engine();
+        for list in ["a", "b"] {
+            nodes.answer(format!("proxies: [{{name: {list}, type: direct}}]"));
+            names.answer(format!("payload: [+.{list}]"));
+            let pick = || app.proxy_manager().get_group("Pick").unwrap().all();
+            eventually("the nodes", || pick() == [list]).await;
+            eventually("the rules", || rules.provider_domain_match("names", list)).await;
+        }
+    }
+
+    /// Regression: a missing database kept the core from starting for as long
+    /// as its download took, and if that failed it was missing until the next
+    /// reload.
+    #[tokio::test]
+    async fn geo_databases_arrive_after_the_start_or_before_a_reload() {
+        let sites = Server::start(geosite(&[("a", "a.example"), ("b", "b.example")])).await;
+        let list = Server::start("payload: ['GEOSITE,b']").await;
+        let home = tempfile::tempdir().unwrap();
+        let yaml = |more: &str| {
+            format!(
+                "geox-url: {{geosite: '{}'}}\ndns: {{enable: true, nameserver: [127.0.0.1], enhanced-mode: fake-ip{more}}}\nrules: ['RULE-SET,list,REJECT', 'MATCH,DIRECT']\nrule-providers: {{list: {{type: http, url: '{}', path: list, behavior: classical}}}}\n",
+                sites.url("/"),
+                list.url("/"),
+            )
+        };
+        let config = yaml(", fake-ip-filter: ['geosite:a']");
+        let app = app_state_in(home.path(), &config).await;
+        let rules = app.rule_engine();
+        assert!(rules.geodata().is_pending() && rules.is_loading());
+        assert!(sites.requests().is_empty());
+
+        let http = HttpClient::new(Arc::new(conn::ConnectionManager::new(app.clone())));
+        app.start_background(&http);
+        eventually("the database and the list", || !rules.is_loading()).await;
+        eventually("the rule about it", || {
+            rules.geodata().is_in_site("b.example", "b")
+        })
+        .await;
+        assert!(rules.geodata().is_in_site("a.example", "a"));
+        assert!(rules.provider_domain_match("list", "www.b.example"));
+        assert_eq!(sites.requests().len(), 1);
+
+        // The core goes on as it was until everything is there.
+        std::fs::remove_file(home.path().join("GeoSite.dat")).unwrap();
+        let config = yaml(", fake-ip-filter-mode: rule, fake-ip-filter: ['GEOSITE,a,real-ip']");
+        app.reload_from_str(&config, &http, false).await.unwrap();
+        let rules = app.rule_engine();
+        assert!(!rules.is_loading());
+        assert!(rules.geodata().is_in_site("a.example", "a"));
+        assert!(rules.provider_domain_match("list", "www.b.example"));
+        assert_eq!(sites.requests().len(), 2);
+    }
+
+    /// Regression: an update of a proxy provider took effect at the next
+    /// reload. The choice made in a group outlives it.
+    #[tokio::test]
+    async fn a_new_list_of_proxies_reaches_the_groups_at_once() {
+        let nodes = Server::start("proxies: [{name: a, type: direct}, {name: b, type: direct}]");
+        let nodes = nodes.await;
+        let home = tempfile::tempdir().unwrap();
+        let yaml = format!(
+            "profile: {{store-selected: false}}\nproxy-providers: {{nodes: {{type: http, url: '{}', path: nodes}}}}\nproxy-groups: [{{name: Pick, type: select, use: [nodes]}}]\n",
+            nodes.url("/")
+        );
+        let app = app_state_in(home.path(), &yaml).await;
+        let update = || async {
+            let provider = app.proxy_manager().providers()["nodes"].clone();
+            let changed = provider.update(&HttpClient::default()).await.unwrap();
+            if changed {
+                app.rebuild_proxies().await;
+            }
+            let pick = app.proxy_manager().get_group("Pick").unwrap();
+            (changed, pick.all().join(","), pick.now())
+        };
+        assert_eq!(update().await, (true, "a,b".to_string(), "a".to_string()));
+        assert!(app.proxy_manager().get_group("Pick").unwrap().select("b"));
+        assert_eq!(update().await, (false, "a,b".to_string(), "b".to_string()));
+        nodes.answer("proxies: [{name: c, type: direct}, {name: b, type: direct}]");
+        assert_eq!(update().await, (true, "c,b".to_string(), "b".to_string()));
+        assert!(app.proxy_manager().get("a").is_none());
+        nodes.answer("proxies: [{name: d, type: direct}]");
+        assert_eq!(update().await, (true, "d".to_string(), "d".to_string()));
+    }
+
+    /// What each part does is tested where it is; this is about what they need
+    /// of each other.
+    #[tokio::test]
+    async fn the_resolver_has_the_rules_and_databases() {
+        let (main, _) = counting_nameserver([1, 0, 1, 1]).await;
+        let (fallback, _) = counting_nameserver([192, 0, 2, 9]).await;
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("Country.mmdb"), countries("1.0.1.0/24")).unwrap();
+        let yaml = format!(
+            "dns: {{enable: true, enhanced-mode: fake-ip, nameserver: ['{main}'], fallback: ['{fallback}'], fallback-filter: {{geoip: true, geoip-code: CN}}, fake-ip-filter-mode: rule, fake-ip-filter: ['DOMAIN,nas.lan,real-ip', 'MATCH,fake-ip']}}\n"
+        );
+        let dns = app_state_in(home.path(), &yaml).await.dns_resolver();
+        // Which is on unless the config says otherwise.
+        assert!(dns.ipv6());
+        // The main nameserver is trusted with addresses in China.
+        let ip = dns.resolve_real_ip("www.example").await.unwrap();
+        assert_eq!(ip.to_string(), "1.0.1.1");
+        for (query, is_real) in [
+            (
+                &b"\0\0\x01\0\0\x01\0\0\0\0\0\0\x03nas\x03lan\0\0\x01\0\x01"[..],
+                true,
+            ),
+            (
+                b"\0\0\x01\0\0\x01\0\0\0\0\0\0\x03www\x03lan\0\0\x01\0\x01",
+                false,
+            ),
+        ] {
+            let reply = dns::process_dns_query(query, &dns, None).await.unwrap();
+            assert_eq!(reply.ends_with(&[1, 0, 1, 1]), is_real);
+        }
+    }
+
+    /// The same of the rules and databases themselves.
+    #[tokio::test]
+    async fn rules_and_databases_belong_to_a_config() {
+        let sites = Server::start(geosite(&[("a", "new.example")])).await;
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("GeoSite.dat");
+        std::fs::write(&path, geosite(&[("a", "old.example")])).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        let two_hours = std::time::Duration::from_secs(2 * 3600);
+        file.set_modified(std::time::SystemTime::now() - two_hours)
+            .unwrap();
+        // Only the sniffer looks anything up.
+        let yaml = format!(
+            "geo-auto-update: true\ngeo-update-interval: 1\ngeox-url: {{geosite: '{}'}}\nsniffer: {{enable: true, skip-domain: ['geosite:a']}}\n",
+            sites.url("/")
+        );
+        let app = app_state_in(home.path(), &yaml).await;
+        let rules = app.rule_engine();
+        assert!(rules.geodata().is_in_site("old.example", "a"));
+        app.start_background(&HttpClient::default());
+        eventually("the update", || {
+            rules.geodata().is_in_site("new.example", "a")
+        })
+        .await;
+
+        let config = MiemieConfig::parse_str("rules: ['MATCH,nobody']").unwrap();
+        let http = HttpClient::default();
+        let built = build_components(&config, home.path(), Arc::default(), &http).await;
+        let error = built.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(error.contains("[nobody] not found"), "{error}");
+    }
+
+    /// Regression: whoever set an option that does nothing here was not told.
+    #[tokio::test]
+    async fn options_without_effect_are_reported() {
+        let home = tempfile::tempdir().unwrap();
+        let log = home.path().join("log");
+        let file = std::fs::File::create(&log).unwrap();
+        let logging = tracing_subscriber::fmt().with_writer(std::sync::Mutex::new(file));
+        let _logging = tracing::subscriber::set_default(logging.finish());
+        let config = MiemieConfig::parse_str("iptables: {enable: true}").unwrap();
+        let http = HttpClient::default();
+        let built = build_components(&config, home.path(), Arc::default(), &http).await;
+        built.unwrap();
+        let log = std::fs::read_to_string(log).unwrap();
+        assert!(log.contains("`iptables` is not supported"), "{log}");
+    }
+
+    /// mihomo compat: config.go parseDomainRuleSet, for all lists of DNS.
+    #[tokio::test]
+    async fn dns_must_not_refer_to_rule_sets_there_are_not() {
+        let load = |dns: &str| {
+            let yaml = format!(
+                "dns: {{enable: true, enhanced-mode: fake-ip, nameserver: [127.0.0.1], {dns}}}\nrule-providers: {{cn: {{type: inline, behavior: domain, payload: [+.cn]}}, ip: {{type: inline, behavior: ipcidr, payload: [10.0.0.0/8]}}}}\n"
+            );
+            async move {
+                let config = MiemieConfig::parse_str(&yaml).unwrap();
+                let home = tempfile::tempdir().unwrap();
+                let http = HttpClient::default();
+                let loaded = build_components(&config, home.path(), Arc::default(), &http).await;
+                loaded.err().map(|e| e.to_string())
+            }
+        };
+        assert_eq!(load("fake-ip-filter: ['rule-set:cn']").await, None);
+        let rules = "fake-ip-filter-mode: rule, fake-ip-filter: ['RULE-SET,cn,real-ip']";
+        assert_eq!(load(rules).await, None);
+        for (dns, error) in [
+            (
+                "fake-ip-filter: ['rule-set:gone']",
+                "not found rule-set: gone",
+            ),
+            (
+                "nameserver-policy: {'rule-set:cn,gone': 127.0.0.1}",
+                "not found rule-set: gone",
+            ),
+            (
+                "proxy-server-nameserver: [127.0.0.1], proxy-server-nameserver-policy: {'rule-set:gone': 127.0.0.1}",
+                "not found rule-set: gone",
+            ),
+            (
+                "fake-ip-filter: ['rule-set:ip']",
+                "rule provider type error, expect domain,actual IPCIDR",
+            ),
+            (
+                "fake-ip-filter-mode: rule, fake-ip-filter: ['RULE-SET,gone,real-ip']",
+                "dns.fake-ip-filter[0] [RULE-SET,gone,real-ip] error: rule set [gone] not found",
+            ),
+        ] {
+            assert_eq!(load(dns).await.as_deref(), Some(error), "{dns}");
+        }
     }
 
     #[test]

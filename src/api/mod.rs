@@ -11,43 +11,52 @@ pub mod version;
 
 use anyhow::Result;
 use axum::{
+    extract::Request,
+    http::{
+        header::{AUTHORIZATION, CONTENT_TYPE},
+        Method, StatusCode,
+    },
+    middleware::{from_fn, from_fn_with_state, Next},
+    response::{IntoResponse, Response},
     routing::{delete, get, patch, post, put},
-    Router,
+    Json, Router,
 };
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde::de::DeserializeOwned;
+use serde_json::{json, Map, Value};
 use std::sync::Arc;
-use tower_http::cors::{Any, CorsLayer};
-use tower_http::services::ServeDir;
-use tracing::{info, warn};
+use std::time::{Duration, SystemTime};
+use tower_http::cors::{AllowOrigin, CorsLayer};
+use tracing::info;
 
+use crate::common::listen;
+use crate::config::MiemieConfig;
 use crate::conn::ConnectionManager;
+use crate::resource::http::HttpClient;
 use crate::AppState;
 
-/// Runtime log-level reload hook. Set once at startup from `main` (which owns
-/// the tracing reload handle whose concrete type is unnameable here); called by
-/// `PATCH /configs {"log-level"}` so the change affects real output.
-type LogReloadFn = Box<dyn Fn(&str) + Send + Sync>;
-static LOG_RELOAD: std::sync::OnceLock<LogReloadFn> = std::sync::OnceLock::new();
-
-/// Register the log-level reload hook (idempotent; first caller wins).
-pub fn set_log_reload_fn(f: LogReloadFn) {
-    let _ = LOG_RELOAD.set(f);
-}
-
-/// Apply a new log level to the live tracing filter, if a hook is registered.
-pub fn reload_log_level(level: &str) {
-    if let Some(f) = LOG_RELOAD.get() {
-        f(level);
-    }
-}
-
-/// Mutable runtime configuration that can be changed via PATCH /configs.
+/// The settings PATCH /configs changes while the core runs. A reload sets them
+/// back to what the config says.
+#[derive(Clone)]
 pub struct RuntimeConfig {
     pub mode: String,
     pub log_level: String,
-    pub allow_lan: Option<bool>,
-    pub find_process_mode: Option<String>,
-    pub sniffing: Option<bool>,
-    pub tcp_concurrent: Option<bool>,
+    pub find_process_mode: String,
+    pub sniffing: bool,
+}
+
+impl From<&MiemieConfig> for RuntimeConfig {
+    fn from(config: &MiemieConfig) -> Self {
+        Self {
+            mode: config.mode.clone(),
+            log_level: config.log_level.clone(),
+            find_process_mode: config.find_process_mode.clone(),
+            sniffing: config
+                .sniffer
+                .as_ref()
+                .is_some_and(|sniffer| sniffer.enable),
+        }
+    }
 }
 
 /// Shared state for all API handlers.
@@ -58,6 +67,59 @@ pub struct RuntimeConfig {
 pub struct ApiState {
     pub app: Arc<AppState>,
     pub conn_manager: Arc<ConnectionManager>,
+}
+
+impl ApiState {
+    /// For what a request makes the core download.
+    fn http(&self) -> HttpClient {
+        HttpClient::new(self.conn_manager.clone())
+    }
+}
+
+/// The `updatedAt` of a provider. mihomo compat: Go's zero time stands for a
+/// list that was never read.
+fn updated_at(at: Option<SystemTime>) -> String {
+    match at {
+        Some(at) => DateTime::<Utc>::from(at).to_rfc3339_opts(SecondsFormat::AutoSi, true),
+        None => "0001-01-01T00:00:00Z".to_string(),
+    }
+}
+
+/// Why a request fails, where dashboards and OpenClash look for it.
+///
+/// mihomo compat: hub/route/errors.go newError.
+fn refusal(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({ "message": message }))).into_response()
+}
+
+/// mihomo compat: errors.go ErrNotFound.
+fn not_found() -> Response {
+    refusal(StatusCode::NOT_FOUND, "Resource not found")
+}
+
+/// mihomo compat: errors.go ErrBadRequest.
+fn bad_request() -> Response {
+    refusal(StatusCode::BAD_REQUEST, "Body invalid")
+}
+
+/// What is in the JSON object a request has for a body, whatever its
+/// Content-Type says. Dashboards send none at all.
+///
+/// mihomo compat: render.DecodeJSON.
+fn decode_body<T: DeserializeOwned>(body: &[u8]) -> Option<T> {
+    // An array would do for a struct, by the order of its fields.
+    let object: Map<String, Value> = serde_json::from_slice(body).ok()?;
+    serde_json::from_value(object.into()).ok()
+}
+
+/// How a `PUT` that makes a provider read its list anew is answered.
+///
+/// mihomo compat: hub/route/provider.go updateProvider, updateRuleProvider.
+fn update_outcome<T>(updated: Result<T>) -> Response {
+    match updated {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => refusal(StatusCode::SERVICE_UNAVAILABLE, &format!("{e:#}")),
+    }
 }
 
 /// If `request` carries a WebSocket `Upgrade` header, extract the upgrader
@@ -88,14 +150,9 @@ pub(crate) async fn websocket_upgrade(
 }
 
 pub async fn start_server(addr: &str, secret: Option<String>, state: ApiState) -> Result<()> {
-    // Bind before the UI download so an unreachable download URL can't block
-    // the whole REST API from coming up.
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-
-    let app = build_app(secret, state).await;
-
-    info!("API server listening on {}", addr);
-    axum::serve(listener, app).await?;
+    let listener = listen::tcp(listen::address(addr)?)?;
+    info!("RESTful API listening at: {}", listener.local_addr()?);
+    axum::serve(listener, router(secret, state)).await?;
 
     Ok(())
 }
@@ -121,73 +178,67 @@ pub async fn start_unix_server(path: &std::path::Path, state: ApiState) -> Resul
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666));
     }
 
-    let app = build_app(None, state).await;
-
     info!("RESTful API unix listening at: {}", path.display());
-    axum::serve(listener, app).await?;
+    axum::serve(listener, router(None, state)).await?;
 
     Ok(())
 }
 
-/// Build the API router (shared by the TCP and unix-socket servers).
-async fn build_app(secret: Option<String>, state: ApiState) -> Router {
-    // mihomo compat: CORS matching chi cors.Options (server.go:80-88) —
-    // external-controller-cors.allow-origins restricts origins (default "*");
-    // allow_private_network required for Chrome Private Network Access
-    // (dashboard → router IP), default true (config.go:588-591).
-    let cors_cfg = state.app.config().external_controller_cors.clone();
-    let (allow_origins, allow_private) = cors_cfg.map_or((vec![], true), |c| {
-        (c.allow_origins, c.allow_private_network)
+/// Which pages may use the API: those of a dashboard that is served from
+/// somewhere else.
+///
+/// mihomo compat: hub/route/server.go Cors.Apply. Browsers do not take the
+/// wildcard of the headers to include `Authorization`.
+fn cors(config: &MiemieConfig) -> CorsLayer {
+    let settings = config.external_controller_cors.clone();
+    let (origins, allow_private) = settings.map_or((vec![], true), |cors| {
+        (cors.allow_origins, cors.allow_private_network)
     });
-    let cors = if allow_origins.is_empty() || allow_origins.iter().any(|o| o == "*") {
-        CorsLayer::new()
-            .allow_origin(Any)
-            .allow_methods(Any)
-            .allow_headers(Any)
-            .allow_private_network(allow_private)
-            .max_age(std::time::Duration::from_secs(300))
+    let origins: Vec<_> = origins.iter().map(|o| o.to_lowercase()).collect();
+    let allowed = if origins.is_empty() || origins.iter().any(|origin| origin == "*") {
+        AllowOrigin::any()
     } else {
-        let origins: Vec<axum::http::HeaderValue> = allow_origins
-            .iter()
-            .filter_map(|o| o.parse().ok())
-            .collect();
-        CorsLayer::new()
-            .allow_origin(origins)
-            .allow_methods(Any)
-            .allow_headers(Any)
-            .allow_private_network(allow_private)
-            .max_age(std::time::Duration::from_secs(300))
+        AllowOrigin::predicate(move |origin, _| {
+            let origin = origin.to_str().unwrap_or_default().to_lowercase();
+            origins.iter().any(|allowed| match allowed.split_once('*') {
+                Some((start, end)) => origin
+                    .strip_prefix(start)
+                    .is_some_and(|rest| rest.ends_with(end)),
+                None => origin == *allowed,
+            })
+        })
     };
+    CorsLayer::new()
+        .allow_origin(allowed)
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+        ])
+        .allow_headers([CONTENT_TYPE, AUTHORIZATION])
+        // Chrome wants this for a page on the internet that talks to a router.
+        .allow_private_network(allow_private)
+        .max_age(Duration::from_secs(300))
+}
 
-    // Auto-download UI if external-ui is configured but directory is empty/missing.
-    // Guarded so the TCP and unix servers (both call build_app concurrently)
-    // don't race two downloads into the same directory.
-    static UI_DOWNLOAD_STARTED: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
-    let config = state.app.config();
-    if let Some(ui_dir) = ui::resolve_ui_download_dir(&config)
-        .filter(|_| !UI_DOWNLOAD_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst))
-    {
-        let needs_download = !ui_dir.exists()
-            || ui_dir
-                .read_dir()
-                .map(|mut d| d.next().is_none())
-                .unwrap_or(true);
-
-        if needs_download {
-            let url = config.external_ui_url.as_deref();
-            info!("UI directory empty, downloading dashboard...");
-            match ui::download_ui(&ui_dir, url).await {
-                Ok(()) => info!("UI downloaded to {}", ui_dir.display()),
-                Err(e) => warn!(
-                    "Failed to download UI: {} (dashboard will be unavailable)",
-                    e
-                ),
-            }
-        }
+/// Finish what a request asks for even if the client does not wait for it: a
+/// reload or an update must not end half-way.
+///
+/// mihomo compat: Go's handlers run to their end.
+async fn run_to_the_end(request: Request, next: Next) -> Response {
+    match tokio::spawn(next.run(request)).await {
+        Ok(response) => response,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
+}
 
-    let mut app = Router::new()
+/// The API, for the TCP and the unix-socket server.
+fn router(secret: Option<String>, state: ApiState) -> Router {
+    let cors = cors(&state.app.config());
+
+    Router::new()
         // Root — mihomo returns {"hello": "mihomo"} at /
         .route("/", get(version::get_hello))
         .route("/version", get(version::get_version))
@@ -265,20 +316,137 @@ async fn build_app(secret: Option<String>, state: ApiState) -> Router {
         .route("/dns/fakeip/flush", post(dns_api::post_fakeip_flush))
         // Cache
         .route("/cache/fakeip/flush", post(dns_api::post_fakeip_flush))
-        .route("/cache/dns/flush", post(dns_api::post_dns_flush));
-
-    // Serve external UI as static files at /ui/
-    if let Some(ui_dir) = ui::resolve_ui_dir(&config) {
-        if ui_dir.exists() {
-            info!("Serving UI from {} at /ui/", ui_dir.display());
-            app = app.nest_service("/ui", ServeDir::new(&ui_dir));
-        }
-    }
-
-    app.layer(cors)
-        .layer(axum::middleware::from_fn_with_state(
+        .route("/cache/dns/flush", post(dns_api::post_dns_flush))
+        .merge(ui::router())
+        .layer(from_fn(run_to_the_end))
+        .layer(from_fn_with_state(
             secret.unwrap_or_default(),
             auth::auth_middleware,
         ))
+        // Outermost, so that a page gets to see any answer.
+        .layer(cors)
         .with_state(state)
+}
+
+#[cfg(test)]
+mod test_support {
+    use super::*;
+    use crate::conn::test_support::app_state_in;
+    use axum::body::{to_bytes, Body};
+    use tower::ServiceExt;
+
+    /// The API of a core with its home at `home`.
+    pub(super) async fn state(home: &std::path::Path, yaml: &str) -> ApiState {
+        let app = app_state_in(home, yaml).await;
+        ApiState {
+            conn_manager: Arc::new(ConnectionManager::new(app.clone())),
+            app,
+        }
+    }
+
+    pub(super) fn request(method: &str, uri: &str, body: &str) -> Request {
+        let request = Request::builder().method(method).uri(uri);
+        request.body(Body::from(body.to_string())).unwrap()
+    }
+
+    /// What the API without a secret answers.
+    pub(super) async fn ask(
+        state: &ApiState,
+        method: &str,
+        uri: &str,
+        body: &str,
+    ) -> (StatusCode, String) {
+        let api = router(None, state.clone());
+        let Ok(response) = api.oneshot(request(method, uri, body)).await;
+        let (status, body) = (response.status(), response.into_body());
+        let body = to_bytes(body, usize::MAX).await.unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{ask, request, state};
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tower::ServiceExt;
+
+    /// Regression: `*` does not stand for `Authorization`, so a dashboard on
+    /// another host could not send the secret, and without a header on the 401
+    /// not even tell that this was the matter.
+    ///
+    /// mihomo compat: hub/route/server.go Cors.Apply.
+    #[tokio::test]
+    async fn a_page_from_elsewhere_can_use_the_api() {
+        let home = tempfile::tempdir().unwrap();
+        for (yaml, origin, allowed) in [
+            ("{}", "https://board.example", Some("*")),
+            (
+                "external-controller-cors: {allow-origins: ['https://*.example']}",
+                "https://board.example",
+                Some("https://board.example"),
+            ),
+            (
+                "external-controller-cors: {allow-origins: ['https://*.example']}",
+                "https://example.org",
+                None,
+            ),
+        ] {
+            let api = router(Some("secret".into()), state(home.path(), yaml).await);
+            let ask = |method: &str| {
+                let mut request = request(method, "/configs", "");
+                for (name, value) in [
+                    ("origin", origin),
+                    ("access-control-request-method", "PATCH"),
+                    ("access-control-request-headers", "authorization"),
+                ] {
+                    request.headers_mut().insert(name, value.parse().unwrap());
+                }
+                let api = api.clone();
+                async move {
+                    let Ok(response) = api.oneshot(request).await;
+                    let header = |name: &str| {
+                        let value = response.headers().get(name)?;
+                        Some(value.to_str().unwrap().to_string())
+                    };
+                    let origin = header("access-control-allow-origin");
+                    let headers = header("access-control-allow-headers").unwrap_or_default();
+                    (response.status(), origin, headers)
+                }
+            };
+            let allowed = allowed.map(str::to_string);
+            let (status, origin, headers) = ask("OPTIONS").await;
+            assert_eq!((status, &origin), (StatusCode::OK, &allowed));
+            assert_eq!(headers, "content-type,authorization");
+            let (status, origin, _) = ask("GET").await;
+            assert_eq!((status, &origin), (StatusCode::UNAUTHORIZED, &allowed));
+        }
+    }
+
+    /// Regression: when OpenClash had waited its three seconds, or a page was
+    /// closed, an update or a reload ended half-way.
+    #[tokio::test]
+    async fn work_goes_on_without_the_client() {
+        let home = tempfile::tempdir().unwrap();
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let yaml = format!("rule-providers: {{names: {{type: http, url: 'http://{addr}/', path: names, behavior: domain}}}}");
+        let state = state(home.path(), &yaml).await;
+        let update = ask(&state, "PUT", "/providers/rules/names", "");
+        let gives_up = tokio::time::timeout(Duration::from_millis(100), update);
+        assert!(gives_up.await.is_err());
+
+        let (mut download, _) = server.accept().await.unwrap();
+        let _ = download.read(&mut [0; 1024]).await.unwrap();
+        let list = "HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\npayload: [+.cn]\n";
+        download.write_all(list.as_bytes()).await.unwrap();
+        let rules = state.app.rule_engine();
+        for _ in 0..500 {
+            if rules.provider_domain_match("names", "www.cn") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the update did not come to its end");
+    }
 }

@@ -1,52 +1,61 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
-/// Look up the process name and path that owns a given source socket.
-///
-/// Returns `(process_name, process_path)` on success.
+/// The process behind a connection; empty if it is not known.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct Process {
+    /// Who runs it.
+    pub uid: u32,
+    #[serde(rename = "process")]
+    pub name: String,
+    #[serde(rename = "processPath")]
+    pub path: String,
+}
+
+/// Look up the process that owns the socket `src` of a `network`, "tcp" or
+/// "udp".
 ///
 /// Strategy (Linux only):
-/// 1. Parse /proc/net/tcp (or tcp6) to find the socket inode matching (src_ip, src_port).
+/// 1. Parse /proc/net/{tcp,udp} (or tcp6, udp6) to find the inode of the socket
+///    and whose it is.
 /// 2. Scan /proc/*/fd/ symlinks to find which PID owns that inode.
 /// 3. Read /proc/{pid}/exe to get the process executable path.
-pub fn lookup_process(src_ip: &IpAddr, src_port: u16) -> Option<(String, String)> {
+pub fn lookup_process(network: &str, src: SocketAddr) -> Option<Process> {
     #[cfg(target_os = "linux")]
     {
-        lookup_process_linux(src_ip, src_port)
+        lookup_process_linux(network, src)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (src_ip, src_port);
+        let _ = (network, src);
         None
     }
 }
 
 #[cfg(target_os = "linux")]
-fn lookup_process_linux(src_ip: &IpAddr, src_port: u16) -> Option<(String, String)> {
-    let inode = find_socket_inode(src_ip, src_port)?;
+fn lookup_process_linux(network: &str, src: SocketAddr) -> Option<Process> {
+    let (uid, inode) = find_socket(network, src)?;
     let pid = find_pid_by_inode(inode)?;
-    let exe_path = read_process_exe(pid)?;
-    let process_name = Path::new(&exe_path)
+    let path = read_process_exe(pid)?;
+    let name = Path::new(&path)
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| exe_path.clone());
+        .unwrap_or_else(|| path.clone());
 
-    Some((process_name, exe_path))
+    Some(Process { uid, name, path })
 }
 
 #[cfg(target_os = "linux")]
-fn find_socket_inode(src_ip: &IpAddr, src_port: u16) -> Option<u64> {
-    let proc_path = match src_ip {
-        IpAddr::V4(_) => "/proc/net/tcp",
-        IpAddr::V6(_) => "/proc/net/tcp6",
-    };
-
-    let content = std::fs::read_to_string(proc_path).ok()?;
-    let target_hex_port = format!("{src_port:04X}");
-    let target_hex_ip = ip_to_proc_hex(src_ip);
+fn find_socket(network: &str, src: SocketAddr) -> Option<(u32, u64)> {
+    let family = if src.is_ipv4() { "" } else { "6" };
+    let content = std::fs::read_to_string(format!("/proc/net/{network}{family}")).ok()?;
+    let target_hex_port = format!("{:04X}", src.port());
+    let target_hex_ip = ip_to_proc_hex(&src.ip());
+    // A UDP socket usually sends from no address in particular.
+    let is_any = |hex_ip: &str| network == "udp" && hex_ip.bytes().all(|digit| digit == b'0');
 
     for line in content.lines().skip(1) {
-        // Each line: sl local_address rem_address st tx_queue:rx_queue ... inode ...
+        // Each line: sl local_address rem_address st tx_queue:rx_queue ... uid timeout inode ...
         let fields: Vec<&str> = line.split_whitespace().collect();
         if fields.len() < 10 {
             continue;
@@ -54,11 +63,10 @@ fn find_socket_inode(src_ip: &IpAddr, src_port: u16) -> Option<u64> {
 
         let local_addr = fields[1]; // e.g. "0100007F:1F90"
         if let Some((hex_ip, hex_port)) = local_addr.split_once(':') {
-            if hex_port == target_hex_port && hex_ip == target_hex_ip {
-                // Field 9 is the inode
-                if let Ok(inode) = fields[9].parse::<u64>() {
+            if hex_port == target_hex_port && (hex_ip == target_hex_ip || is_any(hex_ip)) {
+                if let (Ok(uid), Ok(inode)) = (fields[7].parse(), fields[9].parse()) {
                     if inode != 0 {
-                        return Some(inode);
+                        return Some((uid, inode));
                     }
                 }
             }
@@ -143,5 +151,30 @@ fn read_process_exe(pid: u32) -> Option<String> {
             Some(path_str)
         }
         Err(_) => None,
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::net::{TcpListener, TcpStream, UdpSocket};
+
+    #[test]
+    fn finds_the_owner_of_a_socket() {
+        let path = std::env::current_exe().unwrap();
+        let this = Some(Process {
+            uid: unsafe { libc::getuid() },
+            name: path.file_name().unwrap().to_string_lossy().into_owned(),
+            path: path.to_string_lossy().into_owned(),
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        assert_eq!(lookup_process("tcp", stream.local_addr().unwrap()), this);
+
+        // Bound to no address in particular, seen with the one it sends from.
+        let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+        let src = SocketAddr::from(([127, 0, 0, 1], socket.local_addr().unwrap().port()));
+        assert_eq!(lookup_process("udp", src), this);
     }
 }

@@ -3,6 +3,7 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use uuid::Uuid;
 
 use crate::common::addr::{encode_vmess, Address};
 
@@ -12,19 +13,17 @@ const VLESS_VERSION: u8 = 0x00;
 /// VLESS command types.
 pub const CMD_TCP: u8 = 0x01;
 pub const CMD_UDP: u8 = 0x02;
+pub const CMD_MUX: u8 = 0x03;
 
-/// Parse a UUID string "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" into 16 raw bytes.
-pub fn parse_uuid(s: &str) -> Result<[u8; 16], &'static str> {
-    let hex: String = s.chars().filter(|c| *c != '-').collect();
-    if hex.len() != 32 {
-        return Err("invalid UUID length");
-    }
-    let mut bytes = [0u8; 16];
-    for i in 0..16 {
-        bytes[i] =
-            u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).map_err(|_| "invalid hex in UUID")?;
-    }
-    Ok(bytes)
+/// The bytes a user is known by, for `uuid` in the config: a UUID, or any other
+/// text, which stands for one as well.
+///
+/// mihomo compat: common/utils/uuid.go UUIDMap.
+pub fn user_id(uuid: &str) -> [u8; 16] {
+    let name = || Uuid::new_v5(&Uuid::nil(), uuid.as_bytes());
+    Uuid::parse_str(uuid)
+        .unwrap_or_else(|_| name())
+        .into_bytes()
 }
 
 /// Encode a VLESS request header with an optional flow addon.
@@ -34,6 +33,8 @@ pub fn parse_uuid(s: &str) -> Result<[u8; 16], &'static str> {
 /// [version: 1]  [uuid: 16]  [addon_len: 1]  [addons: variable]
 /// [command: 1]  [address: variable]
 /// ```
+///
+/// A mux stream has no address: `addr` is `None`.
 ///
 /// When `flow` is `Some("xtls-rprx-vision")`, the addon is encoded as a
 /// minimal protobuf message:
@@ -48,10 +49,10 @@ pub fn parse_uuid(s: &str) -> Result<[u8; 16], &'static str> {
 pub fn encode_request_with_flow(
     uuid: &[u8; 16],
     cmd: u8,
-    addr: &Address,
+    addr: Option<&Address>,
     flow: Option<&str>,
 ) -> Vec<u8> {
-    let addr_bytes = encode_vmess(addr);
+    let addr_bytes = addr.map(encode_vmess).unwrap_or_default();
 
     // Build the addon bytes (protobuf-encoded flow string).
     let addon_bytes: Vec<u8> = match flow {
@@ -271,32 +272,30 @@ mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
+    /// Regression: a config with a name instead of a UUID did not load, and
+    /// one of 32 bytes in other characters ended the program.
+    ///
+    /// mihomo compat: common/utils/uuid_test.go.
     #[test]
-    fn parse_uuid_valid() {
-        let uuid = parse_uuid("12345678-1234-1234-1234-123456789abc").unwrap();
-        assert_eq!(
-            uuid,
-            [
-                0x12, 0x34, 0x56, 0x78, 0x12, 0x34, 0x12, 0x34, 0x12, 0x34, 0x12, 0x34, 0x56, 0x78,
-                0x9a, 0xbc
-            ]
-        );
-    }
-
-    #[test]
-    fn parse_uuid_all_zeros() {
-        let uuid = parse_uuid("00000000-0000-0000-0000-000000000000").unwrap();
-        assert_eq!(uuid, [0u8; 16]);
-    }
-
-    #[test]
-    fn parse_uuid_invalid_length() {
-        assert!(parse_uuid("1234").is_err());
-    }
-
-    #[test]
-    fn parse_uuid_invalid_hex() {
-        assert!(parse_uuid("GGGGGGGG-GGGG-GGGG-GGGG-GGGGGGGGGGGG").is_err());
+    fn a_name_stands_for_a_uuid() {
+        for (name, uuid) in [
+            (
+                "82410302-039e-41b6-98b0-d964084b4170",
+                "82410302039e41b698b0d964084b4170",
+            ),
+            (
+                "82410302039e41b698b0d964084b4170",
+                "82410302039e41b698b0d964084b4170",
+            ),
+            ("123456", "f859842592f25508a0714fc67f9040ac"),
+            ("a9dk23bz0", "c91481b6fc0f5d9eb1665ddf07b9c3c5"),
+            ("中文123", "145c544c222959e58dbb3f33b7610d26"),
+        ] {
+            assert_eq!(hex::encode(user_id(name)), uuid);
+        }
+        let wide = "a中文中文中文中文中文b";
+        assert_eq!(wide.len(), 32);
+        user_id(wide);
     }
 
     #[test]
@@ -332,9 +331,9 @@ mod tests {
 
     #[test]
     fn encode_request_header() {
-        let uuid = parse_uuid("11111111-2222-3333-4444-555555555555").unwrap();
+        let uuid = user_id("11111111-2222-3333-4444-555555555555");
         let addr = Address::Domain("example.com".to_string(), 443);
-        let header = encode_request_with_flow(&uuid, CMD_TCP, &addr, None);
+        let header = encode_request_with_flow(&uuid, CMD_TCP, Some(&addr), None);
 
         // Version
         assert_eq!(header[0], VLESS_VERSION);
@@ -353,10 +352,10 @@ mod tests {
 
     #[test]
     fn encode_request_with_vision_flow() {
-        let uuid = parse_uuid("11111111-2222-3333-4444-555555555555").unwrap();
+        let uuid = user_id("11111111-2222-3333-4444-555555555555");
         let addr = Address::Domain("example.com".to_string(), 443);
         let flow = "xtls-rprx-vision";
-        let header = encode_request_with_flow(&uuid, CMD_TCP, &addr, Some(flow));
+        let header = encode_request_with_flow(&uuid, CMD_TCP, Some(&addr), Some(flow));
 
         // Version
         assert_eq!(header[0], VLESS_VERSION);
@@ -379,11 +378,11 @@ mod tests {
 
     #[test]
     fn encode_request_no_flow_matches_empty_flow() {
-        let uuid = parse_uuid("11111111-2222-3333-4444-555555555555").unwrap();
+        let uuid = user_id("11111111-2222-3333-4444-555555555555");
         let addr = Address::Domain("example.com".to_string(), 443);
 
-        let h1 = encode_request_with_flow(&uuid, CMD_TCP, &addr, None);
-        let h2 = encode_request_with_flow(&uuid, CMD_TCP, &addr, Some(""));
+        let h1 = encode_request_with_flow(&uuid, CMD_TCP, Some(&addr), None);
+        let h2 = encode_request_with_flow(&uuid, CMD_TCP, Some(&addr), Some(""));
 
         assert_eq!(h1, h2);
     }

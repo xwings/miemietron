@@ -1,5 +1,6 @@
-use super::FlexNumVisitor;
-use serde::{Deserialize, Deserializer, Serialize};
+use super::{yaml, FlexNumVisitor};
+use anyhow::Context;
+use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 
 /// Deserialize a value that might be either a number or a quoted string.
@@ -9,6 +10,18 @@ where
     D: Deserializer<'de>,
 {
     deserializer.deserialize_any(FlexNumVisitor::<u64>::new())
+}
+
+/// The seconds between two updates of a list; a negative number is for none.
+///
+/// mihomo compat: component/resource/fetcher.go, which asks for `interval > 0`.
+/// Checks of nodes have no such number: there it stops mihomo.
+pub(super) fn deserialize_update_interval<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let seconds = deserializer.deserialize_any(FlexNumVisitor::<i64>::new())?;
+    Ok(seconds.map(|seconds| seconds.try_into().unwrap_or(0)))
 }
 
 fn deserialize_flexible_u32<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
@@ -182,24 +195,23 @@ pub struct ProxyConfig {
     pub interface_name: Option<String>,
     #[serde(default)]
     pub routing_mark: Option<u32>,
-    /// Set by global tcp-concurrent config (not per-proxy in YAML).
-    #[serde(default)]
-    pub tcp_concurrent: Option<bool>,
     #[serde(default)]
     pub ip_version: Option<String>,
     #[serde(default)]
     pub dialer_proxy: Option<String>,
-    /// mihomo compat: global keepalive settings injected by ProxyManager.
-    #[serde(default)]
-    pub keep_alive_idle: Option<u64>,
-    #[serde(default)]
-    pub keep_alive_interval: Option<u64>,
-    #[serde(default)]
-    pub disable_keep_alive: Option<bool>,
 
     // Catch-all
     #[serde(flatten)]
     pub extra: HashMap<String, serde_yaml::Value>,
+}
+
+impl ProxyConfig {
+    /// An option that has no field of its own, read the way the others are.
+    pub fn option<T: DeserializeOwned>(&self, name: &str) -> anyhow::Result<Option<T>> {
+        let value = self.extra.get(name).cloned();
+        let option = value.map(yaml::decode).transpose();
+        option.with_context(|| format!("'{name}'"))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -393,8 +405,14 @@ pub struct ProxyGroupConfig {
     #[serde(default)]
     pub expected_status: Option<String>,
 
+    /// What a select group uses until something else is chosen.
+    #[serde(default)]
+    pub default_selected: Option<String>,
+
     #[serde(default)]
     pub strategy: Option<String>,
+    #[serde(default)]
+    pub hash_key: Option<String>,
 
     #[serde(default)]
     pub filter: Option<String>,
@@ -416,10 +434,32 @@ pub struct ProxyGroupConfig {
     pub include_all_proxies: Option<bool>,
     #[serde(default)]
     pub include_all_providers: Option<bool>,
+    #[serde(default)]
+    pub empty_fallback: Option<String>,
 
     // Catch-all
     #[serde(flatten)]
     pub extra: HashMap<String, serde_yaml::Value>,
+}
+
+impl ProxyGroupConfig {
+    pub fn includes_all_proxies(&self) -> bool {
+        self.include_all == Some(true) || self.include_all_proxies == Some(true)
+    }
+
+    pub fn includes_all_providers(&self) -> bool {
+        self.include_all == Some(true) || self.include_all_providers == Some(true)
+    }
+
+    pub fn uses_provider(&self, provider: &str) -> bool {
+        self.includes_all_providers() || self.use_providers.iter().any(|name| name == provider)
+    }
+
+    /// What to dial through while there is nothing in the group.
+    pub fn empty_fallback(&self) -> Option<&str> {
+        let name = self.empty_fallback.as_deref();
+        name.filter(|name| !name.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -432,8 +472,22 @@ pub struct ProxyProviderConfig {
     pub url: Option<String>,
     #[serde(default)]
     pub path: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_flexible_u64")]
+    #[serde(default, deserialize_with = "deserialize_update_interval")]
     pub interval: Option<u64>,
+
+    /// The outbound to download through, whatever the rules say.
+    #[serde(default)]
+    pub proxy: Option<String>,
+    /// Extra request headers for the download.
+    #[serde(default)]
+    pub header: HashMap<String, Vec<String>>,
+    /// The most bytes to download; 0 for any number.
+    #[serde(default)]
+    pub size_limit: usize,
+
+    /// The proxies of an `inline` provider.
+    #[serde(default)]
+    pub payload: Vec<serde_yaml::Value>,
 
     #[serde(default)]
     pub health_check: Option<HealthCheckConfig>,
@@ -464,6 +518,36 @@ pub struct HealthCheckConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression: `username: 123456` was not a string and thus ignored, like
+    /// every number and quoted number among the options without a field.
+    #[test]
+    fn options_without_a_field_are_converted_as_well() {
+        let node = "{name: n, type: http, username: 123456, headers: {X-Id: 7}, version: '3'}";
+        let node: ProxyConfig = yaml::parse(node).unwrap();
+        let username: Option<String> = node.option("username").unwrap();
+        assert_eq!(username.as_deref(), Some("123456"));
+        let headers: HashMap<String, String> = node.option("headers").unwrap().unwrap();
+        assert_eq!(headers["X-Id"], "7");
+        assert_eq!(node.option::<u8>("version").unwrap(), Some(3));
+        assert_eq!(node.option::<u8>("reuse").unwrap(), None);
+        let error = node.option::<u8>("headers").unwrap_err();
+        assert!(format!("{error:#}").contains("'headers'"));
+    }
+
+    /// Regression: `interval: -1`, which stands for "never" in many configs,
+    /// kept the core from starting.
+    #[test]
+    fn lists_with_a_negative_interval_are_never_updated() {
+        let text = "{type: http, url: 'http://a.example/x', interval: -1}";
+        let nodes: ProxyProviderConfig = yaml::parse(text).unwrap();
+        assert_eq!(nodes.interval, Some(0));
+        let rules: crate::config::RuleProviderConfig = yaml::parse(text).unwrap();
+        assert_eq!(rules.interval, Some(0));
+        // mihomo does not start with such an interval between checks.
+        let group = "{name: g, type: url-test, proxies: [DIRECT], interval: -1}";
+        assert!(yaml::parse::<ProxyGroupConfig>(group).is_err());
+    }
 
     #[test]
     fn parse_ss_proxy_config() {

@@ -10,85 +10,114 @@ Read when: changing src/proxy/, outbound traits/registry/provider membership or 
 ## Responsibility and Status
 
 Owns outbound stream/datagram protocols, proxy/provider registry and action
-resolution. Status: `in progress` toward full parity; implemented for the listed protocols, with capability gaps
-below; transport success alone does not prove application protocol parity.
+resolution. Status: `in progress` toward full parity; implemented for the types below, all but ssr
+checked against a running mihomo as the server; what mihomo has beyond that is listed at the end.
 
 ## Code Map
 
 | Path / symbol | Role |
 | --- | --- |
-| `src/proxy/mod.rs` / `OutboundHandler`, `OutboundPacketConn` | Stream/datagram contracts |
-| `src/proxy/mod.rs` / `ProxyManager` | Constructors, providers/groups, registry and action resolution |
-| `src/proxy/{direct,http,socks5,snell}.rs` | Built-ins and simple outbound protocols |
-| `src/proxy/{shadowsocks,ssr,vmess,vless,trojan}/` | Protocol framing and crypto |
-| `src/proxy/anytls/` | Pooled sessions, frame streams and padding |
+| `src/proxy/mod.rs` / `OutboundHandler`, `OutboundPacketConn`, `Handshake` | Stream/datagram contracts |
+| `src/proxy/mod.rs` / `ProxyManager`, `ResolvedPath` | Constructors, groups, name → outbound with the groups on the way |
+| `src/proxy/names.rs`, `provider.rs` | What a name may stand for; lists kept outside the config |
+| `src/proxy/carrier.rs` / `Carrier` | The way to the server of VMess, VLESS and Trojan |
+| `src/proxy/datagrams.rs`, `uot.rs` | Datagrams over a stream: XUDP, packetaddr, UDP-over-TCP |
+| `src/proxy/{direct,reject,loopback}.rs` | Built-ins; connections of the core to itself |
+| `src/proxy/{http,socks5,snell}.rs`, `src/proxy/{shadowsocks,ssr,vmess,vless,trojan,anytls}/` | Protocol framing and crypto |
 
 ## Local Conventions
 
-Root conventions suffice; tests live beside their owning implementation.
+Root conventions suffice; tests live beside their owning implementation. VMess
+is tested on recordings of a mihomo server in `vmess/testdata/`.
 
 ## Contracts and Invariants
 
-Supported config types are direct/reject, ss/ssr/socks5/http/vmess/vless/trojan/
-snell/anytls. Unsupported types (including hysteria/2, tuic, wireguard, ssh, dns,
-mieru, sudoku, masque, trusttunnel and smux) fail as `unsupport proxy type: <T>`.
-Missing actions/members must error rather than silently substitute DIRECT.
+Types are direct, reject, ss, ssr, socks5, http, vmess, vless, trojan, snell and
+anytls. Built in are DIRECT, COMPATIBLE, REJECT, REJECT-DROP, PASS, PASS-RULE.
+What is missing here must never go DIRECT without a word:
 
-`ProxyManager` builds configured outbounds, loads providers, expands groups and
-adds GLOBAL. Per-proxy constructor errors fail loading; provider fetch failure
-warns with empty membership, but invalid provider proxy config is a hard error.
-Group expansion keeps explicitly listed names first/unfiltered, applies include
-filters to provider/include-all candidates, then exclusion filters/types to all.
-Adapter type names (e.g. `Shadowsocks`) differ from YAML `type:` labels.
+- An unsupported type (`UNSUPPORTED_TYPES`) in `proxies:` fails the load as
+  `unsupport proxy type: <T>`; so does an unsupported cipher, plugin, obfs,
+  version of snell or variant of XHTTP. A provider leaves such nodes out with a
+  warning; any other error in its list keeps the old one.
+- A node of VMess, VLESS, Trojan or AnyTLS that asks for a security layer, flow
+  or network there is none of here stays in the list, warns at load and refuses
+  every dial (`carrier::unusable`).
+- The errors are `Unsupported`: whoever gets one knows that trying again is of
+  no use.
 
-VMess/VLESS/Trojan share `wrap_transport`; protocol adapters retain ALPN choices:
-VMess/VLESS force http/1.1 on WS, Trojan only defaults when its ALPN is empty.
-`tls: false` must not implicitly add TLS. VLESS address order is port before
-address type; Trojan/SS/SOCKS use canonical SOCKS encoding from common.
+Names are checked as in mihomo (`names::check`): duplicates, loops of groups and
+unknown members fail the load. A provider never replaces a name of the config,
+and its node named like a group is left out. `ProxyManager` is rebuilt when the
+list of a provider changes (`renewed`); choices are carried over. A group left
+empty dials through its `empty-fallback`, else fails, where mihomo goes DIRECT.
 
-VLESS datagrams use fixed-destination command 2 with two-byte BE lengths,
-independent read/write halves and cancellation-safe partial reads. Disabled UDP
-fails before dialing. Nonempty flow rejects UDP pending XUDP. TCP currently
-encodes a flow addon without implementing Vision framing (`vless/mod.rs`,
-`vless/header.rs`); do not equate an addon string with Vision support.
+`ResolvedPath` keeps the groups on the way: chains for the API, `touch` and the
+result of the dial for each. `takes_datagrams` is mihomo's `SupportUDP`; `udp`
+is off unless the node says so. PASS and PASS-RULE leave a connection to the
+next rule ([rules](rules.md)); dialed as such they refuse, like REJECT.
+REJECT-DROP holds the client for 60 s.
 
-Anytls pools TLS sessions, opens framed streams and sweeps idle sessions.
-Frames are `[command:1][stream-id:4][length:2][payload]` BE; padding uses the
-configured factory. Preserve pooling/lifecycle when changing per-stream I/O.
+A handler that owes its server a request header says so with `handshake`; an
+empty `poll_write` sends it. The server must hear of the destination without
+waiting for the client, or protocols where the server speaks first hang.
+
+`Carrier` reads the options the three protocols share. Differences are
+upstream's: VMess/VLESS force http/1.1 on WebSocket, Trojan only without `alpn`;
+VMess/VLESS name the server's address as WebSocket `Host`, not `servername`;
+gRPC and H2 always offer h2; `tls: false` adds no security. `fingerprint` pins a
+certificate, `client-fingerprint` names a browser.
+
+One datagram connection serves all destinations of a client socket. VLESS uses
+XUDP unless told `packetaddr`; VMess sends everything to the first destination
+unless told either; AnyTLS uses UDP-over-TCP v2, Shadowsocks too if asked. A
+reply comes with its sender's address. `StreamPacketConn` keeps what it has read
+when a receive is cancelled. DIRECT has one socket for both address families.
+
+DIRECT refuses a connection whose client is a socket of its own (`loopback`):
+one to a redirect port itself would lead back in without end.
+
+AnyTLS pools TLS sessions and sweeps idle ones. Frames are
+`[command:1][stream-id:4][length:2][payload]` BE; padding follows the server's
+scheme.
 
 ## Dependencies and Boundaries
 
 Read [transport](transport.md) for security/wrapper composition, [DNS](dns.md)
 for proxy-server bootstrap, [groups](proxy-groups.md) for selection/history and
 [conn](conn.md) for route/dial callers. Address wire encoders belong to
-[common](common.md). Read [XHTTP contract](../topics/xhttp.md) when changing
-XHTTP option normalization, framing, effective mode or unsupported settings.
+[common](common.md), files of providers to [runtime](runtime.md). Read
+[XHTTP contract](../topics/xhttp.md) when changing XHTTP options or framing.
 
 ## Change Guide
 
 | Change trigger | Inspect / extend | Required docs / checks |
 | --- | --- | --- |
-| Protocol framing | Owning protocol header/stream/packet tests | `cargo test proxy::`; common encoding tests |
-| Registry/provider/filter | `ProxyManager` construction and member expansion | `cargo test group_members`; groups/API if changed |
-| TLS/Reality/XHTTP | Adapter spec builder and shared transport | Transport tests, live handshake/dial evidence |
-| Anytls lifecycle | `anytls/session.rs`, frames/padding/pool | `cargo test anytls` |
+| Protocol framing | Owning header/stream/packet tests | `cargo test proxy::`; a real server for streams, one-way ends and datagrams to several destinations |
+| Options of nodes | `Carrier`, constructor, `ProxyConfig::option` | `cargo test carrier`; the same config with `mihomo -t` |
+| Registry/provider/filter | `assemble`, `group_members`, `names::check` | `cargo test group_members`, `cargo test provider` |
+| AnyTLS lifecycle | `anytls/session.rs`, frames/padding/pool | `cargo test anytls` |
 
 ## Verification
 
-`cargo test proxy::` at root covers outbound tests. `cargo test group_members`
-pins inclusion/exclusion order and scope. `cargo test anytls` covers framing,
-padding and session/pool behavior. VLESS packet tests verify framing, versions,
-local TCP, cancellation and truncation. Root real-config smoke checks confirm
-actual selected outbound and protocol traffic; offline framing cannot prove a
-remote provider accepts it.
+`cargo test proxy::` at root covers framing, options, names and providers;
+`cargo test group_members` pins inclusion/exclusion order and scope. Tests with
+our own server prove less than one connection to a real mihomo listener: run
+every changed protocol against one, with large transfers in both directions.
+Root real-config smoke checks confirm the outbound actually chosen.
 
 ## Known Gaps
 
-Anytls UDP is explicitly unsupported. VLESS XUDP/packet-addr and Vision
-framing are not implemented, despite parsed fields/flow addons. User-defined
-direct does not consume every BasicOption. Reality option validation occurs at
-first dial, after TCP, rather than upstream load time. Per-protocol parsed but
-unused options require source inspection before claiming parity. Adapter load
-errors lose their cause: `src/proxy/mod.rs` reports `proxy {idx}: {e}` with only
-anyhow's outermost context. An invalid XHTTP option therefore surfaces as
-`VLESS XHTTP: invalid configuration`, not mihomo's specific error.
+Not implemented, refused as said above: Vision (`flow: xtls-rprx-vision`) and
+`encryption` of VLESS; ECH, ShadowTLS, RestLS, JLS, client certificates;
+`network: http` and mKCP; XHTTP over other versions than HTTP/2 and
+`download-settings`; Trojan `ss-opts`; ss ciphers of `UNIMPLEMENTED_METHODS` and
+plugins gost-plugin, kcptun, v2ray-plugin with mux; ssr obfs but `plain` and
+protocols but `origin`; snell versions 2, 4, 5; VMess aes-128-cfb.
+
+Not in effect: `dialer-proxy` (warned, the server is dialed directly),
+`ip-version`, UDP of ssr (warned, dropped), `alterId` above 0 (warned, AEAD),
+stream reuse options of gRPC, H2 and XHTTP (one connection per stream), provider
+`override` and all of its `health-check` but the URL, client certificates of
+http/socks5.
+Shadowsocks AEAD and Snell take about twice mihomo's time for bulk data.

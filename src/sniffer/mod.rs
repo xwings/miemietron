@@ -1,87 +1,82 @@
 // Protocol sniffers for HTTP, TLS, and QUIC.
 
 mod http;
+mod policy;
 pub mod quic;
 
-use dashmap::DashMap;
-use std::sync::atomic::{AtomicU8, Ordering};
+#[cfg(test)]
+pub(crate) use policy::test_support;
+pub use policy::{Policy, Protocol};
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-/// mihomo compat: LRU-like skip list for destinations that repeatedly fail sniffing.
-/// Matches mihomo's `skipList` in `component/sniffer/dispatcher.go`.
-///
-/// mihomo uses `lru.New(WithSize(128), WithAge(600))` — an LRU cache with max 128
-/// entries and 600-second TTL. It stores a uint8 counter per destination, and only
-/// skips sniffing when the counter exceeds 5 (i.e., after 6 consecutive failures).
-/// On successful sniff, the entry is deleted.
-///
-/// We approximate this with a DashMap + TTL check (no strict size cap, but the TTL
-/// ensures stale entries expire). The counter behavior matches mihomo exactly.
+use parking_lot::Mutex;
+
+/// How long a destination is remembered after its latest failure.
 const SNIFF_SKIP_TTL: Duration = Duration::from_secs(600);
 
-/// Maximum failure count before sniffing is skipped.
-/// mihomo: `if count, ok := sd.skipList.Get(dst); ok && count > 5`
+/// Failures in a row that are tolerated before sniffing is skipped.
 const SNIFF_SKIP_THRESHOLD: u8 = 5;
 
+/// Destinations to remember.
+const SNIFF_SKIP_SIZE: usize = 128;
+
+/// The destinations that sniffing has repeatedly failed for. It is skipped
+/// for them, because each attempt holds the connection up.
+///
+/// mihomo compat: `skipList` in component/sniffer/dispatcher.go, an
+/// `lru.New(WithSize(128), WithAge(600))`.
+#[derive(Default)]
 pub struct SniffCache {
-    /// Destinations that failed sniffing — skip for SNIFF_SKIP_TTL seconds.
-    /// Uses SocketAddr key to avoid format!() allocation per connection.
-    skip_list: DashMap<std::net::SocketAddr, (AtomicU8, Instant)>,
+    skip_list: Mutex<HashMap<SocketAddr, Failures>>,
 }
 
-impl Default for SniffCache {
-    fn default() -> Self {
-        Self::new()
-    }
+struct Failures {
+    count: u8,
+    latest: Instant,
+    used: Instant,
 }
 
 impl SniffCache {
     pub fn new() -> Self {
-        Self {
-            skip_list: DashMap::new(),
-        }
+        Self::default()
     }
 
-    /// Check if a destination should skip sniffing.
-    /// mihomo compat: returns true only if count > 5 AND entry is within TTL.
-    pub fn should_skip(&self, dst: std::net::SocketAddr) -> bool {
-        if let Some(entry) = self.skip_list.get(&dst) {
-            let (count, recorded) = entry.value();
-            if recorded.elapsed() >= SNIFF_SKIP_TTL {
-                drop(entry);
-                self.skip_list.remove(&dst);
-                return false;
-            }
-            return count.load(Ordering::Relaxed) > SNIFF_SKIP_THRESHOLD;
-        }
-        false
+    /// Whether not to sniff a connection to `dst`.
+    pub fn should_skip(&self, dst: SocketAddr) -> bool {
+        let mut skip_list = self.skip_list.lock();
+        let Some(failures) = skip_list.get_mut(&dst) else {
+            return false;
+        };
+        failures.used = Instant::now();
+        failures.count > SNIFF_SKIP_THRESHOLD && failures.latest.elapsed() < SNIFF_SKIP_TTL
     }
 
-    /// Record a failed sniff attempt.
-    /// mihomo compat: increments counter up to 6, matching `cacheSniffFailed`.
-    pub fn record_failure(&self, dst: std::net::SocketAddr) {
-        // entry() holds the shard write lock, so the reset/increment is atomic
-        // (no load+store or get-then-insert races).
-        let mut entry = self
-            .skip_list
-            .entry(dst)
-            .or_insert_with(|| (AtomicU8::new(0), Instant::now()));
-        let (count, recorded) = entry.value_mut();
-        if recorded.elapsed() >= SNIFF_SKIP_TTL {
-            *count.get_mut() = 1;
-            *recorded = Instant::now();
-        } else {
-            let count = count.get_mut();
-            if *count <= SNIFF_SKIP_THRESHOLD {
-                *count += 1;
+    pub fn record_failure(&self, dst: SocketAddr) {
+        let now = Instant::now();
+        let mut skip_list = self.skip_list.lock();
+        if skip_list.len() >= SNIFF_SKIP_SIZE && !skip_list.contains_key(&dst) {
+            let oldest = skip_list.iter().min_by_key(|(_, failures)| failures.used);
+            if let Some(oldest) = oldest.map(|(dst, _)| *dst) {
+                skip_list.remove(&oldest);
             }
         }
+        let failures = skip_list.entry(dst).or_insert(Failures {
+            count: 0,
+            latest: now,
+            used: now,
+        });
+        if now - failures.latest >= SNIFF_SKIP_TTL {
+            failures.count = 0;
+        }
+        failures.count = failures.count.saturating_add(1);
+        (failures.latest, failures.used) = (now, now);
     }
 
-    /// Remove a destination from the skip list (called on successful sniff).
-    /// mihomo compat: `sd.skipList.Delete(dst)` after successful sniffing.
-    pub fn record_success(&self, dst: std::net::SocketAddr) {
-        self.skip_list.remove(&dst);
+    pub fn record_success(&self, dst: SocketAddr) {
+        self.skip_list.lock().remove(&dst);
     }
 }
 
@@ -701,14 +696,33 @@ mod tests {
 
     #[test]
     fn sniff_cache_ttl_expiry() {
-        // We can't easily test the 600s TTL in a unit test without sleeping,
-        // but we can verify that the internal structure is correct by checking
-        // that a newly inserted entry is not expired.
         let cache = SniffCache::new();
         for _ in 0..6 {
             cache.record_failure(addr1());
         }
-        // Entry was just created, should still be valid
+        let age_by = |time| {
+            let mut skip_list = cache.skip_list.lock();
+            skip_list.get_mut(&addr1()).unwrap().latest -= time;
+        };
+        age_by(SNIFF_SKIP_TTL / 2);
         assert!(cache.should_skip(addr1()));
+        age_by(SNIFF_SKIP_TTL / 2);
+        assert!(!cache.should_skip(addr1()));
+        cache.record_failure(addr1());
+        assert!(!cache.should_skip(addr1()), "it starts over");
+    }
+
+    /// Regression: every destination that failed once was kept for good.
+    #[test]
+    fn sniff_cache_remembers_only_the_destinations_in_use() {
+        let cache = SniffCache::new();
+        for _ in 0..6 {
+            cache.record_failure(addr1());
+        }
+        for port in 1..=1000 {
+            assert!(cache.should_skip(addr1()));
+            cache.record_failure(SocketAddr::from(([9, 9, 9, 9], port)));
+        }
+        assert_eq!(cache.skip_list.lock().len(), SNIFF_SKIP_SIZE);
     }
 }

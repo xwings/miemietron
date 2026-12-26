@@ -12,11 +12,6 @@ pub async fn auth_middleware(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    // Always allow CORS preflight requests (OPTIONS) — the CORS layer handles them
-    if request.method() == axum::http::Method::OPTIONS {
-        return next.run(request).await;
-    }
-
     // Skip auth for UI static files (mihomo compat)
     if request.uri().path().starts_with("/ui") {
         return next.run(request).await;

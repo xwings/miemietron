@@ -1,6 +1,6 @@
 [package]
 name = "miemietron"
-version = "0.2.22"
+version = "0.2.23-dev"
 edition = "2021"
 description = "High-performance proxy kernel for low-powered routers"
 license = "MIT"
@@ -15,7 +15,7 @@ vmess = []
 [dependencies]
 # Async runtime
 tokio = { version = "1", features = ["full"] }
-tokio-util = "0.7"   # sync::PollSender for the smoltcp stack's async streams
+tokio-util = { version = "0.7", features = ["io"] }
 
 # TLS & Crypto
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
@@ -38,6 +38,8 @@ chacha20 = "0.9"
 aes = "0.8"
 cipher = "0.4"
 blake3 = "1"
+# The masks of VMess; ml-kem brings the same crate.
+shake = "0.1"
 argon2 = "0.5"
 rand = "0.8"
 digest = "0.10"
@@ -53,9 +55,11 @@ flate2 = "1"
 axum = { version = "0.8", features = ["ws"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "fs"] }
+# Dashboards come as either of these.
 zip = { version = "2", default-features = false, features = ["deflate"] }
+tar = { version = "0.4", default-features = false }
 hyper = { version = "1", features = ["full"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
 
 # HTTP/2 & gRPC transport
 h2 = "0.4.21"
@@ -67,9 +71,6 @@ loona-hpack = "0.4.3"
 tokio-tungstenite = "0.26"
 futures-util = "0.3"
 
-# HTTP client (DoH, providers, health checks)
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
-
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -80,16 +81,18 @@ dashmap = "6"
 
 # Pattern matching (rule engine)
 regex = "1"
+# Filters and rules look around, which `regex` does not.
+fancy-regex = "0.22"
 
 # GeoIP
-maxminddb = "0.24"
+maxminddb = "0.34"
 
 # MRS rule providers (zstd decode, pure Rust — no C dep for musl builds)
 ruzstd = "0.8"
 
 # Logging
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tracing-subscriber = "0.3"
 
 # CLI
 clap = { version = "4", features = ["derive", "env"] }
@@ -103,9 +106,11 @@ async-trait = "0.1"
 
 # Allocator — musl's malloc fragments under crypto workloads; jemalloc matches Go.
 tikv-jemallocator = "0.6"
+tikv-jemalloc-sys = "0.6"
 
 # Misc
-uuid = { version = "1", features = ["v4"] }
+percent-encoding = "2"
+uuid = { version = "1", features = ["v4", "v5"] }
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 once_cell = "1"
@@ -116,14 +121,14 @@ libc = "0.2"
 ipnet = { version = "2", features = ["serde"] }
 url = "2"
 
-# User-space TCP/IP stack (gvisor mode)
-smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
+# The packet formats of the userspace TCP/IP stack
+smoltcp = { version = "0.12", default-features = false, features = ["std", "proto-ipv4", "proto-ipv6"] }
 
 # Linux-specific
 [target.'cfg(target_os = "linux")'.dependencies]
 rtnetlink = "0.14"
 netlink-sys = "0.8"
-nix = { version = "0.29", features = ["net", "ioctl", "socket", "fs"] }
+nix = { version = "0.30", features = ["net", "ioctl", "socket", "fs", "uio", "resource"] }
 
 [dev-dependencies]
 tokio-test = "0.4"

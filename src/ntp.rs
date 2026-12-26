@@ -15,8 +15,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{error, info, warn};
 
 use crate::common::addr::Address;
-use crate::dns::DnsResolver;
-use crate::proxy::ProxyManager;
+use crate::transport::tcp::{self, ConnectOpts};
+use crate::AppState;
 
 /// NTP configuration.
 ///
@@ -147,23 +147,16 @@ fn parse_response(
     })
 }
 
-/// How the service reaches its server: the resolver and proxies of the
-/// config generation it was started for.
-struct Dialer {
-    dns: Arc<DnsResolver>,
-    proxies: Arc<ProxyManager>,
-}
-
 /// Ask the configured server for the time, directly or through
 /// `dialer-proxy`.
-async fn exchange(dialer: &Dialer, config: &NtpConfig) -> Result<Response> {
-    let dns = dialer.dns.clone();
+async fn exchange(state: &AppState, config: &NtpConfig) -> Result<Response> {
+    let dns = state.dns_resolver();
     let (packet, nonce) = request();
     let mut answer = [0u8; 128];
 
     let (sent, len) = if config.dialer_proxy.is_empty() {
         let ip = dns.resolve_real_ip(&config.server).await?;
-        let socket = crate::transport::tcp::bind_udp_default_interface()?;
+        let socket = tcp::udp_socket(ip, &ConnectOpts::default())?;
         socket.connect(SocketAddr::new(ip, config.port)).await?;
         let sent = SystemTime::now();
         socket.send(&packet).await?;
@@ -176,8 +169,8 @@ async fn exchange(dialer: &Dialer, config: &NtpConfig) -> Result<Response> {
             Ok(ip) => Address::ip(SocketAddr::new(ip, config.port)),
             Err(_) => Address::domain(&config.server, config.port),
         };
-        let conn = dialer
-            .proxies
+        let conn = state
+            .proxy_manager()
             .dial_proxy_udp(&config.dialer_proxy, &target, dns)
             .await?;
         let sent = SystemTime::now();
@@ -196,8 +189,8 @@ async fn exchange(dialer: &Dialer, config: &NtpConfig) -> Result<Response> {
 /// mihomo compat: `setSystemTime` (`ntp/ntp/time_unix.go`).
 fn set_system_time(unix_nanos: i128) -> std::io::Result<()> {
     let time = libc::timeval {
-        tv_sec: unix_nanos.div_euclid(1_000_000_000) as libc::time_t,
-        tv_usec: (unix_nanos.rem_euclid(1_000_000_000) / 1_000) as libc::suseconds_t,
+        tv_sec: unix_nanos.div_euclid(1_000_000_000) as _,
+        tv_usec: (unix_nanos.rem_euclid(1_000_000_000) / 1_000) as _,
     };
     // SAFETY: `time` is a valid timeval for the duration of the call, and a
     // null timezone is what settimeofday(2) asks for.
@@ -235,10 +228,10 @@ fn go_duration(nanos: u64) -> String {
 }
 
 /// One synchronisation: up to three attempts, like mihomo.
-async fn update(dialer: &Dialer, config: &NtpConfig, sync_system_time: &mut bool) -> Result<()> {
+async fn update(state: &AppState, config: &NtpConfig, sync_system_time: &mut bool) -> Result<()> {
     let mut last_error = None;
     for _ in 0..3 {
-        let response = match exchange(dialer, config).await {
+        let response = match exchange(state, config).await {
             Ok(response) => response,
             Err(error) => {
                 last_error = Some(error);
@@ -295,7 +288,7 @@ static SERVICE: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::new(None);
 /// mihomo compat: `updateNTP` (`hub/executor/executor.go`) →
 /// `ReCreateNTPService`: runs at boot and on every reload; a disabled or
 /// unusable config stops the service and drops the offset.
-pub fn recreate_service(config: &NtpConfig, dns: Arc<DnsResolver>, proxies: Arc<ProxyManager>) {
+pub fn recreate_service(config: &NtpConfig, state: Arc<AppState>) {
     let mut service = SERVICE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -309,7 +302,6 @@ pub fn recreate_service(config: &NtpConfig, dns: Arc<DnsResolver>, proxies: Arc<
     }
 
     let config = config.clone();
-    let dialer = Dialer { dns, proxies };
     info!(
         "NTP service start, sync system time is {}",
         config.write_to_system
@@ -320,7 +312,7 @@ pub fn recreate_service(config: &NtpConfig, dns: Arc<DnsResolver>, proxies: Arc<
         loop {
             // The first tick fires at once: synchronise at start.
             ticker.tick().await;
-            if let Err(error) = update(&dialer, &config, &mut sync_system_time).await {
+            if let Err(error) = update(&state, &config, &mut sync_system_time).await {
                 warn!("Sync time failed: {error}");
             }
         }

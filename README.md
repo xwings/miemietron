@@ -23,10 +23,11 @@ Only tested on vanilla OpenWrt with OpenClash. The firmware used for testing is 
 
 ### Protocols
 - **Shadowsocks** — AEAD (AES-128/256-GCM, ChaCha20-Poly1305) + SS2022 (2022-blake3-aes-256-gcm with multi-user EIH)
-- **ShadowsocksR** — Stream ciphers + obfs + protocol plugins
+- **ShadowsocksR** — Stream ciphers, with obfs `plain` and protocol `origin` only; no UDP
 - **VMess** — AEAD mode, AES-128-GCM / ChaCha20-Poly1305
-- **VLESS** — TCP, TLS, WebSocket, gRPC, HTTP/2, XHTTP-over-H2, Reality, XTLS-Vision
+- **VLESS** — TCP, TLS, WebSocket, gRPC, HTTP/2, XHTTP-over-H2, Reality, XUDP (XTLS-Vision is not implemented yet)
 - **Trojan** — TCP, TLS, WebSocket, gRPC, Reality
+- **AnyTLS**, **Snell** v1/v3, **SOCKS5**, **HTTP**
 
 ### Transports
 - **TLS** with browser fingerprinting (Chrome, Firefox, Safari, iOS, Android)
@@ -36,8 +37,7 @@ Only tested on vanilla OpenWrt with OpenClash. The firmware used for testing is 
 
 ### SS Plugins
 - **simple-obfs** (HTTP + TLS modes)
-- **v2ray-plugin** (WebSocket)
-- **shadow-tls** v2
+- **v2ray-plugin** (WebSocket, without mux)
 
 ### Network
 - **TUN mode** with auto-route, iptables/nftables REDIRECT/TPROXY
@@ -60,7 +60,6 @@ Rules evaluated in config order (first match wins), matching mihomo behavior:
 - **URL-test** — auto-select lowest latency
 - **Fallback** — first alive proxy
 - **Load-balance** — consistent-hashing, round-robin, sticky-sessions
-- **Relay** — proxy chains
 
 ### REST API
 Full mihomo-compatible API (40+ endpoints) for Yacd, Metacubexd, OpenClash.

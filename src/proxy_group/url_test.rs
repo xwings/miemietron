@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,28 +7,22 @@ use tokio::time::Instant;
 use crate::common::addr::Address;
 use crate::common::singledo::SingleDo;
 use crate::dns::DnsResolver;
-use crate::proxy::OutboundHandler;
+use crate::proxy::{OutboundHandler, ProxyManager};
 
 use super::proxy_state::ProxyStateStore;
-use super::{GroupBase, HealthCheckOpts, ProxyGroup};
+use super::{Flow, GroupBase, HealthCheckOpts, ProxyGroup};
 
 /// Auto-select the proxy with the lowest measured latency.
-///
-/// Health checks run concurrently against a configurable URL through each
-/// proxy's `connect_stream()`, measuring true end-to-end latency.
-/// Results are stored in a shared `ProxyStateStore`. `get_proxy` returns the
-/// proxy with the smallest delay value.
 pub struct UrlTestGroup {
-    /// mihomo compat: the embedded GroupBase (groupbase.go).
     base: GroupBase,
     tolerance: u32,
-    /// Current best proxy (tolerance-aware sticky selection).
-    current_best: parking_lot::RwLock<Option<String>>,
+    /// The member of the last choice, which `tolerance` favours.
+    fast_node: parking_lot::Mutex<Option<String>>,
     /// mihomo compat: force-pinned selection via API (Set/ForceSet).
     /// When Some, overrides auto-selection as long as the proxy is alive.
     force_selected: parking_lot::RwLock<Option<String>>,
     /// mihomo compat: SingleDo deduplication for fast() selection.
-    /// Prevents thundering herd on concurrent now()/get_proxy() calls.
+    /// Prevents thundering herd on concurrent now() calls.
     fast_single: Arc<SingleDo<String>>,
 }
 
@@ -44,112 +37,66 @@ impl UrlTestGroup {
         Self {
             base: GroupBase::new(name, proxies, hc, state_store),
             tolerance,
-            current_best: parking_lot::RwLock::new(None),
+            fast_node: parking_lot::Mutex::new(None),
             force_selected: parking_lot::RwLock::new(None),
             fast_single: Arc::new(SingleDo::new(Duration::from_secs(10))),
         }
     }
 
-    pub(crate) fn base(&self) -> &GroupBase {
-        &self.base
-    }
-
-    /// The configured test URL.
-    #[cfg(test)]
-    pub fn test_url(&self) -> &str {
-        self.base.test_url()
-    }
-
-    /// Run a health check against all proxies concurrently.
-    ///
-    /// Connects through each proxy via `connect_stream` and sends an HTTP HEAD
-    /// request, measuring total end-to-end latency. Results are recorded in the
-    /// shared `ProxyStateStore`.
-    ///
-    /// This is the ONLY health check path — all checks go through the actual
-    /// proxy, matching mihomo's behavior in adapter.go URLTest().
-    pub async fn health_check(
-        &self,
-        proxies: &HashMap<String, Arc<dyn OutboundHandler>>,
-        dns: &Arc<DnsResolver>,
-    ) {
-        self.base.run_health_check("url-test", proxies, dns).await;
-    }
-
-    /// Compute the best proxy name.
-    /// mihomo compat: matches urltest.go fast() — uses tolerance-aware
-    /// hysteresis to prevent flapping between proxies, and `fastSingle`
-    /// (10s) singleflight to dedupe concurrent callers.
+    /// The member to go through now, worked out at most every 10 seconds
+    /// unless a health check or a pin changes the picture.
     fn fast(&self) -> String {
         let (val, _shared) = self.fast_single.do_sync(|| self.compute_fast());
         val
     }
 
+    /// The fastest member, or the one of the last choice while it is at most
+    /// `tolerance` slower.
+    ///
+    /// mihomo compat: urltest.go fast(). A dead pin is passed over but kept,
+    /// and an alive one becomes the last choice. The first member of the list
+    /// is never favoured: mihomo looks for the last choice among the others
+    /// only (`fastNotExist`). That matters, as everything goes to the first
+    /// member until there are results; a slow or lossy one would stay in use.
     fn compute_fast(&self) -> String {
-        // mihomo compat: urltest.go fast() (urltest.go:110-120) — a
-        // force-pinned proxy is only returned while alive for the test URL;
-        // a dead pin falls through to fastest-alive selection WITHOUT
-        // clearing `selected`, so the pin resumes when the proxy comes back
-        // alive. (alive_for_url returns true when no state is recorded, so
-        // a fresh pin is honored before the first health check.)
+        let mut fast_node = self.fast_node.lock();
         if let Some(ref selected) = *self.force_selected.read() {
             if self.base.contains(selected) && self.base.alive(selected) {
-                return selected.clone();
+                return fast_node.insert(selected.clone()).clone();
             }
         }
 
-        let store = self.base.state_store();
-        let test_url = self.base.test_url();
-
-        // Find the proxy with the lowest delay among alive proxies
-        let mut best_name: Option<String> = None;
-        let mut best_delay: u16 = 0xFFFF;
-
-        for name in self.base.proxy_names() {
-            if !self.base.alive(name) {
-                continue;
-            }
-            let delay = store.last_delay_for_url(name, test_url);
-            if delay < best_delay {
-                best_delay = delay;
-                best_name = Some(name.clone());
+        let delay = |name: &str| {
+            let store = self.base.state_store();
+            store.last_delay_for_url(name, self.base.test_url())
+        };
+        let Some((first, others)) = self.base.proxy_names().split_first() else {
+            return String::new();
+        };
+        let (mut fast, mut min_delay) = (first, delay(first));
+        for name in others {
+            let delay = delay(name);
+            if delay < min_delay {
+                (fast, min_delay) = (name, delay);
             }
         }
 
-        if let Some(ref best) = best_name {
-            if best_delay < 0xFFFF {
-                let mut current = self.current_best.write();
-                // Check if current best is still alive and within tolerance
-                // mihomo compat: tolerance check from urltest.go fast()
-                if let Some(ref cur) = *current {
-                    if self.base.alive(cur) {
-                        let cur_delay = store.last_delay_for_url(cur, test_url);
-                        if cur_delay < 0xFFFF && cur_delay <= best_delay + self.tolerance as u16 {
-                            return cur.clone();
-                        }
-                    }
-                }
-                // Switch to new best
-                *current = Some(best.clone());
-                return best.clone();
+        // uint16 in mihomo: without any result the sum wraps around, and the
+        // last choice is given up for the first member.
+        let tolerated = min_delay.wrapping_add(self.tolerance as u16);
+        match &*fast_node {
+            Some(last)
+                if others.contains(last) && self.base.alive(last) && delay(last) <= tolerated =>
+            {
+                last.clone()
             }
+            _ => fast_node.insert(fast.clone()).clone(),
         }
-
-        self.base.proxy_names().first().cloned().unwrap_or_default()
-    }
-
-    /// Reset the fast_single cache. Called after health checks and when
-    /// clearing force-pinned selection.
-    /// mihomo compat: matches URLTest.healthCheck() resetting fastSingle.
-    pub fn reset_fast_single(&self) {
-        self.fast_single.reset();
     }
 
     /// Trigger an immediate health check via the background loop.
-    /// mihomo compat: urltest.go:101-104 — URLTest.healthCheck() brackets
-    /// GroupBase.healthCheck() with `fastSingle.Reset()`. The trailing reset
-    /// is ours too: health.rs calls `after_health_check()` once the triggered
-    /// pass finishes, which is where the fresh results land.
+    /// mihomo compat: urltest.go healthCheck forgets the choice before the
+    /// check and, here in `after_health_check`, after it.
     fn do_health_check(&self) {
         self.fast_single.reset();
         self.base.do_health_check();
@@ -157,8 +104,8 @@ impl UrlTestGroup {
 }
 
 impl ProxyGroup for UrlTestGroup {
-    fn name(&self) -> &str {
-        self.base.name()
+    fn base(&self) -> &GroupBase {
+        &self.base
     }
 
     fn group_type(&self) -> &str {
@@ -167,10 +114,6 @@ impl ProxyGroup for UrlTestGroup {
 
     fn now(&self) -> String {
         self.fast()
-    }
-
-    fn all(&self) -> Vec<String> {
-        self.base.all()
     }
 
     fn select(&self, name: &str) -> bool {
@@ -196,24 +139,6 @@ impl ProxyGroup for UrlTestGroup {
         self.force_selected.read().clone().unwrap_or_default()
     }
 
-    fn get_proxy(
-        &self,
-        proxies: &HashMap<String, Arc<dyn OutboundHandler>>,
-    ) -> Option<Arc<dyn OutboundHandler>> {
-        let selected_name = self.fast();
-        if let Some(handler) = proxies.get(&selected_name) {
-            return Some(handler.clone());
-        }
-
-        // Fallback: first available proxy in list order.
-        for name in self.base.proxy_names() {
-            if let Some(handler) = proxies.get(name) {
-                return Some(handler.clone());
-            }
-        }
-        None
-    }
-
     /// mihomo compat: GroupBase.onDialFailed() in groupbase.go — urltest.go
     /// passes `u.healthCheck` as the trigger, so the fastSingle reset runs.
     fn on_dial_failed(&self, proxy_type: &str, err: &str) {
@@ -226,13 +151,8 @@ impl ProxyGroup for UrlTestGroup {
         self.base.on_dial_success();
     }
 
-    /// mihomo compat: GroupBase.Touch() in groupbase.go
-    fn touch(&self) {
-        self.base.touch();
-    }
-
-    fn as_any_arc(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
-        self
+    fn after_health_check(&self) {
+        self.fast_single.reset();
     }
 }
 
@@ -259,13 +179,25 @@ pub(crate) fn set_unified_delay(enabled: bool) {
     UNIFIED_DELAY.store(enabled, Ordering::Relaxed);
 }
 
-/// Shared URLTest path for controller requests and background health checks.
-pub(crate) async fn measure_unified_delay(
-    handler: &Arc<dyn OutboundHandler>,
+/// How long `url` takes through the proxy called `name`, or through whatever
+/// a group of that name leads to, and the status it answers with.
+pub(super) async fn url_test(
+    proxies: &ProxyManager,
+    name: &str,
     url: &str,
     dns: &DnsResolver,
 ) -> anyhow::Result<(u16, u16)> {
-    measure_delay(handler, url, dns, UNIFIED_DELAY.load(Ordering::Relaxed)).await
+    let parsed: url::Url = url.parse()?;
+    let flow = Flow {
+        host: parsed.host_str(),
+        ..Default::default()
+    };
+    let path = proxies
+        .resolve_path(name, Some(&flow))
+        .ok_or_else(|| anyhow::anyhow!("nothing to dial through"))?;
+    path.touch();
+    let unified = UNIFIED_DELAY.load(Ordering::Relaxed);
+    measure_delay(&path.handler, url, dns, unified).await
 }
 
 async fn measure_delay(
@@ -470,7 +402,7 @@ mod tests {
         assert_eq!(group.name(), "auto");
         assert_eq!(group.group_type(), "URLTest");
         assert_eq!(group.base().interval(), Duration::from_secs(300));
-        assert_eq!(group.test_url(), "http://test.example/204");
+        assert_eq!(group.base().test_url(), "http://test.example/204");
         assert_eq!(group.all(), vec!["a".to_string(), "b".to_string()]);
     }
 
@@ -528,13 +460,13 @@ mod tests {
 
         // "b" goes dead: fall through to fastest alive, pin kept.
         store.record_result("b", url, None);
-        group.reset_fast_single();
+        group.after_health_check();
         assert_eq!(group.now(), "a");
         assert_eq!(group.fixed(), "b");
 
         // "b" comes back alive: pin resumes.
         store.record_result("b", url, Some(300));
-        group.reset_fast_single();
+        group.after_health_check();
         assert_eq!(group.now(), "b");
     }
 
@@ -577,7 +509,8 @@ mod tests {
 
         let group = UrlTestGroup::new(
             "auto".to_string(),
-            vec!["a".to_string(), "b".to_string()],
+            // The first member has no tolerance, see below.
+            vec!["first".to_string(), "a".to_string(), "b".to_string()],
             50, // tolerance = 50ms
             make_hc(url),
             store.clone(),
@@ -587,22 +520,80 @@ mod tests {
         assert_eq!(group.now(), "a");
 
         // Now "b" becomes slightly faster, but within tolerance.
-        // In production, `record_result` is followed by `reset_fast_single()`
-        // (via health.rs after_health_check) so the singleflight cache reflects
-        // fresh state — replicate that here.
         store.record_result("a", url, Some(120));
         store.record_result("b", url, Some(110));
-        group.reset_fast_single();
+        group.after_health_check();
 
         // Should stick with "a" since 120 <= 110 + 50
         assert_eq!(group.now(), "a");
 
         // Now "b" becomes much faster, exceeding tolerance
         store.record_result("b", url, Some(50));
-        group.reset_fast_single();
+        group.after_health_check();
 
         // Should switch to "b" since 120 > 50 + 50
         assert_eq!(group.now(), "b");
+    }
+
+    /// Regression: whoever had the only good result of the first check at boot
+    /// stayed in use for as long as the others were not faster by more than
+    /// `tolerance`. On the gateways this was a node that lost every fifth
+    /// packet, which its delay does not show.
+    ///
+    /// mihomo compat: urltest.go fast, `fastNotExist`.
+    #[test]
+    fn the_first_member_of_the_list_is_not_favoured() {
+        let store = make_store();
+        let url = "http://test.example/204";
+        let check = |group: &UrlTestGroup, results: [(&str, Option<u16>); 3]| {
+            for (name, delay) in results {
+                store.record_result(name, url, delay);
+            }
+            group.after_health_check();
+            group.now()
+        };
+        let group = UrlTestGroup::new(
+            "auto".to_string(),
+            ["lossy", "near", "far"].map(str::to_string).to_vec(),
+            100,
+            make_hc(url),
+            store.clone(),
+        );
+        // Nothing is known yet.
+        assert_eq!(group.now(), "lossy");
+        let at_boot = [("lossy", Some(135)), ("near", None), ("far", None)];
+        assert_eq!(check(&group, at_boot), "lossy");
+        let next = [("lossy", Some(135)), ("near", Some(70)), ("far", Some(90))];
+        assert_eq!(check(&group, next), "near");
+        // Any other member is favoured, over the first one as well.
+        let later = [("lossy", Some(60)), ("near", Some(150)), ("far", Some(65))];
+        assert_eq!(check(&group, later), "near");
+        // Without any result there is no last choice to go by afterwards.
+        let outage = [("lossy", None), ("near", None), ("far", None)];
+        assert_eq!(check(&group, outage), "lossy");
+        let after = [("lossy", Some(135)), ("near", Some(95)), ("far", Some(65))];
+        assert_eq!(check(&group, after), "far");
+    }
+
+    /// mihomo compat: urltest.go fast — a pin becomes the last choice.
+    #[test]
+    fn a_former_pin_is_the_last_choice() {
+        let store = make_store();
+        let url = "http://test.example/204";
+        let names = ["a", "b", "c"].map(str::to_string);
+        for (name, delay) in [("a", 80), ("b", 60), ("c", 100)] {
+            store.record_result(name, url, Some(delay));
+        }
+        for (pin, afterwards) in [("a", "b"), ("c", "c")] {
+            let hc = make_hc(url);
+            let group =
+                UrlTestGroup::new("auto".to_string(), names.to_vec(), 50, hc, store.clone());
+            assert_eq!(group.now(), "b");
+            assert!(group.select(pin));
+            assert_eq!(group.now(), pin);
+            group.clear_selection();
+            assert_eq!(group.now(), afterwards);
+        }
     }
 
     /// Stress test: 1000 proxies hammering the state store with concurrent writes.

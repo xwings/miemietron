@@ -15,7 +15,7 @@ pub mod obfs;
 pub mod protocol;
 pub mod stream;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
 use tokio::net::TcpStream;
 use tracing::{debug, info};
@@ -24,8 +24,8 @@ use crate::common::addr::Address;
 use crate::config::proxy::ProxyConfig;
 use crate::dns::DnsResolver;
 use crate::proxy::shadowsocks::aead::encode_address;
-use crate::proxy::{OutboundHandler, ProxyStream};
-use crate::transport::tcp::{connect, ConnectOpts};
+use crate::proxy::{dial_server, OutboundHandler, ProxyStream, Unsupported};
+use crate::transport::tcp::ConnectOpts;
 
 use obfs::{SsrObfs, SsrObfsStream};
 use protocol::{SsrProtocol, SsrProtocolStream};
@@ -66,49 +66,32 @@ impl SsrOutbound {
             .ok_or_else(|| anyhow!("ssr: missing password"))?;
 
         let cipher = SsrCipher::from_name(cipher_name)
-            .ok_or_else(|| anyhow!("ssr: unsupported cipher '{cipher_name}'"))?;
+            .ok_or_else(|| Unsupported(format!("ssr: unsupported cipher '{cipher_name}'")))?;
 
-        // SSR-specific fields: obfs, obfs-param, protocol, protocol-param.
-        // These come from the `extra` catch-all map in ProxyConfig since they
-        // are not standard SS fields.
-        let obfs_name = config
-            .extra
-            .get("obfs")
-            .and_then(|v| v.as_str())
-            .unwrap_or("plain");
+        let option = |name| config.option::<String>(name);
+        let obfs_name = option("obfs")?.unwrap_or_else(|| "plain".to_string());
         // mihomo compat: obfs.PickObfs returns "Obfs <name> not supported" for
         // unknown names, wrapped by NewShadowSocksR as
         // "ssr <addr> initialize obfs error: ...". Unknown -> reject.
-        let obfs = SsrObfs::from_name(obfs_name).ok_or_else(|| {
+        let obfs = SsrObfs::from_name(&obfs_name).ok_or_else(|| {
             anyhow!("ssr {server}:{port} initialize obfs error: Obfs {obfs_name} not supported")
         })?;
         // Recognized but unimplemented obfs must FAIL LOUD at load, never
         // silently degrade to plain (CLAUDE.md "never silent fallback").
         if !obfs.is_implemented() {
-            return Err(anyhow!(
-                "ssr {}:{} obfs {} not supported",
-                server,
-                port,
-                obfs.as_str()
-            ));
+            let obfs = obfs.as_str();
+            bail!(Unsupported(format!(
+                "ssr {server}:{port} obfs {obfs} not supported"
+            )));
         }
 
-        let obfs_param = config
-            .extra
-            .get("obfs-param")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+        let obfs_param = option("obfs-param")?.unwrap_or_default();
 
-        let protocol_name = config
-            .extra
-            .get("protocol")
-            .and_then(|v| v.as_str())
-            .unwrap_or("origin");
+        let protocol_name = option("protocol")?.unwrap_or_else(|| "origin".to_string());
         // mihomo compat: protocol.PickProtocol returns
         // "protocol <name> not supported" for unknown names, wrapped by
         // NewShadowSocksR as "ssr <addr> initialize protocol error: ...".
-        let protocol = SsrProtocol::from_name(protocol_name).ok_or_else(|| {
+        let protocol = SsrProtocol::from_name(&protocol_name).ok_or_else(|| {
             anyhow!(
                 "ssr {server}:{port} initialize protocol error: protocol {protocol_name} not supported"
             )
@@ -116,20 +99,13 @@ impl SsrOutbound {
         // Recognized but unimplemented protocols must FAIL LOUD at load, never
         // silently degrade to origin passthrough.
         if !protocol.is_implemented() {
-            return Err(anyhow!(
-                "ssr {}:{} protocol {} not supported",
-                server,
-                port,
-                protocol.as_str()
-            ));
+            let protocol = protocol.as_str();
+            bail!(Unsupported(format!(
+                "ssr {server}:{port} protocol {protocol} not supported"
+            )));
         }
 
-        let protocol_param = config
-            .extra
-            .get("protocol-param")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+        let protocol_param = option("protocol-param")?.unwrap_or_default();
 
         let udp = config.udp.unwrap_or(false);
 
@@ -157,17 +133,8 @@ impl SsrOutbound {
 
     /// Establish a raw TCP connection to the SSR server.
     async fn connect_to_server(&self, dns: &DnsResolver) -> Result<TcpStream> {
-        let addr = {
-            let ip = dns
-                .resolve_proxy_server(&self.server)
-                .await
-                .map_err(|e| anyhow!("ssr: failed to resolve server '{}': {}", self.server, e))?;
-            std::net::SocketAddr::new(ip, self.port)
-        };
-
-        debug!("ssr: connecting to server {}:{}", addr.ip(), addr.port());
-        let stream = connect(addr, &self.connect_opts).await?;
-        Ok(stream)
+        debug!("ssr: connecting to server {}:{}", self.server, self.port);
+        dial_server(&self.server, self.port, dns, &self.connect_opts).await
     }
 }
 
@@ -295,12 +262,8 @@ mod tests {
             plugin_opts: None,
             interface_name: None,
             routing_mark: None,
-            tcp_concurrent: None,
             ip_version: None,
             dialer_proxy: None,
-            keep_alive_idle: None,
-            keep_alive_interval: None,
-            disable_keep_alive: None,
             extra,
         }
     }

@@ -9,6 +9,7 @@ use crate::common::addr::{encode_socks5, Address};
 
 /// Trojan command types.
 pub const CMD_TCP: u8 = 0x01;
+pub const CMD_UDP: u8 = 0x03;
 
 const CRLF: &[u8] = b"\r\n";
 

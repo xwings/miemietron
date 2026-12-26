@@ -8,7 +8,8 @@ pub struct DnsConfig {
     #[serde(default)]
     pub enable: bool,
 
-    #[serde(default = "default_listen")]
+    /// Where the DNS server listens; nowhere when empty.
+    #[serde(default)]
     pub listen: String,
 
     #[serde(default)]
@@ -33,7 +34,7 @@ pub struct DnsConfig {
     pub fake_ip_range6: Option<String>,
     #[serde(default = "default_fake_ip_ttl")]
     pub fake_ip_ttl: u32,
-    #[serde(default)]
+    #[serde(default = "default_fake_ip_filter")]
     pub fake_ip_filter: Vec<String>,
     #[serde(default = "default_filter_mode")]
     pub fake_ip_filter_mode: String,
@@ -41,14 +42,16 @@ pub struct DnsConfig {
     pub fake_ip_disable_mapping: bool,
 
     // Servers
-    #[serde(default = "default_nameservers")]
+    #[serde(default = "default_bootstrap_nameservers")]
     pub default_nameserver: Vec<String>,
-    #[serde(default)]
+    #[serde(default = "default_nameservers")]
     pub nameserver: Vec<String>,
     #[serde(default)]
     pub fallback: Vec<String>,
     #[serde(default)]
-    pub fallback_filter: Option<FallbackFilter>,
+    pub fallback_filter: FallbackFilter,
+    #[serde(default)]
+    pub fallback_lazy_query: bool,
 
     // Policy routing
     // mihomo compat: policy entries are evaluated in config order
@@ -80,7 +83,7 @@ pub struct DnsConfig {
     pub extra: HashMap<String, serde_yaml::Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct FallbackFilter {
     /// mihomo compat: defaults to true (config.go:503-508) — an explicit
@@ -97,11 +100,23 @@ pub struct FallbackFilter {
     pub domain: Vec<String>,
 }
 
+impl Default for FallbackFilter {
+    fn default() -> Self {
+        Self {
+            geoip: true,
+            geoip_code: default_geoip_code(),
+            geosite: vec![],
+            ipcidr: vec![],
+            domain: vec![],
+        }
+    }
+}
+
 impl Default for DnsConfig {
     fn default() -> Self {
         Self {
             enable: false,
-            listen: default_listen(),
+            listen: String::new(),
             ipv6: false,
             ipv6_timeout: default_ipv6_timeout(),
             prefer_h3: false,
@@ -112,13 +127,14 @@ impl Default for DnsConfig {
             fake_ip_range: default_fake_ip_range(),
             fake_ip_range6: None,
             fake_ip_ttl: default_fake_ip_ttl(),
-            fake_ip_filter: vec![],
+            fake_ip_filter: default_fake_ip_filter(),
             fake_ip_filter_mode: default_filter_mode(),
             fake_ip_disable_mapping: false,
-            default_nameserver: default_nameservers(),
-            nameserver: vec![],
+            default_nameserver: default_bootstrap_nameservers(),
+            nameserver: default_nameservers(),
             fallback: vec![],
-            fallback_filter: None,
+            fallback_filter: FallbackFilter::default(),
+            fallback_lazy_query: false,
             nameserver_policy: serde_yaml::Mapping::new(),
             proxy_server_nameserver: vec![],
             proxy_server_nameserver_policy: serde_yaml::Mapping::new(),
@@ -131,20 +147,28 @@ impl Default for DnsConfig {
     }
 }
 
-fn default_listen() -> String {
-    "0.0.0.0:1053".to_string()
-}
+// mihomo compat: the defaults of config/config.go DefaultRawConfig.
 
 fn default_enhanced_mode() -> String {
-    "fake-ip".to_string()
+    "redir-host".to_string()
 }
 
 fn default_fake_ip_range() -> String {
-    "198.18.0.0/15".to_string()
+    "198.18.0.1/16".to_string()
 }
 
 fn default_fake_ip_ttl() -> u32 {
-    3600
+    1
+}
+
+fn default_fake_ip_filter() -> Vec<String> {
+    [
+        "dns.msftnsci.com",
+        "www.msftnsci.com",
+        "www.msftconnecttest.com",
+    ]
+    .map(String::from)
+    .to_vec()
 }
 
 fn default_ipv6_timeout() -> u64 {
@@ -155,8 +179,16 @@ fn default_filter_mode() -> String {
     "blacklist".to_string()
 }
 
+fn default_bootstrap_nameservers() -> Vec<String> {
+    ["114.114.114.114", "223.5.5.5", "8.8.8.8", "1.0.0.1"]
+        .map(String::from)
+        .to_vec()
+}
+
 fn default_nameservers() -> Vec<String> {
-    vec!["114.114.114.114".to_string(), "8.8.8.8".to_string()]
+    ["https://doh.pub/dns-query", "tls://223.5.5.5:853"]
+        .map(String::from)
+        .to_vec()
 }
 
 fn default_cache_algorithm() -> String {
@@ -171,31 +203,43 @@ fn default_geoip_code() -> String {
 mod tests {
     use super::*;
 
+    /// mihomo compat: config/config.go DefaultRawConfig.
     #[test]
     fn empty_dns_config_has_correct_defaults() {
         let yaml = "{}";
         let config: DnsConfig = serde_yaml::from_str(yaml).unwrap();
 
         assert!(!config.enable);
-        assert_eq!(config.listen, "0.0.0.0:1053");
+        assert_eq!(config.listen, "");
         assert!(!config.ipv6);
         assert!(!config.prefer_h3);
         assert!(config.use_hosts);
         assert!(config.use_system_hosts);
         assert!(!config.respect_rules);
-        assert_eq!(config.enhanced_mode, "fake-ip");
-        assert_eq!(config.fake_ip_range, "198.18.0.0/15");
-        assert_eq!(config.fake_ip_ttl, 3600);
-        assert!(config.fake_ip_filter.is_empty());
+        assert_eq!(config.enhanced_mode, "redir-host");
+        assert_eq!(config.fake_ip_range, "198.18.0.1/16");
+        assert_eq!(config.fake_ip_ttl, 1);
+        assert_eq!(
+            config.fake_ip_filter,
+            [
+                "dns.msftnsci.com",
+                "www.msftnsci.com",
+                "www.msftconnecttest.com"
+            ]
+        );
         assert_eq!(config.fake_ip_filter_mode, "blacklist");
         assert!(!config.fake_ip_disable_mapping);
         assert_eq!(
             config.default_nameserver,
-            vec!["114.114.114.114".to_string(), "8.8.8.8".to_string()]
+            ["114.114.114.114", "223.5.5.5", "8.8.8.8", "1.0.0.1"]
         );
-        assert!(config.nameserver.is_empty());
+        assert_eq!(
+            config.nameserver,
+            ["https://doh.pub/dns-query", "tls://223.5.5.5:853"]
+        );
         assert!(config.fallback.is_empty());
-        assert!(config.fallback_filter.is_none());
+        assert!(config.fallback_filter.geoip);
+        assert_eq!(config.fallback_filter.geoip_code, "CN");
         assert!(config.nameserver_policy.is_empty());
         assert!(config.proxy_server_nameserver.is_empty());
         assert!(config.direct_nameserver.is_empty());
@@ -265,7 +309,7 @@ cache-max-size: 1000
         assert_eq!(config.nameserver.len(), 2);
         assert_eq!(config.fallback.len(), 1);
 
-        let ff = config.fallback_filter.as_ref().unwrap();
+        let ff = &config.fallback_filter;
         assert!(ff.geoip);
         assert_eq!(ff.geoip_code, "US");
         assert_eq!(ff.ipcidr, vec!["240.0.0.0/4"]);

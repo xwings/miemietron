@@ -1,17 +1,20 @@
+mod dat;
+pub mod filter;
 pub mod geodata;
-pub mod geoip;
-pub mod geosite;
+mod geoip;
+mod geosite;
 pub mod mrs;
 pub mod process;
 pub mod provider;
 
 use anyhow::Result;
-use regex::Regex;
+use ipnet::IpNet;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// Per-rule statistics tracked atomically.
 /// mihomo compat: matches the `extra` field in GET /rules responses.
@@ -20,7 +23,18 @@ pub struct RuleStats {
     pub disabled: AtomicBool,
 }
 
-use crate::config::rules::{RuleProviderConfig, RuleString};
+use crate::common::cidr::parse_prefix;
+use crate::common::cycle;
+use crate::common::pattern::Pattern;
+use crate::common::ranges;
+#[cfg(test)]
+use crate::config::rules::RuleProviderConfig;
+use crate::config::rules::RuleString;
+use crate::config::MiemieConfig;
+use crate::resource::http::HttpClient;
+use geodata::{GeoData, Lookups};
+use process::Process;
+use provider::{Behavior, RuleProvider, RuleSet};
 
 /// The action a rule resolves to.
 #[derive(Debug, Clone, PartialEq)]
@@ -35,33 +49,117 @@ pub enum Action {
 #[derive(Debug, Clone, Default)]
 pub struct RuleMetadata {
     pub domain: Option<String>,
+    /// The host the client's first bytes name, which domain rules look at
+    /// instead of `domain`.
+    pub sniff_host: Option<String>,
     pub dst_ip: Option<IpAddr>,
     pub src_ip: Option<IpAddr>,
     pub dst_port: u16,
     pub src_port: u16,
     pub network: &'static str, // "tcp" or "udp" — avoids heap allocation
-    pub process_name: Option<String>,
-    pub process_path: Option<String>,
+    /// The client, if it is a process here and a rule asks for it.
+    pub process: Process,
     pub in_port: Option<u16>,
     pub in_type: Option<&'static str>, // "http-proxy", "socks5", etc.
     pub in_user: Option<String>,
     pub in_name: Option<String>,
-    pub uid: Option<u32>,
-    pub dscp: Option<u8>,
+    /// See [`Inbound::dscp`](crate::conn::Inbound::dscp).
+    pub dscp: u8,
 }
 
-/// One connection as a rule walk sees it.
+impl RuleMetadata {
+    /// A connection of which nothing is known but the host it goes to.
+    fn of_domain(domain: &str) -> Self {
+        Self {
+            domain: Some(domain.to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// The host domain rules match, lowercased once for all of them.
+    ///
+    /// mihomo compat: constant/metadata.go RuleHost.
+    fn rule_host(&self) -> Option<String> {
+        self.sniff_host
+            .as_ref()
+            .or(self.domain.as_ref())
+            .map(|host| host.to_lowercase())
+    }
+}
+
+/// What the rules ask about the outbounds they lead to. The groups on the way
+/// have chosen among theirs when it is asked.
+pub trait Outbounds: Sync {
+    /// Whether the connection is left to the rules after the one that leads to
+    /// `target`: that lets it pass, or it cannot carry the connection.
+    ///
+    /// mihomo compat: tunnel.go match().
+    fn skips(&self, target: &Action) -> bool;
+
+    /// Whether it is left to the next one of the sub-rules.
+    ///
+    /// mihomo compat: the helper `CheckPassRule` of logic.go matchSubRules.
+    fn passes_sub_rule(&self, target: &Action) -> bool;
+}
+
+/// One connection as a rule sees it.
+#[derive(Clone, Copy)]
 struct Probe<'a> {
     metadata: &'a RuleMetadata,
-    /// The host lowercased once for every domain rule.
-    domain_lower: Option<&'a str>,
-    lazy: LazyIp,
+    /// See [`RuleMetadata::rule_host`].
+    rule_host: Option<&'a str>,
+    lazy: &'a LazyIp,
+    /// Whether source and destination trade places, as they do for a RULE-SET
+    /// rule with the `src` parameter.
+    swapped: bool,
+    /// Whether rules may ask for the host to be resolved. One with
+    /// `no-resolve` may not in any case.
+    resolves: bool,
+    /// The lists it is being looked up in.
+    lists: Option<&'a Nesting<'a>>,
+    /// Without them a rule holds whatever its target is.
+    outbounds: Option<&'a dyn Outbounds>,
+}
+
+/// A list whose rules refer to the ones further in.
+struct Nesting<'a> {
+    list: &'a str,
+    outer: Option<&'a Nesting<'a>>,
 }
 
 impl Probe<'_> {
-    /// The destination IP as the rule reading it now may see it. `resolves`
-    /// says whether that rule asks for the host to be resolved.
+    fn src_ip(&self) -> Option<IpAddr> {
+        match self.swapped {
+            true => self.true_dst_ip(false),
+            false => self.metadata.src_ip,
+        }
+    }
+
+    /// The destination IP. `resolves` says whether the rule reading it asks
+    /// for the host to be resolved.
     fn dst_ip(&self, resolves: bool) -> Option<IpAddr> {
+        match self.swapped {
+            true => self.metadata.src_ip,
+            false => self.true_dst_ip(resolves && self.resolves),
+        }
+    }
+
+    fn src_port(&self) -> u16 {
+        match self.swapped {
+            true => self.metadata.dst_port,
+            false => self.metadata.src_port,
+        }
+    }
+
+    fn dst_port(&self) -> u16 {
+        match self.swapped {
+            true => self.metadata.src_port,
+            false => self.metadata.dst_port,
+        }
+    }
+
+    /// The IP of the real destination as this read may see it.
+    fn true_dst_ip(&self, resolves: bool) -> Option<IpAddr> {
         if let Some(ip) = self.metadata.dst_ip {
             return Some(ip);
         }
@@ -136,24 +234,50 @@ fn no_rule_matched() -> (Action, String, String) {
     (Action::Direct, String::new(), String::new())
 }
 
+/// What IN-TYPE rules may ask for: the inbounds of mihomo, those there are not
+/// here included, and `SOCKS` for both kinds of that.
+///
+/// mihomo compat: constant/metadata.go ParseType.
+const IN_TYPES: &[&str] = &[
+    "HTTP",
+    "HTTPS",
+    "SOCKS",
+    "SOCKS4",
+    "SOCKS5",
+    "SHADOWSOCKS",
+    "SNELL",
+    "VMESS",
+    "VLESS",
+    "REDIR",
+    "TPROXY",
+    "TROJAN",
+    "TUNNEL",
+    "TUN",
+    "TUIC",
+    "HYSTERIA2",
+    "ANYTLS",
+    "MIERU",
+    "SUDOKU",
+    "TRUSTTUNNEL",
+    "SHADOWQUIC",
+    "INNER",
+];
+
 /// Matcher discriminant, derived once from `rule_type` at parse time.
 ///
 /// `rule_type: String` stays authoritative for display (`GET /rules`,
-/// `rule_type_display`, `rule_record_size`) and for the unknown-type warning;
+/// `rule_type_display`);
 /// this is purely the dispatch key, so the per-connection walk over ~7k rules
 /// compares one discriminant instead of running a 36-arm string match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum RuleKind {
-    /// A type mihomo's `rules/parser.go` doesn't know. Never matches — this is
-    /// the old `_ => None` arm of `match_single_rule`.
+    /// None of the types there are, which no rule gets past the parser with.
     #[default]
     Unknown,
     Match,
     Network,
     Domain,
     DomainSuffix,
-    DomainSuffixStrict,
-    DomainStar,
     DomainKeyword,
     DomainWildcard,
     DomainRegex,
@@ -185,6 +309,7 @@ enum RuleKind {
     Or,
     Not,
     SubRule,
+    RuleSet,
 }
 
 /// Per-rule pre-parsed payload, built at parse time so the matcher never
@@ -200,7 +325,7 @@ enum RuleKind {
 enum Prepared {
     /// No pre-parsing applies, or the payload failed to parse. In the latter
     /// case the matcher falls back to the string path, which fails the same way
-    /// (a `Regex::new` that failed at load fails again → no match).
+    /// (a pattern that failed at load fails again → no match).
     #[default]
     None,
     Cidr(PreParsedCidr),
@@ -209,7 +334,7 @@ enum Prepared {
     Asn(u32),
     /// UID / DSCP range list (mihomo IntRanges).
     Ranges(Vec<(u32, u32)>),
-    Regex(Regex),
+    Regex(Pattern),
 }
 
 /// Parsed rule entry.
@@ -234,12 +359,42 @@ pub struct ParsedRule {
 }
 
 impl ParsedRule {
+    /// Whether it, or a condition in it, asks for the process.
+    fn asks_for_process(&self) -> bool {
+        use RuleKind::*;
+        matches!(
+            self.kind,
+            Uid | ProcessName
+                | ProcessPath
+                | ProcessNameRegex
+                | ProcessPathRegex
+                | ProcessNameWildcard
+                | ProcessPathWildcard
+        ) || self.sub_rules.iter().any(Self::asks_for_process)
+    }
+
+    /// Add what it, or a condition in it, looks up in the geo databases.
+    pub fn add_lookups(&self, lookups: &mut Lookups) {
+        use RuleKind::*;
+        let lookups_of_kind = match self.kind {
+            GeoIp | SrcGeoIp if self.payload != "lan" => Some(&mut lookups.countries),
+            IpAsn | SrcIpAsn => Some(&mut lookups.asns),
+            GeoSite => Some(&mut lookups.sites),
+            _ => None,
+        };
+        if let Some(lookups) = lookups_of_kind {
+            lookups.insert(self.payload.clone());
+        }
+        for rule in &self.sub_rules {
+            rule.add_lookups(lookups);
+        }
+    }
+
     /// Derive `kind`, `prepared`, `is_src` and `no_resolve` from the
     /// already-populated `rule_type` / `payload` / `params`.
     ///
     /// Must run on every rule that can reach the matcher, and must re-run after
-    /// any mutation of those three fields — RULE-SET expansion appends the
-    /// reference's params to each expanded rule, which changes `is_src`.
+    /// any mutation of those three fields.
     fn finalized(mut self) -> Self {
         self.kind = rule_kind(&self.rule_type);
         (self.is_src, self.no_resolve) = parse_params(&self.params);
@@ -263,14 +418,9 @@ impl ParsedRule {
                 parse_u32_ranges(&self.payload).map_or(Prepared::None, Prepared::Ranges)
             }
             // mihomo compat: domain_regex.go and process.go both use regexp2
-            // with the IgnoreCase flag. Rust regex equivalent: (?i) prefix.
+            // with the IgnoreCase flag.
             RuleKind::DomainRegex | RuleKind::ProcessNameRegex | RuleKind::ProcessPathRegex => {
-                let pattern = if self.payload.starts_with("(?i)") {
-                    self.payload.clone()
-                } else {
-                    format!("(?i){}", &self.payload)
-                };
-                Regex::new(&pattern).map_or(Prepared::None, Prepared::Regex)
+                Pattern::ignoring_case(&self.payload).map_or(Prepared::None, Prepared::Regex)
             }
             _ => Prepared::None,
         };
@@ -286,8 +436,6 @@ fn rule_kind(rule_type: &str) -> RuleKind {
         "NETWORK" => RuleKind::Network,
         "DOMAIN" => RuleKind::Domain,
         "DOMAIN-SUFFIX" => RuleKind::DomainSuffix,
-        "DOMAIN-SUFFIX-STRICT" => RuleKind::DomainSuffixStrict,
-        "DOMAIN-STAR" => RuleKind::DomainStar,
         "DOMAIN-KEYWORD" => RuleKind::DomainKeyword,
         "DOMAIN-WILDCARD" => RuleKind::DomainWildcard,
         "DOMAIN-REGEX" => RuleKind::DomainRegex,
@@ -318,6 +466,7 @@ fn rule_kind(rule_type: &str) -> RuleKind {
         "OR" => RuleKind::Or,
         "NOT" => RuleKind::Not,
         "SUB-RULE" => RuleKind::SubRule,
+        "RULE-SET" => RuleKind::RuleSet,
         _ => RuleKind::Unknown,
     }
 }
@@ -340,35 +489,16 @@ enum PreParsedCidr {
 impl PreParsedCidr {
     /// Parse a CIDR string into pre-computed mask + masked network.
     fn parse(cidr: &str) -> Option<Self> {
-        let (addr_str, prefix_str) = cidr.split_once('/')?;
-        let prefix_len: u8 = prefix_str.parse().ok()?;
-        if let Ok(v4) = addr_str.parse::<std::net::Ipv4Addr>() {
-            let mask = if prefix_len == 0 {
-                0
-            } else if prefix_len >= 32 {
-                !0u32
-            } else {
-                !((1u32 << (32 - prefix_len)) - 1)
-            };
-            Some(PreParsedCidr::V4 {
-                masked_net: u32::from(v4) & mask,
-                mask,
-            })
-        } else if let Ok(v6) = addr_str.parse::<std::net::Ipv6Addr>() {
-            let mask = if prefix_len == 0 {
-                0
-            } else if prefix_len >= 128 {
-                !0u128
-            } else {
-                !((1u128 << (128 - prefix_len)) - 1)
-            };
-            Some(PreParsedCidr::V6 {
-                masked_net: u128::from(v6) & mask,
-                mask,
-            })
-        } else {
-            None
-        }
+        Some(match parse_prefix(cidr).ok()? {
+            IpNet::V4(net) => PreParsedCidr::V4 {
+                masked_net: net.network().into(),
+                mask: net.netmask().into(),
+            },
+            IpNet::V6(net) => PreParsedCidr::V6 {
+                masked_net: net.network().into(),
+                mask: net.netmask().into(),
+            },
+        })
     }
 
     #[inline]
@@ -397,13 +527,12 @@ enum PreParsedSuffix {
 impl PreParsedSuffix {
     /// Parse an IP-SUFFIX payload "addr/bits".
     fn parse(payload: &str) -> Option<Self> {
-        let (addr_str, bits_str) = payload.split_once('/')?;
-        let addr: IpAddr = addr_str.trim().parse().ok()?;
-        let bits: u32 = bits_str.trim().parse().ok()?;
-        match addr {
-            IpAddr::V4(v4) => (bits <= 32).then(|| PreParsedSuffix::V4(v4.octets(), bits)),
-            IpAddr::V6(v6) => (bits <= 128).then(|| PreParsedSuffix::V6(v6.octets(), bits)),
-        }
+        let suffix = parse_prefix(payload).ok()?;
+        let bits = suffix.prefix_len().into();
+        Some(match suffix.addr() {
+            IpAddr::V4(v4) => PreParsedSuffix::V4(v4.octets(), bits),
+            IpAddr::V6(v6) => PreParsedSuffix::V6(v6.octets(), bits),
+        })
     }
 
     /// mihomo compat: ipsuffix.go Match — compares the TRAILING `bits` bits of
@@ -446,391 +575,27 @@ fn suffix_bits_match(pref_bytes: &[u8], ip_bytes: &[u8], bits: u32) -> bool {
 pub struct RuleEngine {
     rules: Vec<ParsedRule>,
     rule_stats: Vec<RuleStats>,
-    geoip_matcher: geoip::GeoIpMatcher,
-    geosite_matcher: geosite::GeoSiteMatcher,
+    geodata: GeoData,
     sub_rules: HashMap<String, Vec<ParsedRule>>,
-    /// Per-provider load-time metadata, surfaced by the
-    /// `/providers/rules` REST API. Captured at engine construction —
-    /// runtime `PUT` reload is not supported (see api/rules_api.rs).
-    provider_info: HashMap<String, RuleProviderInfo>,
-    /// Per-provider domain lookup indexes for `rule-set:<name>` entries in
-    /// `dns.fake-ip-filter` (mihomo config.go parseFakeIPRules). Built from
-    /// the same parsed provider rules that RULE-SET expansion uses.
-    provider_domain_indexes: HashMap<String, ProviderDomainIndex>,
-}
-
-/// Domain-only lookup index over one rule provider's payload, used by the
-/// fake-ip-filter `rule-set:` bypass. Mirrors how the engine interprets
-/// domain-behavior payloads (DOMAIN / DOMAIN-SUFFIX / DOMAIN-SUFFIX-STRICT)
-/// plus the domain rule types of classical providers. Non-domain rules in a
-/// classical provider are ignored, matching mihomo's "only matching domain
-/// rules in fake-ip-filter" warning.
-#[derive(Default)]
-struct ProviderDomainIndex {
-    exact: std::collections::HashSet<String>,
-    /// "+.example.com" — matches example.com and any subdomain.
-    suffix: std::collections::HashSet<String>,
-    /// ".example.com" — matches subdomains only.
-    strict_suffix: std::collections::HashSet<String>,
-    /// "*.example.com" — matches exactly one extra label.
-    star: std::collections::HashSet<String>,
-    /// classical DOMAIN-KEYWORD payloads.
-    keywords: Vec<String>,
-}
-
-impl ProviderDomainIndex {
-    fn insert_rule(&mut self, rule: &ParsedRule) {
-        let payload = rule.payload.to_lowercase();
-        match rule.kind {
-            RuleKind::Domain => {
-                self.exact.insert(payload);
-            }
-            RuleKind::DomainSuffix => {
-                self.suffix.insert(payload);
-            }
-            RuleKind::DomainSuffixStrict => {
-                self.strict_suffix.insert(payload);
-            }
-            RuleKind::DomainStar => {
-                self.star.insert(payload);
-            }
-            RuleKind::DomainKeyword => {
-                self.keywords.push(payload);
-            }
-            _ => {}
-        }
-    }
-
-    fn matches(&self, domain: &str) -> bool {
-        let domain = domain.to_lowercase();
-        if self.exact.contains(&domain) {
-            return true;
-        }
-        if self.suffix.contains(&domain) {
-            return true;
-        }
-        // Walk parent suffixes: for "a.b.example.com" check "b.example.com",
-        // "example.com", "com" against the suffix sets.
-        let mut first = true;
-        let mut rest = domain.as_str();
-        while let Some(idx) = rest.find('.') {
-            rest = &rest[idx + 1..];
-            if self.suffix.contains(rest) || self.strict_suffix.contains(rest) {
-                return true;
-            }
-            // "*.x" matches exactly one extra label — only the first parent.
-            if first && self.star.contains(rest) {
-                return true;
-            }
-            first = false;
-        }
-        self.keywords.iter().any(|k| domain.contains(k.as_str()))
-    }
-}
-
-/// Metadata for a rule provider as loaded into the engine.
-///
-/// `updated_at_unix` is the wall-clock seconds-since-epoch at which the
-/// provider's rules were ingested. Because providers are consumed at
-/// engine-construction time (their rules are merged into the engine's
-/// indexes), this timestamp is effectively the config-load time.
-#[derive(Debug, Clone)]
-pub struct RuleProviderInfo {
-    pub name: String,
-    /// "HTTP" or "File" — matches mihomo's `vehicleType` field.
-    pub vehicle_type: String,
-    /// "domain", "ipcidr", or "classical".
-    pub behavior: String,
-    /// "yaml", "text", or "mrs".
-    pub format: String,
-    /// Number of rules ingested from this provider.
-    pub rule_count: usize,
-    /// Unix seconds when the provider was loaded.
-    pub updated_at_unix: u64,
+    /// By name; RULE-SET rules and the `rule-set:` DNS filters refer to them.
+    providers: HashMap<String, Arc<RuleProvider>>,
+    /// Whether one of `rules` or `sub_rules` asks for the process.
+    asks_for_process: bool,
 }
 
 impl RuleEngine {
-    pub async fn new(
-        rule_strings: &[RuleString],
-        providers: &HashMap<String, RuleProviderConfig>,
-    ) -> Result<Self> {
-        // Use default home directory when none is provided
-        let home_dir = default_home_dir();
-        Self::with_home_dir(rule_strings, providers, &home_dir).await
-    }
-
-    /// Create a new RuleEngine, loading GeoIP/GeoSite databases from `home_dir`.
-    pub async fn with_home_dir(
-        rule_strings: &[RuleString],
-        providers: &HashMap<String, RuleProviderConfig>,
-        home_dir: &Path,
-    ) -> Result<Self> {
-        Self::with_home_dir_geox(rule_strings, providers, home_dir, None).await
-    }
-
-    /// Like [`with_home_dir`], with the config's `geox-url` map for the
-    /// geo-database auto-download (mihomo component/geodata/init.go — a rule
-    /// referencing GEOIP/GEOSITE with no database on disk triggers a download
-    /// before the engine is built).
-    pub async fn with_home_dir_geox(
-        rule_strings: &[RuleString],
-        providers: &HashMap<String, RuleProviderConfig>,
-        home_dir: &Path,
-        geox_url: Option<&HashMap<String, String>>,
-    ) -> Result<Self> {
-        let mut rules = Vec::new();
-
-        let referenced: String = rule_strings
-            .iter()
-            .map(|r| r.to_uppercase())
-            .collect::<Vec<_>>()
-            .join("\n");
-        if referenced.contains("GEOIP") || referenced.contains("IP-ASN") {
-            geodata::ensure_geoip(home_dir, geox_url).await;
-        }
-        if referenced.contains("GEOSITE") {
-            geodata::ensure_geosite(home_dir, geox_url).await;
+    /// Set up the rules of a config with the lists in `home_dir`. The geo
+    /// databases are left to [`Self::load_geodata`].
+    pub fn from_config(config: &MiemieConfig, home_dir: &Path) -> Result<Self> {
+        // mihomo compat: config.go parseRuleProviders.
+        let mut providers = HashMap::new();
+        for (name, provider) in &config.rule_providers {
+            let provider = RuleProvider::new(name, provider, home_dir)
+                .map_err(|e| anyhow::anyhow!("parse rule provider {name} error: {e:#}"))?;
+            providers.insert(name.clone(), Arc::new(provider));
         }
 
-        let geoip_matcher = geoip::GeoIpMatcher::new(home_dir);
-        let geosite_matcher = geosite::GeoSiteMatcher::new(home_dir);
-
-        // Provider payloads are ingested target-neutral; the target and the
-        // no-resolve/src params come from each RULE-SET reference at expansion
-        // time (mihomo compat: every RULE-SET is its own rule with its own
-        // adapter and params, rules/provider/rule_set.go).
-        let mut provider_rules: HashMap<String, Vec<ParsedRule>> = HashMap::new();
-        let mut provider_info: HashMap<String, RuleProviderInfo> = HashMap::new();
-
-        // Load rule providers and merge their rules into our indexes.
-        for (name, prov_config) in providers {
-            let path = prov_config.path.as_ref().map(|p| {
-                let pb = PathBuf::from(p);
-                if pb.is_relative() {
-                    home_dir.join(pb)
-                } else {
-                    pb
-                }
-            });
-
-            let behavior = prov_config.behavior.as_deref().unwrap_or("domain");
-            let rp = provider::RuleProvider::new(
-                name.clone(),
-                &prov_config.provider_type,
-                prov_config.url.clone(),
-                path,
-                prov_config.format.as_deref(),
-                behavior,
-            );
-
-            let loaded_rules = match rp.load().await {
-                Ok(rules) => rules,
-                Err(e) => {
-                    tracing::warn!("Failed to load rule provider '{}': {}", name, e);
-                    continue;
-                }
-            };
-
-            tracing::info!(
-                "Loaded rule provider '{}' ({} behavior, {} rules)",
-                name,
-                behavior,
-                loaded_rules.len()
-            );
-
-            // Capture metadata for the /providers/rules REST API. ruleCount
-            // is the number of payload entries the provider parsed (the
-            // parse_* helpers already strip blank/comment lines) — matches
-            // what mihomo reports.
-            let vehicle_type = match prov_config.provider_type.as_str() {
-                "http" => "HTTP",
-                "file" => "File",
-                other => other,
-            }
-            .to_string();
-            let updated_at_unix = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            provider_info.insert(
-                name.clone(),
-                RuleProviderInfo {
-                    name: name.clone(),
-                    vehicle_type,
-                    behavior: behavior.to_string(),
-                    format: prov_config
-                        .format
-                        .clone()
-                        .unwrap_or_else(|| "yaml".to_string()),
-                    rule_count: loaded_rules.len(),
-                    updated_at_unix,
-                },
-            );
-
-            for payload in &loaded_rules {
-                let payload = payload.trim();
-                if payload.is_empty() || payload.starts_with('#') {
-                    continue;
-                }
-
-                match behavior {
-                    "domain" => {
-                        // mihomo compat: domain_strategy.go + trie/domain.go
-                        // "+.example.com" → match "example.com" AND "*.example.com" (DOMAIN-SUFFIX)
-                        // ".example.com"  → match subdomains only (DOMAIN-SUFFIX-STRICT,
-                        //                   synthetic type handled in matching)
-                        // "*.example.com" → exactly ONE extra label (DOMAIN-STAR,
-                        //                   synthetic — trie/domain.go wildcard node)
-                        // "example.com"   → exact match only (DOMAIN)
-                        let cleaned = payload.trim_start_matches("'").trim_end_matches("'");
-                        let (rule_type, value) = if let Some(stripped) = cleaned.strip_prefix("+.")
-                        {
-                            ("DOMAIN-SUFFIX", stripped)
-                        } else if let Some(stripped) = cleaned.strip_prefix('.') {
-                            ("DOMAIN-SUFFIX-STRICT", stripped)
-                        } else if let Some(stripped) = cleaned.strip_prefix("*.") {
-                            ("DOMAIN-STAR", stripped)
-                        } else {
-                            ("DOMAIN", cleaned)
-                        };
-                        let value = value.to_lowercase();
-                        if !value.is_empty() {
-                            provider_rules.entry(name.clone()).or_default().push(
-                                ParsedRule {
-                                    rule_type: rule_type.to_string(),
-                                    payload: value,
-                                    ..Default::default()
-                                }
-                                .finalized(),
-                            );
-                        }
-                    }
-                    "ipcidr" => {
-                        provider_rules.entry(name.clone()).or_default().push(
-                            ParsedRule {
-                                rule_type: "IP-CIDR".to_string(),
-                                payload: payload.to_string(),
-                                ..Default::default()
-                            }
-                            .finalized(),
-                        );
-                    }
-                    "classical" => {
-                        // mihomo compat: provider rules have no target — the target
-                        // comes from the RULE-SET definition. Options like "no-resolve"
-                        // go into params. ParseRulePayload(rule, needTarget=false).
-                        if let Ok(parsed) = parse_provider_rule(payload) {
-                            provider_rules.entry(name.clone()).or_default().push(parsed);
-                        }
-                    }
-                    other => {
-                        tracing::warn!("Unknown rule provider behavior '{}' for '{}'", other, name);
-                    }
-                }
-            }
-        }
-
-        // Build per-provider domain indexes for the `rule-set:<name>` entries
-        // of dns.fake-ip-filter (wired to the DNS resolver via
-        // set_ruleset_checker, like the geosite checker).
-        let mut provider_domain_indexes: HashMap<String, ProviderDomainIndex> = HashMap::new();
-        for (name, parsed_rules) in &provider_rules {
-            let mut index = ProviderDomainIndex::default();
-            for r in parsed_rules {
-                index.insert_rule(r);
-            }
-            provider_domain_indexes.insert(name.clone(), index);
-        }
-
-        for rule_str in rule_strings {
-            let parsed = parse_rule(rule_str)?;
-
-            // Warn only on rule types not present in mihomo's parser.go.
-            // mihomo compat: full set as of Meta branch — `rules/parser.go`
-            // case labels (lines 18-92).
-            if !matches!(
-                parsed.rule_type.as_str(),
-                "DOMAIN"
-                    | "DOMAIN-SUFFIX"
-                    | "DOMAIN-KEYWORD"
-                    | "DOMAIN-REGEX"
-                    | "DOMAIN-WILDCARD"
-                    | "GEOIP"
-                    | "GEOSITE"
-                    | "SRC-GEOIP"
-                    | "IP-ASN"
-                    | "SRC-IP-ASN"
-                    | "SRC-ASN"
-                    | "IP-CIDR"
-                    | "IP-CIDR6"
-                    | "SRC-IP-CIDR"
-                    | "IP-SUFFIX"
-                    | "SRC-IP-SUFFIX"
-                    | "SRC-PORT"
-                    | "DST-PORT"
-                    | "IN-PORT"
-                    | "DSCP"
-                    | "PROCESS-NAME"
-                    | "PROCESS-PATH"
-                    | "PROCESS-NAME-REGEX"
-                    | "PROCESS-PATH-REGEX"
-                    | "PROCESS-NAME-WILDCARD"
-                    | "PROCESS-PATH-WILDCARD"
-                    | "NETWORK"
-                    | "UID"
-                    | "IN-TYPE"
-                    | "IN-USER"
-                    | "IN-NAME"
-                    | "SUB-RULE"
-                    | "AND"
-                    | "OR"
-                    | "NOT"
-                    | "RULE-SET"
-                    | "MATCH"
-            ) {
-                tracing::warn!("Unknown rule type: {}", parsed.rule_type);
-            }
-
-            // For RULE-SET: expand provider rules inline at this position.
-            // mihomo compat: each RULE-SET reference is its own rule — the
-            // same provider referenced twice with different targets expands
-            // twice, and the reference's no-resolve/src params apply to every
-            // expanded rule (rules/provider/rule_set.go NewRuleSet).
-            if parsed.rule_type == "RULE-SET" {
-                match provider_rules.get(&parsed.payload) {
-                    Some(expanded) => {
-                        for mut r in expanded.iter().cloned() {
-                            r.target = parsed.target.clone();
-                            for p in &parsed.params {
-                                if !r.params.contains(p) {
-                                    r.params.push(p.clone());
-                                }
-                            }
-                            // The appended params change is_src/no_resolve.
-                            rules.push(r.finalized());
-                        }
-                    }
-                    None => {
-                        if providers.contains_key(&parsed.payload) {
-                            // Provider configured but failed to load — the
-                            // provider-fetch policy is warn+skip, so the rule
-                            // is dropped loudly rather than failing the boot.
-                            tracing::error!(
-                                "RULE-SET '{}' references provider that did not load; rule dropped",
-                                parsed.payload
-                            );
-                        } else {
-                            // mihomo compat: unknown rule-set name fails the
-                            // config load (rules/provider/rule_set.go).
-                            return Err(anyhow::anyhow!("not found rule-set: {}", parsed.payload));
-                        }
-                    }
-                }
-                // Don't push the RULE-SET rule itself — it's been expanded
-            } else {
-                rules.push(parsed);
-            }
-        }
+        let rules = parse_rules("rules", &config.rules, &providers)?;
 
         // Log the first 20 rules for debugging rule order
         tracing::info!("Rule engine: {} total sequential rules", rules.len());
@@ -854,49 +619,231 @@ impl RuleEngine {
             })
             .collect();
 
-        Ok(Self {
+        let mut engine = Self {
+            asks_for_process: rules.iter().any(ParsedRule::asks_for_process),
             rules,
             rule_stats,
-            geoip_matcher,
-            geosite_matcher,
+            geodata: GeoData::new(config, home_dir),
             sub_rules: HashMap::new(),
-            provider_info,
-            provider_domain_indexes,
+            providers,
+        };
+        engine.set_sub_rules(&config.sub_rules)?;
+        Ok(engine)
+    }
+
+    /// See to it that what the rules and `others` look up in the geo databases
+    /// can be found there. See [`GeoData::load`].
+    pub async fn load_geodata(&self, others: Lookups, http: Option<&HttpClient>) {
+        self.geodata.load(self.geo_lookups(others), http).await;
+    }
+
+    /// Everything the rules, those in lists included, look up in the geo
+    /// databases besides `others`.
+    fn geo_lookups(&self, others: Lookups) -> Lookups {
+        let mut lookups = others;
+        for rule in self.rules.iter().chain(self.sub_rules.values().flatten()) {
+            rule.add_lookups(&mut lookups);
+        }
+        for provider in self.providers.values() {
+            if let RuleSet::Classical { rules, .. } = &*provider.rules() {
+                rules.iter().for_each(|rule| rule.add_lookups(&mut lookups));
+            }
+        }
+        lookups
+    }
+
+    /// The geo databases.
+    pub fn geodata(&self) -> &GeoData {
+        &self.geodata
+    }
+
+    /// The rule providers by name.
+    pub fn providers(&self) -> &HashMap<String, Arc<RuleProvider>> {
+        &self.providers
+    }
+
+    /// Whether some rule asks for the process behind a connection.
+    pub fn asks_for_process(&self) -> bool {
+        self.asks_for_process
+            || self
+                .providers
+                .values()
+                .any(|provider| provider.rules().asks_for_process())
+    }
+
+    /// Whether lists of rules, or geo databases, are still on their way for the
+    /// first time.
+    pub fn is_loading(&self) -> bool {
+        self.geodata.is_pending() || self.providers.values().any(|list| list.is_pending())
+    }
+
+    /// Check that there is a rule provider of this name, with rules of that
+    /// behavior among its own.
+    ///
+    /// mihomo compat: config.go parseDomainRuleSet, parseIPRuleSet.
+    pub fn check_rule_set(&self, name: &str, wanted: Behavior) -> Result<()> {
+        let Some(provider) = self.providers.get(name) else {
+            anyhow::bail!("not found rule-set: {name}");
+        };
+        let behavior = provider.behavior();
+        if behavior != wanted && behavior != Behavior::Classical {
+            let (wanted, actual) = (wanted.as_str().to_lowercase(), behavior.as_str());
+            anyhow::bail!("rule provider type error, expect {wanted},actual {actual}");
+        }
+        Ok(())
+    }
+
+    /// Whether the named rule provider has a rule for `domain`, for the
+    /// `rule-set:` entries of the DNS filters and the sniffer. A `classical`
+    /// one is asked with nothing but the domain known.
+    ///
+    /// mihomo compat: rules/provider/rule_set.go RuleSet.MatchDomain.
+    pub fn provider_domain_match(&self, provider: &str, domain: &str) -> bool {
+        self.provider_matches(provider, RuleMetadata::of_domain(domain))
+    }
+
+    /// The same for the address a connection goes to.
+    ///
+    /// mihomo compat: rule_set.go RuleSet.MatchIp.
+    pub fn provider_address_match(&self, provider: &str, ip: IpAddr) -> bool {
+        let metadata = RuleMetadata {
+            dst_ip: Some(ip),
+            ..Default::default()
+        };
+        self.provider_matches(provider, metadata)
+    }
+
+    fn provider_matches(&self, provider: &str, metadata: RuleMetadata) -> bool {
+        let provider = self.providers.get(provider);
+        provider.is_some_and(|provider| {
+            self.with_probe(metadata, |probe| self.matches_provider(provider, probe))
         })
     }
 
-    /// Per-provider load-time metadata, keyed by provider name.
-    /// Used by the `/providers/rules` REST API.
-    pub fn provider_info(&self) -> &HashMap<String, RuleProviderInfo> {
-        &self.provider_info
+    /// What `matches` makes of a connection of which only `metadata` is known.
+    fn with_probe<T>(&self, metadata: RuleMetadata, matches: impl FnOnce(&Probe<'_>) -> T) -> T {
+        matches(&Probe {
+            metadata: &metadata,
+            rule_host: metadata.rule_host().as_deref(),
+            lazy: &LazyIp::new(LazyIpState::Fixed),
+            swapped: false,
+            resolves: false,
+            lists: None,
+            outbounds: None,
+        })
     }
 
-    /// Check `domain` against the domain rules of the named rule provider.
-    /// Used by `rule-set:<name>` entries in dns.fake-ip-filter. Returns false
-    /// for unknown providers (mihomo fails config load in that case —
-    /// miemietron logs at wiring time and keeps the entry inert).
-    pub fn provider_domain_match(&self, provider: &str, domain: &str) -> bool {
-        self.provider_domain_indexes
-            .get(provider)
-            .is_some_and(|idx| idx.matches(domain))
-    }
-
-    /// Whether a rule provider with this name was loaded into the engine.
-    pub fn has_provider(&self, provider: &str) -> bool {
-        self.provider_info.contains_key(provider)
-    }
-
-    /// Set sub-rules from config. Called after construction.
-    pub fn set_sub_rules(&mut self, sub_rules_config: &HashMap<String, Vec<RuleString>>) {
-        for (name, rule_strings) in sub_rules_config {
-            let parsed: Vec<ParsedRule> = rule_strings
-                .iter()
-                .filter_map(|s| parse_rule(s.trim()).ok())
-                .collect();
-            if !parsed.is_empty() {
-                self.sub_rules.insert(name.clone(), parsed);
+    /// Parse the `fake-ip-filter` of mode `rule`: rules about domains, whose
+    /// target says which kind of address those get.
+    ///
+    /// mihomo compat: config.go parseFakeIPRules.
+    pub fn parse_fake_ip_rules(&self, lines: &[String]) -> Result<Vec<ParsedRule>> {
+        use RuleKind::*;
+        let parse = |line| {
+            let mut rule = parse_rule(line)?;
+            rule.target.make_ascii_lowercase();
+            if !matches!(rule.target.as_str(), "fake-ip" | "real-ip") {
+                let target = &rule.target;
+                anyhow::bail!("invalid action '{target}', must be 'fake-ip' or 'real-ip'");
             }
+            check_rule_sets(&rule, &self.providers)?;
+            let providers = self
+                .providers
+                .get(&rule.payload)
+                .filter(|_| rule.kind == RuleSet);
+            if providers.is_some_and(|provider| provider.behavior() == Behavior::IpCidr) {
+                anyhow::bail!("rule-set behavior is IPCIDR, must be domain or classical");
+            }
+            if !matches!(
+                rule.kind,
+                Domain
+                    | DomainSuffix
+                    | DomainKeyword
+                    | DomainRegex
+                    | DomainWildcard
+                    | GeoSite
+                    | RuleSet
+                    | Match
+            ) {
+                let kind = &rule.rule_type;
+                anyhow::bail!("rule type '{kind}' not supported, only domain-based rules allowed");
+            }
+            Ok(rule)
+        };
+        let lines = lines.iter().enumerate();
+        lines
+            .map(|(idx, line)| {
+                parse(line)
+                    .map_err(|e| anyhow::anyhow!("dns.fake-ip-filter[{idx}] [{line}] error: {e}"))
+            })
+            .collect()
+    }
+
+    /// Whether `domain` is to keep its real address by the first of `rules`
+    /// that is about it, see [`Self::parse_fake_ip_rules`].
+    ///
+    /// mihomo compat: component/fakeip/skipper.go ShouldSkipped.
+    pub fn keeps_real_ip(&self, rules: &[ParsedRule], domain: &str) -> bool {
+        let matching = self.with_probe(RuleMetadata::of_domain(domain), |probe| {
+            rules
+                .iter()
+                .find(|rule| self.match_single_rule(rule, probe).is_some())
+        });
+        matching.is_some_and(|rule| rule.target == "real-ip")
+    }
+
+    /// mihomo compat: config.go parseSubRules.
+    fn set_sub_rules(&mut self, sub_rules_config: &HashMap<String, Vec<RuleString>>) -> Result<()> {
+        for (name, lines) in sub_rules_config {
+            if name.is_empty() {
+                anyhow::bail!("sub-rule name is empty");
+            }
+            let rules = parse_rules(&format!("sub-rules[{name}]"), lines, &self.providers)?;
+            self.asks_for_process |= rules.iter().any(ParsedRule::asks_for_process);
+            self.sub_rules.insert(name.clone(), rules);
         }
+        Ok(())
+    }
+
+    /// Check that every rule leads somewhere: to an outbound the config has a
+    /// name for, or to sub-rules, which must not lead back to themselves.
+    /// `config` is what the rules were made from.
+    ///
+    /// mihomo compat: config.go parseRules and verifySubRule.
+    pub fn check_targets(
+        &self,
+        config: &MiemieConfig,
+        is_outbound: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        let check = |list: &str, lines: &[RuleString], rules: &[ParsedRule]| {
+            for (idx, (line, rule)) in lines.iter().zip(rules).enumerate() {
+                let target = rule.target.as_str();
+                let kind = match rule.kind {
+                    _ if is_outbound(target) => continue,
+                    RuleKind::SubRule if self.sub_rules.contains_key(target) => continue,
+                    RuleKind::SubRule => "sub-rule",
+                    _ => "proxy",
+                };
+                anyhow::bail!("{list}[{idx}] [{line}] error: {kind} [{target}] not found");
+            }
+            Ok(())
+        };
+        let mut leads_to = BTreeMap::new();
+        for (name, rules) in &self.sub_rules {
+            check(
+                &format!("sub-rules[{name}]"),
+                &config.sub_rules[name],
+                rules,
+            )?;
+            let further = rules.iter().filter(|rule| rule.kind == RuleKind::SubRule);
+            leads_to.insert(name.as_str(), further.map(|rule| &*rule.target).collect());
+        }
+        if let Some(mut names) = cycle::find(&leads_to) {
+            names.push(names[0]);
+            let names = names.join("->");
+            anyhow::bail!("sub-rule error: circular references [{names}]");
+        }
+        check("rules", &config.rules, &self.rules)
     }
 
     /// Match a connection and return (action, rule_type, rule_payload).
@@ -905,29 +852,9 @@ impl RuleEngine {
     /// `rulePayload` fields in the connections API. The metadata is taken as
     /// it is: a host is never resolved (see [`Self::match_rules_resolving`]).
     pub fn match_rules_detailed(&self, metadata: &RuleMetadata) -> (Action, String, String) {
-        self.match_rules_detailed_filtered(metadata, None)
-    }
-
-    /// Like [`match_rules_detailed`], with an optional adapter filter.
-    ///
-    /// mihomo compat: tunnel.go `match()` skips a matched rule when the
-    /// resolved adapter can't serve the connection (`metadata.NetWork == UDP
-    /// && !adapter.SupportUDP()`) and keeps evaluating later rules, so UDP
-    /// traffic falls through to e.g. `GEOIP,CN,DIRECT` or `MATCH` instead of
-    /// being dropped. The UDP path passes a closure returning whether the
-    /// matched action's adapter supports UDP.
-    pub fn match_rules_detailed_filtered(
-        &self,
-        metadata: &RuleMetadata,
-        adapter_ok: Option<&dyn Fn(&Action) -> bool>,
-    ) -> (Action, String, String) {
-        let domain_lower = metadata.domain.as_ref().map(|d| d.to_lowercase());
-        let probe = Probe {
-            metadata,
-            domain_lower: domain_lower.as_deref(),
-            lazy: LazyIp::new(LazyIpState::Fixed),
-        };
-        match self.walk(&probe, 0, adapter_ok) {
+        let rule_host = metadata.rule_host();
+        let lazy = LazyIp::new(LazyIpState::Fixed);
+        match self.walk(metadata, rule_host.as_deref(), &lazy, 0, None) {
             WalkEnd::Matched(action, rule_type, payload) => (action, rule_type, payload),
             // A fixed walk never asks.
             WalkEnd::NoMatch | WalkEnd::NeedsIp { .. } => no_rule_matched(),
@@ -951,31 +878,27 @@ impl RuleEngine {
     pub async fn match_rules_resolving<R, Fut>(
         &self,
         metadata: &mut RuleMetadata,
-        adapter_ok: Option<&(dyn Fn(&Action) -> bool + Sync)>,
+        outbounds: Option<&dyn Outbounds>,
         resolve: R,
     ) -> (Action, String, String)
     where
         R: FnOnce(String) -> Fut,
         Fut: std::future::Future<Output = Option<IpAddr>>,
     {
-        let domain_lower = metadata.domain.as_ref().map(|d| d.to_lowercase());
-        // Not kept in a variable: without `Sync` it could not cross the await.
-        let filter = || adapter_ok.map(|check| check as &dyn Fn(&Action) -> bool);
+        let rule_host = metadata.rule_host();
         let state = match (&metadata.domain, metadata.dst_ip) {
             (Some(_), None) => LazyIpState::Unresolved,
             _ => LazyIpState::Fixed,
         };
 
-        // The probe counts reads in `Cell`s, so it must not live across the
-        // await below.
+        // Reads are counted in `Cell`s, which must not live across the await
+        // below.
         let first = self.walk(
-            &Probe {
-                metadata,
-                domain_lower: domain_lower.as_deref(),
-                lazy: LazyIp::new(state),
-            },
+            metadata,
+            rule_host.as_deref(),
+            &LazyIp::new(state),
             0,
-            filter(),
+            outbounds,
         );
         let (rule, reads, read) = match first {
             WalkEnd::Matched(action, rule_type, payload) => return (action, rule_type, payload),
@@ -991,17 +914,15 @@ impl RuleEngine {
         // Take the walk up again at the rule that asked: what it read before
         // asking stays empty, the read that asked and all later ones see `ip`.
         let end = self.walk(
-            &Probe {
-                metadata,
-                domain_lower: domain_lower.as_deref(),
-                lazy: LazyIp {
-                    reads: Cell::new(reads),
-                    asked: Cell::new(None),
-                    state: LazyIpState::Resolved { from: read, ip },
-                },
+            metadata,
+            rule_host.as_deref(),
+            &LazyIp {
+                reads: Cell::new(reads),
+                asked: Cell::new(None),
+                state: LazyIpState::Resolved { from: read, ip },
             },
             rule,
-            filter(),
+            outbounds,
         );
         metadata.dst_ip = ip;
         match end {
@@ -1019,10 +940,21 @@ impl RuleEngine {
     /// for an IP that has to be resolved first.
     fn walk(
         &self,
-        probe: &Probe<'_>,
+        metadata: &RuleMetadata,
+        rule_host: Option<&str>,
+        lazy: &LazyIp,
         start: usize,
-        adapter_ok: Option<&dyn Fn(&Action) -> bool>,
+        outbounds: Option<&dyn Outbounds>,
     ) -> WalkEnd {
+        let probe = Probe {
+            metadata,
+            rule_host,
+            lazy,
+            swapped: false,
+            resolves: true,
+            lists: None,
+            outbounds,
+        };
         for (i, rule) in self.rules.iter().enumerate().skip(start) {
             // mihomo compat: skip disabled rules (toggled via PATCH /rules/disable)
             if self
@@ -1033,9 +965,9 @@ impl RuleEngine {
                 continue;
             }
 
-            let reads = probe.lazy.reads.get();
-            let action = self.match_single_rule(rule, probe);
-            if let Some(read) = probe.lazy.asked.get() {
+            let reads = lazy.reads.get();
+            let action = self.match_single_rule(rule, &probe);
+            if let Some(read) = lazy.asked.get() {
                 // Whatever the rule answered, it answered without the IP it
                 // asked for.
                 return WalkEnd::NeedsIp {
@@ -1045,10 +977,8 @@ impl RuleEngine {
                 };
             }
             if let Some(action) = action {
-                if let Some(check) = adapter_ok {
-                    if !check(&action) {
-                        continue;
-                    }
+                if outbounds.is_some_and(|outbounds| outbounds.skips(&action)) {
+                    continue;
                 }
                 if let Some(stats) = self.rule_stats.get(i) {
                     stats.hit_count.fetch_add(1, Ordering::Relaxed);
@@ -1068,20 +998,20 @@ impl RuleEngine {
     fn match_single_rule(&self, rule: &ParsedRule, probe: &Probe<'_>) -> Option<Action> {
         use RuleKind::*;
         let metadata = probe.metadata;
-        let domain_lower = probe.domain_lower;
         let matched = match rule.kind {
             Match => true,
 
             Network => metadata.network.eq_ignore_ascii_case(&rule.payload),
 
-            Domain | DomainSuffix | DomainSuffixStrict | DomainStar | DomainKeyword
-            | DomainWildcard | DomainRegex | GeoSite => self.match_domain_rule(rule, domain_lower),
+            Domain | DomainSuffix | DomainKeyword | DomainWildcard | DomainRegex | GeoSite => {
+                self.match_domain_rule(rule, probe.rule_host)
+            }
 
             GeoIp | SrcGeoIp | IpCidr | SrcIpCidr | IpSuffix | SrcIpSuffix | IpAsn | SrcIpAsn => {
                 self.match_ip_rule(rule, probe)
             }
 
-            SrcPort | DstPort | InPort => self.match_port_rule(rule, metadata),
+            SrcPort | DstPort | InPort => self.match_port_rule(rule, probe),
 
             ProcessName | ProcessPath | ProcessNameRegex | ProcessPathRegex
             | ProcessNameWildcard | ProcessPathWildcard => self.match_process_rule(rule, metadata),
@@ -1091,6 +1021,8 @@ impl RuleEngine {
             // Logic rules pick their own target (SUB-RULE resolves to the
             // matched rule *inside* the named group), so they answer directly.
             And | Or | Not | SubRule => return self.match_logic_rule(rule, probe),
+
+            RuleSet => self.match_rule_set(rule, probe),
 
             Unknown => false,
         };
@@ -1103,10 +1035,10 @@ impl RuleEngine {
     }
 
     /// DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / DOMAIN-REGEX /
-    /// DOMAIN-WILDCARD / GEOSITE plus the two provider-only suffix forms.
-    /// The payload was lowercased at parse time, as was `domain_lower`.
-    fn match_domain_rule(&self, rule: &ParsedRule, domain_lower: Option<&str>) -> bool {
-        let Some(d) = domain_lower else {
+    /// DOMAIN-WILDCARD / GEOSITE. The payload was lowercased at parse time, as
+    /// was `rule_host`.
+    fn match_domain_rule(&self, rule: &ParsedRule, rule_host: Option<&str>) -> bool {
+        let Some(d) = rule_host else {
             return false;
         };
         let s = rule.payload.as_str();
@@ -1114,18 +1046,6 @@ impl RuleEngine {
             RuleKind::Domain => d == s,
 
             RuleKind::DomainSuffix => d == s || is_subdomain_of(d, s),
-
-            // mihomo compat: ".example.com" in domain-behavior providers
-            // matches subdomains only (not the domain itself)
-            RuleKind::DomainSuffixStrict => is_subdomain_of(d, s),
-
-            // mihomo compat: "*.example.com" in domain-behavior providers —
-            // exactly one extra label (trie/domain.go wildcard node).
-            RuleKind::DomainStar => {
-                d.len() > s.len() + 1
-                    && is_subdomain_of(d, s)
-                    && !d[..d.len() - s.len() - 1].contains('.')
-            }
 
             RuleKind::DomainKeyword => d.contains(s),
 
@@ -1139,7 +1059,7 @@ impl RuleEngine {
                 _ => match_domain_regex(s, d),
             },
 
-            RuleKind::GeoSite => self.geosite_matcher.lookup(d, s),
+            RuleKind::GeoSite => self.geodata.is_in_site(d, s),
 
             _ => false,
         }
@@ -1154,8 +1074,8 @@ impl RuleEngine {
             RuleKind::SrcGeoIp
             | RuleKind::SrcIpCidr
             | RuleKind::SrcIpSuffix
-            | RuleKind::SrcIpAsn => probe.metadata.src_ip,
-            _ if rule.is_src => probe.metadata.src_ip,
+            | RuleKind::SrcIpAsn => probe.src_ip(),
+            _ if rule.is_src => probe.src_ip(),
             // mihomo compat: `if !noResolveIP && !isSourceIP { helper.ResolveIP() }`
             // (rules/common/ipcidr.go, geoip.go, ipsuffix.go, ipasn.go).
             _ => probe.dst_ip(!rule.no_resolve),
@@ -1164,9 +1084,12 @@ impl RuleEngine {
             return false;
         };
         match rule.kind {
-            RuleKind::GeoIp | RuleKind::SrcGeoIp => self.geoip_payload_matches(ip, &rule.payload),
+            RuleKind::GeoIp | RuleKind::SrcGeoIp => self.is_in_country(ip, &rule.payload),
 
-            RuleKind::IpAsn | RuleKind::SrcIpAsn => self.asn_payload_matches(ip, rule),
+            RuleKind::IpAsn | RuleKind::SrcIpAsn => match rule.prepared {
+                Prepared::Asn(asn) => self.geodata.asn(*ip) == Some(asn),
+                _ => false,
+            },
 
             // Pre-parsed at load time for an O(1) bitwise match; the string
             // fallback only runs for a payload that failed to parse.
@@ -1185,35 +1108,30 @@ impl RuleEngine {
     }
 
     /// SRC-PORT / DST-PORT / IN-PORT — all three share one range-list payload.
-    fn match_port_rule(&self, rule: &ParsedRule, metadata: &RuleMetadata) -> bool {
+    fn match_port_rule(&self, rule: &ParsedRule, probe: &Probe<'_>) -> bool {
         let port = match rule.kind {
-            RuleKind::SrcPort => Some(metadata.src_port),
-            RuleKind::DstPort => Some(metadata.dst_port),
-            RuleKind::InPort => metadata.in_port,
+            RuleKind::SrcPort => Some(probe.src_port()),
+            RuleKind::DstPort => Some(probe.dst_port()),
+            RuleKind::InPort => probe.metadata.in_port,
             _ => None,
         };
         let Some(port) = port else {
             return false;
         };
         match &rule.prepared {
-            Prepared::Ports(ranges) => port_matches_pre(port, ranges),
+            Prepared::Ports(ranges) => ranges::contains(ranges, port),
             _ => port_matches(port, &rule.payload),
         }
     }
 
-    /// PROCESS-NAME / PROCESS-PATH and their -REGEX / -WILDCARD variants.
+    /// PROCESS-NAME / PROCESS-PATH and their -REGEX / -WILDCARD variants. An
+    /// unknown process has an empty name, which a pattern may match.
     fn match_process_rule(&self, rule: &ParsedRule, metadata: &RuleMetadata) -> bool {
         let value = match rule.kind {
             RuleKind::ProcessName | RuleKind::ProcessNameRegex | RuleKind::ProcessNameWildcard => {
-                metadata.process_name.as_deref()
+                &metadata.process.name
             }
-            RuleKind::ProcessPath | RuleKind::ProcessPathRegex | RuleKind::ProcessPathWildcard => {
-                metadata.process_path.as_deref()
-            }
-            _ => None,
-        };
-        let Some(value) = value else {
-            return false;
+            _ => &metadata.process.path,
         };
         match rule.kind {
             // mihomo compat: process.go uses strings.EqualFold (case-insensitive)
@@ -1260,22 +1178,15 @@ impl RuleEngine {
 
             // mihomo compat: uid.go / dscp.go — the payload is a range list
             // ("1000-1100/2000") and IntRanges.Check(empty) is true, so "*"
-            // matches everything.
+            // matches everything. An unknown user is 0, and so is root, which
+            // therefore no rule matches.
             RuleKind::Uid | RuleKind::Dscp => {
-                let value = if rule.kind == RuleKind::Uid {
-                    metadata.uid
-                } else {
-                    metadata.dscp.map(u32::from)
+                let value = match rule.kind {
+                    RuleKind::Uid if metadata.process.uid == 0 => return false,
+                    RuleKind::Uid => metadata.process.uid,
+                    _ => metadata.dscp.into(),
                 };
-                let Some(value) = value else {
-                    return false;
-                };
-                match &rule.prepared {
-                    Prepared::Ranges(ranges) => u32_ranges_check(value, ranges),
-                    _ => parse_u32_ranges(&rule.payload)
-                        .map(|r| u32_ranges_check(value, &r))
-                        .unwrap_or(false),
-                }
+                matches!(&rule.prepared, Prepared::Ranges(ranges) if ranges::contains(ranges, value))
             }
 
             _ => false,
@@ -1318,10 +1229,45 @@ impl RuleEngine {
         }
     }
 
+    /// mihomo compat: rules/provider/rule_set.go Match. The parameters of the
+    /// reference go for all rules of the provider.
+    fn match_rule_set(&self, rule: &ParsedRule, probe: &Probe<'_>) -> bool {
+        let Some(provider) = self.providers.get(&rule.payload) else {
+            return false;
+        };
+        // A list that refers to itself would never come to an end.
+        let mut lists = std::iter::successors(probe.lists, |nesting| nesting.outer);
+        if lists.any(|nesting| nesting.list == rule.payload) {
+            return false;
+        }
+        let nesting = Nesting {
+            list: &rule.payload,
+            outer: probe.lists,
+        };
+        let probe = Probe {
+            swapped: probe.swapped != rule.is_src,
+            resolves: probe.resolves && !rule.no_resolve,
+            lists: Some(&nesting),
+            ..*probe
+        };
+        self.matches_provider(provider, &probe)
+    }
+
+    /// mihomo compat: the `ruleStrategy` of each behavior.
+    fn matches_provider(&self, provider: &RuleProvider, probe: &Probe<'_>) -> bool {
+        match &*provider.rules() {
+            RuleSet::Domain(domains) => probe.rule_host.is_some_and(|host| domains.has(host)),
+            RuleSet::IpCidr(cidrs) => probe.dst_ip(true).is_some_and(|ip| cidrs.contains(ip)),
+            RuleSet::Classical { rules, .. } => rules
+                .iter()
+                .any(|rule| self.match_single_rule(rule, probe).is_some()),
+        }
+    }
+
     /// mihomo compat: logic.go `matchSubRules` — walk the named sub-rule
     /// group; nested SUB-RULE entries recurse (depth-capped so a cyclic group
-    /// definition can't overflow the stack under panic=abort); a matched
-    /// "PASS-RULE" target skips to the next rule in the group.
+    /// definition can't overflow the stack under panic=abort); a rule that
+    /// leads to PASS-RULE leaves the connection to the next one in the group.
     fn match_sub_rules_group(&self, name: &str, probe: &Probe<'_>, depth: usize) -> Option<Action> {
         if depth > 16 {
             return None;
@@ -1341,7 +1287,8 @@ impl RuleEngine {
                 self.match_single_rule(sub, probe)
             };
             if let Some(action) = action {
-                if matches!(&action, Action::Proxy(n) if n == "PASS-RULE") {
+                let passes = |outbounds: &dyn Outbounds| outbounds.passes_sub_rule(&action);
+                if probe.outbounds.is_some_and(passes) {
                     continue;
                 }
                 return Some(action);
@@ -1350,31 +1297,15 @@ impl RuleEngine {
         None
     }
 
-    /// Shared GEOIP / SRC-GEOIP payload check against one IP.
-    /// mihomo compat: the "lan" pseudo-country matches private/reserved IPs
-    /// without an mmdb lookup (geoip.go:105-107,154-162); Meta-geoip0 records
-    /// can carry multiple codes and match if ANY equals the payload
-    /// (geoip.go:87-93).
-    fn geoip_payload_matches(&self, ip: &IpAddr, payload: &str) -> bool {
-        if payload.eq_ignore_ascii_case("lan") {
-            return ip_is_lan(ip);
+    /// Whether an address is in a country, in lower case.
+    ///
+    /// mihomo compat: rules/common/geoip.go Match — `lan`, which takes no
+    /// database, are the private and reserved addresses.
+    pub fn is_in_country(&self, ip: &IpAddr, country: &str) -> bool {
+        match country {
+            "lan" => ip_is_lan(ip),
+            country => self.geodata.is_in_country(*ip, country),
         }
-        self.geoip_matcher
-            .lookup_codes(ip)
-            .iter()
-            .any(|c| c.eq_ignore_ascii_case(payload))
-    }
-
-    /// Shared IP-ASN / SRC-IP-ASN payload check against one IP.
-    fn asn_payload_matches(&self, ip: &IpAddr, rule: &ParsedRule) -> bool {
-        let Some(asn) = self.geoip_matcher.lookup_asn(ip) else {
-            return false;
-        };
-        let rule_asn = match &rule.prepared {
-            Prepared::Asn(v) => Some(*v),
-            _ => rule.payload.parse().ok(),
-        };
-        rule_asn == Some(asn)
     }
 
     pub fn rule_count(&self) -> usize {
@@ -1390,131 +1321,178 @@ impl RuleEngine {
         &self.rule_stats
     }
 
-    /// Get a reference to the GeoIP matcher (for DNS fallback filtering, etc.)
-    pub fn geoip_matcher(&self) -> &geoip::GeoIpMatcher {
-        &self.geoip_matcher
-    }
-
-    /// Get a reference to the GeoSite matcher (for DNS fake-ip-filter bypass).
-    pub fn geosite_matcher(&self) -> &geosite::GeoSiteMatcher {
-        &self.geosite_matcher
-    }
-
-    /// Get the record size for a GEOIP or GEOSITE rule.
-    /// mihomo compat: matches RuleGroup.GetRecodeSize() in the API.
-    /// Returns -1 for non-geo rules.
-    pub fn rule_record_size(&self, rule_type: &str, payload: &str) -> i64 {
-        match rule_type {
-            "GEOIP" | "SRC-GEOIP" => {
-                // mihomo compat: "lan" pseudorule has size 0
-                if payload.eq_ignore_ascii_case("lan") {
-                    0
-                } else {
-                    // maxminddb doesn't expose per-country record counts easily;
-                    // return 0 to indicate loaded but unknown count.
-                    if self.geoip_matcher.is_loaded() {
-                        0
-                    } else {
-                        -1
-                    }
-                }
-            }
-            "GEOSITE" => self.geosite_matcher.record_count(payload) as i64,
+    /// The number of entries in the geo database behind a rule; -1 for one of
+    /// another type.
+    ///
+    /// mihomo compat: hub/route/rules.go getRules with GetRecodeSize of the
+    /// rules GEOIP and GEOSITE.
+    pub fn rule_size(&self, rule: &ParsedRule) -> i64 {
+        match rule.kind {
+            RuleKind::GeoIp => self.geodata.country_size(&rule.payload) as i64,
+            RuleKind::GeoSite => self.geodata.site_size(&rule.payload) as i64,
             _ => -1,
         }
     }
 }
 
-/// Parse a rule from the main config (needTarget=true).
-/// Format: "TYPE,PAYLOAD,TARGET[,PARAMS...]" or "MATCH,TARGET"
-fn parse_rule(rule_str: &str) -> Result<ParsedRule> {
-    parse_rule_payload(rule_str, true)
-}
-
-/// Parse a rule from a provider file (needTarget=false).
-/// Format: "TYPE,PAYLOAD[,PARAMS...]" — no target.
-/// mihomo compat: ParseRulePayload(rule, false) puts everything after payload into params.
-fn parse_provider_rule(rule_str: &str) -> Result<ParsedRule> {
-    parse_rule_payload(rule_str, false)
-}
-
-/// Core rule parser matching mihomo's ParseRulePayload(ruleRaw, needTarget)
-/// (`rules/common/base.go:46-79`) plus the per-type validation mihomo does in
-/// the rule constructors (`rules/parser.go` ParseRule) — invalid payloads fail
-/// the config load instead of becoming silently inert rules.
-fn parse_rule_payload(rule_str: &str, need_target: bool) -> Result<ParsedRule> {
-    let trimmed = rule_str.trim();
-
-    let items: Vec<&str> = trimmed.split(',').map(|s| s.trim()).collect();
-    let rule_type = items[0].to_uppercase();
-
-    if items.len() == 1 {
-        return Err(anyhow::anyhow!("invalid rule format: {rule_str}"));
+#[cfg(test)]
+impl RuleEngine {
+    /// The engine for these rules and lists, which finds no file.
+    async fn new(
+        rules: &[RuleString],
+        providers: &HashMap<String, RuleProviderConfig>,
+    ) -> Result<Self> {
+        Self::in_home(Path::new("/nonexistent"), rules, providers)
     }
 
-    // MATCH rule: "MATCH,target" — no payload, no params.
-    if rule_type == "MATCH" {
-        return Ok(ParsedRule {
-            rule_type,
-            target: items[1].to_string(),
-            ..Default::default()
-        }
-        .finalized());
+    fn in_home(
+        home_dir: &Path,
+        rules: &[RuleString],
+        providers: &HashMap<String, RuleProviderConfig>,
+    ) -> Result<Self> {
+        let mut config = MiemieConfig::parse_str("{}")?;
+        config.rules = rules.to_vec();
+        config.rule_providers = providers.clone();
+        Self::from_config(&config, home_dir)
     }
+}
 
-    let mut rule = match rule_type.as_str() {
-        // mihomo compat (base.go:54-61): these payloads contain commas and
-        // take no params — the target is the LAST comma item, the payload is
-        // the rejoined middle. `DOMAIN-REGEX,^a{1,3}\.com$,Proxy` works.
+/// Parse a rule of the config: `TYPE,PAYLOAD,TARGET[,PARAMS...]`.
+///
+/// mihomo compat: config.go parseRules.
+fn parse_rule(line: &str) -> Result<ParsedRule> {
+    let rule = split_rule(line, true);
+    if rule.target.is_empty() {
+        anyhow::bail!("format invalid");
+    }
+    prepare_rule(rule)
+}
+
+/// Parse a rule of a list, `TYPE,PAYLOAD[,PARAMS...]`.
+///
+/// mihomo compat: rules/provider/classical_strategy.go payloadToRule.
+fn parse_provider_rule(line: &str) -> Result<ParsedRule> {
+    let rule = split_rule(line, false);
+    let rule_type = rule.rule_type.as_str();
+    if matches!(rule_type, "MATCH" | "RULE-SET" | "SUB-RULE") {
+        anyhow::bail!("unsupported rule type on classical rule-set: {rule_type}");
+    }
+    prepare_rule(rule)
+}
+
+/// Read the rules of a config, which calls the list `list`.
+///
+/// mihomo compat: config.go parseRules.
+fn parse_rules(
+    list: &str,
+    lines: &[RuleString],
+    providers: &HashMap<String, Arc<RuleProvider>>,
+) -> Result<Vec<ParsedRule>> {
+    let parse = |line| {
+        let rule = parse_rule(line)?;
+        check_rule_sets(&rule, providers)?;
+        Ok(rule)
+    };
+    let lines = lines.iter().enumerate();
+    lines
+        .map(|(idx, line)| {
+            parse(line)
+                .map_err(|e: anyhow::Error| anyhow::anyhow!("{list}[{idx}] [{line}] error: {e}"))
+        })
+        .collect()
+}
+
+/// Check that the providers a rule refers to, itself or from within a logic
+/// rule, are configured.
+///
+/// mihomo compat: config.go parseRules with Rule.ProviderNames.
+fn check_rule_sets(
+    rule: &ParsedRule,
+    providers: &HashMap<String, Arc<RuleProvider>>,
+) -> Result<()> {
+    if rule.kind == RuleKind::RuleSet && !providers.contains_key(&rule.payload) {
+        return Err(anyhow::anyhow!("rule set [{}] not found", rule.payload));
+    }
+    rule.sub_rules
+        .iter()
+        .try_for_each(|rule| check_rule_sets(rule, providers))
+}
+
+/// Take a rule apart.
+///
+/// mihomo compat: rules/common/base.go ParseRulePayload.
+fn split_rule(line: &str, has_target: bool) -> ParsedRule {
+    let mut items = line.split(',').map(str::trim);
+    let mut rule = ParsedRule {
+        rule_type: items.next().unwrap_or_default().to_uppercase(),
+        ..Default::default()
+    };
+    match rule.rule_type.as_str() {
+        "MATCH" => rule.target = items.next().unwrap_or_default().to_string(),
+        // There may be commas in the payload, and there are no parameters.
         "NOT" | "OR" | "AND" | "SUB-RULE" | "DOMAIN-REGEX" | "PROCESS-NAME-REGEX"
         | "PROCESS-PATH-REGEX" => {
-            let (payload_items, target) = if need_target {
-                (&items[1..items.len() - 1], items[items.len() - 1])
-            } else {
-                (&items[1..], "")
-            };
-            ParsedRule {
-                rule_type: rule_type.clone(),
-                payload: payload_items.join(","),
-                target: target.to_string(),
-                ..Default::default()
+            let mut items: Vec<&str> = items.collect();
+            if has_target {
+                rule.target = items.pop().unwrap_or_default().to_string();
             }
+            rule.payload = items.join(",");
         }
         _ => {
-            let payload = items[1].to_string();
-            let (target, params) = if items.len() > 2 {
-                if need_target {
-                    // Main config: item[2] = target, item[3..] = params
-                    (
-                        items[2].to_string(),
-                        items[3..].iter().map(|s| s.to_string()).collect(),
-                    )
-                } else {
-                    // Provider rule: no target, item[2..] = params (e.g. "no-resolve")
-                    (
-                        String::new(),
-                        items[2..].iter().map(|s| s.to_string()).collect(),
-                    )
-                }
-            } else {
-                (String::new(), vec![])
-            };
-            ParsedRule {
-                rule_type: rule_type.clone(),
-                payload,
-                target,
-                params,
-                ..Default::default()
+            rule.payload = items.next().unwrap_or_default().to_string();
+            if has_target {
+                rule.target = items.next().unwrap_or_default().to_string();
+            }
+            rule.params = items.map(str::to_string).collect();
+        }
+    }
+    rule
+}
+
+/// Check what a rule asks for, and prepare it to be matched. One that makes no
+/// sense is an error, or it would match nothing, or everything, in silence.
+///
+/// mihomo compat: rules/parser.go ParseRule and the constructors it calls.
+fn prepare_rule(mut rule: ParsedRule) -> Result<ParsedRule> {
+    let rule_type = rule.rule_type.as_str();
+    if rule.payload.is_empty() && rule_type != "MATCH" {
+        anyhow::bail!("missing subsequent parameters: {rule_type}");
+    }
+    match rule_type {
+        _ if rule_kind(rule_type) == RuleKind::Unknown => {
+            anyhow::bail!("unsupported rule type: {rule_type}");
+        }
+
+        // Pre-lowercase domain payloads (NOT regex — regex uses (?i) flag).
+        // mihomo compat: domain_wildcard.go:35 lowercases the pattern too, and
+        // geoip.go NewGEOIP the country.
+        "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "DOMAIN-WILDCARD" | "GEOIP"
+        | "SRC-GEOIP" => {
+            rule.payload = rule.payload.to_lowercase();
+        }
+
+        // mihomo compat: network_type.go NewNetworkType.
+        "NETWORK" => {
+            let networks = ["tcp", "udp"];
+            if !networks
+                .iter()
+                .any(|n| rule.payload.eq_ignore_ascii_case(n))
+            {
+                anyhow::bail!("unsupported network type, only TCP/UDP");
             }
         }
-    };
 
-    // Per-type construction/validation, mirroring mihomo's rule constructors.
-    match rule.rule_type.as_str() {
-        // Pre-lowercase domain payloads (NOT regex — regex uses (?i) flag).
-        // mihomo compat: domain_wildcard.go:35 lowercases the pattern too.
-        "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "DOMAIN-WILDCARD" => {
-            rule.payload = rule.payload.to_lowercase();
+        // mihomo compat: in_type.go NewInType.
+        "IN-TYPE" => {
+            for name in rule.payload.split('/').map(str::trim) {
+                if name.is_empty() {
+                    anyhow::bail!("in type couldn't be empty");
+                }
+                let name = name.to_uppercase();
+                if !IN_TYPES.contains(&name.as_str()) {
+                    anyhow::bail!("unknown type: {name}");
+                }
+            }
         }
 
         // mihomo compat: logic.go NewAND/NewOR/NewNOT parse each top-level
@@ -1584,6 +1562,12 @@ fn parse_rule_payload(rule_str: &str, need_target: bool) -> Result<ParsedRule> {
             }
         }
 
+        // mihomo compat: domain_regex.go NewDomainRegex and process.go
+        // NewProcess.
+        "DOMAIN-REGEX" | "PROCESS-NAME-REGEX" | "PROCESS-PATH-REGEX" => {
+            Pattern::ignoring_case(&rule.payload)?;
+        }
+
         _ => {}
     }
 
@@ -1598,6 +1582,10 @@ fn parse_rule_payload(rule_str: &str, need_target: bool) -> Result<ParsedRule> {
 /// sub-payload goes through the full rule parser with needTarget=false. MATCH
 /// and SUB-RULE are rejected inside logic rules (logic.go payloadToRule).
 fn parse_logic_sub_rules(payload: &str) -> Result<Vec<ParsedRule>> {
+    /// Rules within rules are parsed and matched recursively. Whoever writes a
+    /// list must not get to decide how much of the stack that takes.
+    const MAX_NESTING: usize = 100;
+
     if !payload.starts_with('(') || !payload.ends_with(')') {
         return Err(anyhow::anyhow!("payload format error"));
     }
@@ -1607,6 +1595,9 @@ fn parse_logic_sub_rules(payload: &str) -> Result<Vec<ParsedRule>> {
     let mut all_ranges: Vec<(usize, usize)> = Vec::new();
     for (i, ch) in payload.char_indices() {
         match ch {
+            '(' if stack.len() == MAX_NESTING => {
+                return Err(anyhow::anyhow!("too many parentheses in each other"));
+            }
             '(' => stack.push(i),
             ')' => {
                 let start = stack.pop().ok_or_else(|| anyhow::anyhow!("missing '('"))?;
@@ -1621,14 +1612,14 @@ fn parse_logic_sub_rules(payload: &str) -> Result<Vec<ParsedRule>> {
     all_ranges.sort_by_key(|&(s, _)| s);
 
     // findSubRuleRange(): skip the whole-payload range; keep ranges not
-    // strictly contained in an already-kept range (parents come first).
+    // contained in an already-kept one, which can only be the last.
     let whole = (0usize, payload.len() - 1);
     let mut kept: Vec<(usize, usize)> = Vec::new();
     for &(s, e) in &all_ranges {
         if (s, e) == whole {
             continue;
         }
-        if kept.iter().any(|&(ks, ke)| ks < s && ke > e) {
+        if kept.last().is_some_and(|&(_, last)| last > e) {
             continue;
         }
         kept.push((s, e));
@@ -1637,15 +1628,14 @@ fn parse_logic_sub_rules(payload: &str) -> Result<Vec<ParsedRule>> {
     let mut subs = Vec::with_capacity(kept.len());
     for (s, e) in kept {
         let sub_payload = &payload[s + 1..e];
-        let sub = parse_rule_payload(sub_payload, false)
-            .map_err(|_| anyhow::anyhow!("[{sub_payload}] format is error"))?;
-        if sub.rule_type == "MATCH" || sub.rule_type == "SUB-RULE" {
-            return Err(anyhow::anyhow!(
-                "unsupported rule type [{}] on logic rule",
-                sub.rule_type
-            ));
+        let sub = split_rule(sub_payload, false);
+        match sub.rule_type.as_str() {
+            "MATCH" | "SUB-RULE" => {
+                anyhow::bail!("unsupported rule type [{}] on logic rule", sub.rule_type)
+            }
+            "" => anyhow::bail!("[{sub_payload}] format is error"),
+            _ => subs.push(prepare_rule(sub)?),
         }
-        subs.push(sub);
     }
     Ok(subs)
 }
@@ -1730,72 +1720,15 @@ fn ip_is_lan(ip: &IpAddr) -> bool {
     }
 }
 
-/// mihomo compat: unsigned range-list parser (`common/utils/ranges.go`
-/// newIntRanges + `range.go` newIntRange). "" and "*" yield an empty list
-/// (`IntRanges.Check` treats empty as match-all); ',' is normalized to '/';
-/// at most 28 ranges; "a-b" with inverted bounds is swapped (NewRange); Go's
-/// `T(val)` conversion truncates, so out-of-range values wrap like mihomo.
-fn parse_unsigned_ranges(spec: &str, bits: u32) -> Result<Vec<(u64, u64)>> {
-    let spec = spec.trim();
-    if spec.is_empty() || spec == "*" {
-        return Ok(vec![]);
-    }
-    let normalized = spec.replace(',', "/");
-    let parts: Vec<&str> = normalized.split('/').collect();
-    if parts.len() > 28 {
-        return Err(anyhow::anyhow!(
-            "intRanges error, too many ranges to use, maximum support 28 ranges"
-        ));
-    }
-    let mask: u64 = if bits >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << bits) - 1
-    };
-    let parse_one = |s: &str| -> Result<u64> {
-        s.trim_matches(|c| c == '[' || c == ']' || c == ' ')
-            .parse::<u64>()
-            .map(|v| v & mask)
-            .map_err(|_| anyhow::anyhow!("invalid range: {s}"))
-    };
-    let mut ranges = Vec::new();
-    for part in parts {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        let seg: Vec<&str> = part.split('-').collect();
-        match seg.len() {
-            1 => {
-                let v = parse_one(seg[0])?;
-                ranges.push((v, v));
-            }
-            2 => {
-                let a = parse_one(seg[0])?;
-                let b = parse_one(seg[1])?;
-                ranges.push(if a > b { (b, a) } else { (a, b) });
-            }
-            _ => return Err(anyhow::anyhow!("invalid range: {part}")),
-        }
-    }
-    Ok(ranges)
-}
-
 /// Parse a port spec ("80", "80/443", "1000-2000", combined) into ranges.
 /// mihomo compat: port.go NewPort errors on invalid or empty specs.
 fn parse_port_ranges(spec: &str) -> Result<Vec<(u16, u16)>> {
-    Ok(parse_unsigned_ranges(spec, 16)?
-        .into_iter()
-        .map(|(a, b)| (a as u16, b as u16))
-        .collect())
+    ranges::parse(spec, |port| port as u16)
 }
 
 /// Parse a u32 range spec (UID / DSCP rules).
 fn parse_u32_ranges(spec: &str) -> Result<Vec<(u32, u32)>> {
-    Ok(parse_unsigned_ranges(spec, 32)?
-        .into_iter()
-        .map(|(a, b)| (a as u32, b as u32))
-        .collect())
+    ranges::parse(spec, |number| number as u32)
 }
 
 /// Check if a port matches a mihomo-style port spec. Used for rules without a
@@ -1803,44 +1736,13 @@ fn parse_u32_ranges(spec: &str) -> Result<Vec<(u32, u32)>> {
 /// empty ranges match everything; an unparseable spec never matches (the main
 /// config path rejects it at load).
 fn port_matches(port: u16, spec: &str) -> bool {
-    match parse_port_ranges(spec) {
-        Ok(ranges) if ranges.is_empty() => true,
-        Ok(ranges) => port_matches_pre(port, &ranges),
-        Err(_) => false,
-    }
+    parse_port_ranges(spec).is_ok_and(|ranges| ranges::contains(&ranges, port))
 }
 
-/// Fast port matching against pre-parsed ranges (avoids re-parsing per match).
-#[inline]
-fn port_matches_pre(port: u16, ranges: &[(u16, u16)]) -> bool {
-    ranges
-        .iter()
-        .any(|&(start, end)| port >= start && port <= end)
-}
-
-/// mihomo compat: `IntRanges.Check` — empty ranges match everything.
-#[inline]
-fn u32_ranges_check(value: u32, ranges: &[(u32, u32)]) -> bool {
-    ranges.is_empty()
-        || ranges
-            .iter()
-            .any(|&(start, end)| value >= start && value <= end)
-}
-
-/// Match a domain against a regex pattern using the `regex` crate.
+/// Match a domain against a regex pattern.
 /// mihomo compat: uses case-insensitive matching (regexp2.IgnoreCase).
 fn match_domain_regex(pattern: &str, domain: &str) -> bool {
-    // Add (?i) for case-insensitive matching if not already present
-    let pat = if pattern.starts_with("(?i)") {
-        pattern.to_string()
-    } else {
-        format!("(?i){pattern}")
-    };
-    if let Ok(re) = Regex::new(&pat) {
-        re.is_match(domain)
-    } else {
-        false
-    }
+    Pattern::ignoring_case(pattern).is_ok_and(|pattern| pattern.is_match(domain))
 }
 
 /// Fallback CIDR check for rules without a pre-parsed index (logic sub-rules).
@@ -1894,12 +1796,22 @@ fn check_ip_suffix(ip: &IpAddr, suffix: &str) -> bool {
     PreParsedSuffix::parse(suffix).is_some_and(|s| s.matches(ip))
 }
 
-fn default_home_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("CLASH_HOME_DIR") {
-        return PathBuf::from(dir);
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::dat::test_support::file;
+    use super::geoip::test_support::mmdb;
+    use super::geosite::test_support::entry;
+
+    /// A Country.mmdb that has this network in China.
+    pub(crate) fn countries(network: &str) -> Vec<u8> {
+        mmdb("sing-geoip", &[(network, "cn".into())])
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
-    PathBuf::from(home).join(".config").join("mihomo")
+
+    /// A GeoSite.dat with these lists, each of one domain and all below it.
+    pub(crate) fn geosite(lists: &[(&str, &str)]) -> Vec<u8> {
+        let list = |(name, domain): &(&str, &str)| file(&[(name, &[entry(2, domain, &[])])]);
+        lists.iter().flat_map(list).collect()
+    }
 }
 
 #[cfg(test)]
@@ -2054,6 +1966,42 @@ mod tests {
             engine.match_rules(&public),
             Action::Proxy("Proxy".to_string())
         );
+    }
+
+    /// Regression: only the rules of the config itself had the databases they
+    /// need, and any rule with the word GEOIP in it had them all loaded.
+    #[tokio::test]
+    async fn all_rules_have_what_they_look_up() {
+        let config = MiemieConfig::parse_str(
+            r#"
+rules:
+- GEOIP,LAN,DIRECT
+- DOMAIN-KEYWORD,geosite,DIRECT
+- GEOIP,CN,DIRECT
+- AND,((GEOSITE,cn),(NOT,((IP-ASN,13335)))),DIRECT
+- SUB-RULE,(GEOSITE,gate),more
+sub-rules:
+  more: ['SRC-GEOIP,US,DIRECT', 'GEOSITE,Google@cn,DIRECT']
+rule-providers:
+  list: {type: inline, behavior: classical, payload: ['OR,((GEOSITE,!cn),(SRC-IP-ASN,7))']}
+"#,
+        );
+        let engine = RuleEngine::from_config(&config.unwrap(), Path::new("/nonexistent")).unwrap();
+        let set = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let of_dns = Lookups {
+            sites: set(&["private"]),
+            ..Default::default()
+        };
+        assert_eq!(
+            engine.geo_lookups(of_dns),
+            Lookups {
+                countries: set(&["cn", "us"]),
+                asns: set(&["13335", "7"]),
+                sites: set(&["!cn", "Google@cn", "cn", "gate", "private"]),
+            }
+        );
+        let engine = engine_of(&["GEOIP,lan,DIRECT", "DOMAIN,geoip.cn,DIRECT"]).await;
+        assert_eq!(engine.geo_lookups(Lookups::default()), Lookups::default());
     }
 
     #[tokio::test]
@@ -2279,9 +2227,17 @@ mod tests {
             domain: Some("random.xyz".to_string()),
             ..Default::default()
         };
-        let skip = |action: &Action| *action != proxy("NoUdp");
+        struct NoUdp;
+        impl Outbounds for NoUdp {
+            fn skips(&self, target: &Action) -> bool {
+                *target == proxy("NoUdp")
+            }
+            fn passes_sub_rule(&self, _: &Action) -> bool {
+                false
+            }
+        }
         let (action, _, _) = engine
-            .match_rules_resolving(&mut meta, Some(&skip), |_| async {
+            .match_rules_resolving(&mut meta, Some(&NoUdp), |_| async {
                 Some("1.2.3.4".parse().unwrap())
             })
             .await;
@@ -2423,7 +2379,7 @@ mod tests {
                 r"DOMAIN-REGEX,^ex\d+\.com$,Proxy".to_string(),
             ],
         );
-        engine.set_sub_rules(&sub_rules);
+        engine.set_sub_rules(&sub_rules).unwrap();
 
         // The regex is compiled into the rule itself at parse time.
         let grp = engine.sub_rules.get("grp").expect("group loaded");
@@ -2442,7 +2398,7 @@ mod tests {
 
         // PROCESS-NAME-REGEX matches too (case-insensitive, mihomo IgnoreCase).
         let meta = RuleMetadata {
-            process_name: Some("CURL".to_string()),
+            process: named("CURL"),
             network: "tcp",
             ..Default::default()
         };
@@ -2542,6 +2498,43 @@ mod tests {
         assert!(parse_rule("DSCP,100,Proxy").is_err()); // > 63
     }
 
+    /// mihomo compat: uid.go and dscp.go Match — an unknown user is taken for
+    /// root, whom no rule matches. A datagram that asks for no class of service
+    /// has class 0, which a rule may match.
+    #[tokio::test]
+    async fn rules_about_users_and_classes_of_service() {
+        let engine = engine_of(&["UID,0-1000,User", "DSCP,0-10/46,Class", "MATCH,DIRECT"]).await;
+        for (uid, dscp, action) in [
+            (1000, 46, proxy("User")),
+            (0, 46, proxy("Class")),
+            (0, 0, proxy("Class")),
+            (1001, 11, Action::Direct),
+        ] {
+            let metadata = RuleMetadata {
+                process: of_user(uid),
+                dscp,
+                ..Default::default()
+            };
+            assert_eq!(engine.match_rules(&metadata), action, "{uid} {dscp}");
+        }
+    }
+
+    /// mihomo compat: process.go Match — the name of an unknown process is
+    /// empty, not missing.
+    #[tokio::test]
+    async fn patterns_may_match_an_unknown_process() {
+        for (rule, matches) in [
+            ("PROCESS-NAME-REGEX,^(?!curl).*$,REJECT", true),
+            ("PROCESS-PATH-WILDCARD,*,REJECT", true),
+            ("PROCESS-PATH-REGEX,.,REJECT", false),
+            ("PROCESS-NAME,curl,REJECT", false),
+        ] {
+            let engine = engine_of(&[rule, "MATCH,DIRECT"]).await;
+            let action = engine.match_rules(&RuleMetadata::default());
+            assert_eq!(action == Action::Reject, matches, "{rule}");
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Domain regex with real regex crate tests
     // -----------------------------------------------------------------------
@@ -2569,55 +2562,582 @@ mod tests {
         assert!(match_domain_regex("example.com", "exampleXcom"));
     }
 
+    /// Regression: such a rule was accepted and matched nothing.
+    ///
+    /// mihomo compat: domain_regex.go and process.go use regexp2, and an
+    /// invalid pattern fails the load.
+    #[tokio::test]
+    async fn regex_rules_may_look_around() {
+        let lines: Vec<RuleString> = [
+            r"DOMAIN-REGEX,^(?!www\.).*\.Example\.com$,Proxy",
+            "PROCESS-NAME-REGEX,^(?!curl).*$,REJECT",
+        ]
+        .map(RuleString::from)
+        .to_vec();
+        let engine = RuleEngine::new(&lines, &HashMap::new()).await.unwrap();
+        for (domain, process, action) in [
+            (
+                "api.example.com",
+                "wget",
+                Action::Proxy("Proxy".to_string()),
+            ),
+            ("www.example.com", "wget", Action::Reject),
+            ("www.example.com", "Curl", Action::Direct),
+        ] {
+            let metadata = RuleMetadata {
+                domain: Some(domain.to_string()),
+                process: named(process),
+                ..Default::default()
+            };
+            assert_eq!(engine.match_rules(&metadata), action, "{domain} {process}");
+        }
+        for kind in ["DOMAIN-REGEX", "PROCESS-NAME-REGEX", "PROCESS-PATH-REGEX"] {
+            assert!(parse_rule(&format!("{kind},(,DIRECT")).is_err(), "{kind}");
+        }
+    }
+
     #[test]
     fn match_domain_regex_invalid_pattern_returns_false() {
         // Invalid regex should not panic, just return false
         assert!(!match_domain_regex("[invalid", "example.com"));
     }
 
-    /// Backs the `/providers/rules` REST API. We rely on the engine
-    /// capturing real ruleCount + updatedAt at construction time so the
-    /// dashboard sees genuine numbers, not zeros and empty strings.
+    /// Backs the `/providers/rules` REST API: the dashboard is to see genuine
+    /// numbers, not zeros and empty strings.
     #[tokio::test]
     async fn provider_info_captures_rule_count_and_timestamp() {
-        // Create a file provider on disk with three domain entries so the
-        // engine can `load()` real rules and surface a real count.
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("rules.txt");
-        std::fs::write(&file, "example.com\ngoogle.com\nyoutube.com\n").unwrap();
-
-        let mut providers = HashMap::new();
-        providers.insert(
-            "domestic".to_string(),
-            RuleProviderConfig {
-                provider_type: "file".to_string(),
-                behavior: Some("domain".to_string()),
-                url: None,
-                path: Some(file.to_string_lossy().to_string()),
-                interval: None,
-                format: Some("text".to_string()),
-                extra: HashMap::new(),
-            },
-        );
-        let rules = vec!["RULE-SET,domestic,DIRECT".to_string()];
-        let before_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let path = dir.path().join("rules.txt");
+        std::fs::write(&path, "example.com\ngoogle.com\nyoutube.com\n").unwrap();
+        // mihomo compat: a file on disk is as old as its date says.
+        let written = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1 << 30);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
             .unwrap()
-            .as_secs();
+            .set_modified(written)
+            .unwrap();
 
-        let engine = RuleEngine::new(&rules, &providers).await.unwrap();
-        let info = engine.provider_info();
+        let yaml = "{domestic: {type: file, behavior: domain, format: text, path: rules.txt}}";
+        let providers = serde_yaml::from_str(yaml).unwrap();
+        let rules = vec!["RULE-SET,domestic,DIRECT".to_string()];
+        let engine = RuleEngine::in_home(dir.path(), &rules, &providers).unwrap();
 
-        let pi = info.get("domestic").expect("provider info must be present");
-        assert_eq!(pi.name, "domestic");
-        assert_eq!(pi.vehicle_type, "File");
-        assert_eq!(pi.behavior, "domain");
-        assert_eq!(pi.format, "text");
-        assert_eq!(pi.rule_count, 3, "must reflect real rule count, not 0");
-        assert!(
-            pi.updated_at_unix >= before_unix,
-            "updated_at must be set to load time, not 0"
-        );
+        let provider = &engine.providers()["domestic"];
+        assert_eq!(provider.name(), "domestic");
+        assert_eq!(provider.vehicle_type(), "File");
+        assert_eq!(provider.behavior().as_str(), "Domain");
+        assert_eq!(provider.format(), Some("TextRule"));
+        assert_eq!(provider.rule_count(), 3);
+        assert_eq!(provider.updated_at(), Some(written));
+    }
+
+    // RULE-SET.
+
+    /// An engine with these rules and `inline` providers, each written as
+    /// `name: behavior: entries`.
+    async fn engine_with(rules: &[&str], providers: &[(&str, &str, &[&str])]) -> RuleEngine {
+        let rules: Vec<RuleString> = rules.iter().map(|r| r.to_string()).collect();
+        RuleEngine::new(&rules, &inline_providers(providers))
+            .await
+            .unwrap()
+    }
+
+    fn inline_providers(
+        providers: &[(&str, &str, &[&str])],
+    ) -> HashMap<String, RuleProviderConfig> {
+        let config = |behavior: &str, entries: &[&str]| {
+            let config = serde_json::json!({
+                "type": "inline", "behavior": behavior, "payload": entries,
+            });
+            serde_json::from_value(config).unwrap()
+        };
+        providers
+            .iter()
+            .map(|(name, behavior, entries)| (name.to_string(), config(behavior, entries)))
+            .collect()
+    }
+
+    fn to_host(host: &str) -> RuleMetadata {
+        RuleMetadata {
+            domain: Some(host.to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn named(process: &str) -> Process {
+        Process {
+            name: process.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn at_path(path: &str) -> Process {
+        Process {
+            path: path.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn of_user(uid: u32) -> Process {
+        Process {
+            uid,
+            ..Default::default()
+        }
+    }
+
+    /// mihomo compat: config.go parseFakeIPRules, component/fakeip/skipper.go —
+    /// the first rule about a name decides, and a name no rule is about gets a
+    /// fake IP.
+    #[tokio::test]
+    async fn the_fake_ip_filter_as_rules() {
+        let engine = engine_with(
+            &["MATCH,DIRECT"],
+            &[
+                ("cn", "domain", &["+.baidu.com"]),
+                (
+                    "mixed",
+                    "classical",
+                    &["DOMAIN,a.mixed", "IP-CIDR,10.0.0.0/8"],
+                ),
+                ("lan", "ipcidr", &["10.0.0.0/8"]),
+            ],
+        )
+        .await;
+        let parse = |lines: &[&str]| {
+            let lines: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+            engine.parse_fake_ip_rules(&lines)
+        };
+
+        let rules = parse(&[
+            "DOMAIN,www.baidu.com,fake-ip",
+            "RULE-SET,cn,real-ip",
+            "RULE-SET,mixed,Real-IP",
+            "DOMAIN-SUFFIX,lan,real-ip",
+            "MATCH,fake-ip",
+        ])
+        .unwrap();
+        for (domain, is_real) in [
+            ("www.baidu.com", false),
+            ("tieba.baidu.com", true),
+            ("a.mixed", true),
+            ("NAS.lan", true),
+            ("www.google.com", false),
+        ] {
+            assert_eq!(engine.keeps_real_ip(&rules, domain), is_real, "{domain}");
+        }
+        assert!(!engine.keeps_real_ip(&rules[..1], "www.google.com"));
+
+        for (line, error) in [
+            (
+                "DOMAIN,a.example,DIRECT",
+                "invalid action 'direct', must be 'fake-ip' or 'real-ip'",
+            ),
+            ("RULE-SET,gone,real-ip", "rule set [gone] not found"),
+            (
+                "RULE-SET,lan,real-ip",
+                "rule-set behavior is IPCIDR, must be domain or classical",
+            ),
+            (
+                "IP-CIDR,10.0.0.0/8,real-ip",
+                "rule type 'IP-CIDR' not supported, only domain-based rules allowed",
+            ),
+        ] {
+            let expected = format!("dns.fake-ip-filter[1] [{line}] error: {error}");
+            let outcome = parse(&["DOMAIN,b.example,real-ip", line]);
+            assert_eq!(outcome.unwrap_err().to_string(), expected);
+        }
+    }
+
+    /// mihomo compat: a RULE-SET rule is one rule, reported by the name of its
+    /// provider, and any number of rules may refer to a provider.
+    #[tokio::test]
+    async fn a_rule_set_is_one_rule_that_names_its_provider() {
+        let engine = engine_with(
+            &[
+                "AND,((RULE-SET,cn),(DST-PORT,8443)),Special",
+                "RULE-SET,cn,DIRECT",
+                "MATCH,Proxy",
+            ],
+            &[("cn", "domain", &["+.baidu.com", "time.*.com", "qq.com"])],
+        )
+        .await;
+        assert_eq!(engine.rule_count(), 3);
+
+        let by_list = (Action::Direct, "RULE-SET".to_string(), "cn".to_string());
+        for host in ["www.baidu.com", "time.apple.com", "qq.com"] {
+            assert_eq!(engine.match_rules_detailed(&to_host(host)), by_list);
+        }
+        for host in ["www.qq.com", "time.a.b.com", "example.com"] {
+            assert_eq!(engine.match_rules(&to_host(host)), proxy("Proxy"), "{host}");
+        }
+        let special = RuleMetadata {
+            dst_port: 8443,
+            ..to_host("qq.com")
+        };
+        assert_eq!(engine.match_rules(&special), proxy("Special"));
+    }
+
+    /// Regression: RULE-SET never matched inside AND, OR and sub-rules, and
+    /// NOT around one always did.
+    #[tokio::test]
+    async fn a_rule_set_matches_inside_logic_and_sub_rules() {
+        let mut engine = engine_with(
+            &[
+                "OR,((RULE-SET,ads),(DOMAIN,extra.example)),REJECT",
+                "SUB-RULE,(NETWORK,tcp),group",
+                "NOT,((RULE-SET,cn)),Abroad",
+                "MATCH,DIRECT",
+            ],
+            &[
+                ("ads", "domain", &["+.ads.example"]),
+                ("cn", "domain", &["+.cn"]),
+                ("video", "classical", &["DOMAIN-SUFFIX,video.example"]),
+            ],
+        )
+        .await;
+        let groups = HashMap::from([(
+            "group".to_string(),
+            vec!["RULE-SET,video,Video".to_string()],
+        )]);
+        engine.set_sub_rules(&groups).unwrap();
+
+        for (host, action) in [
+            ("a.ads.example", Action::Reject),
+            ("extra.example", Action::Reject),
+            ("a.video.example", proxy("Video")),
+            ("a.cn", Action::Direct),
+            ("example.com", proxy("Abroad")),
+        ] {
+            let metadata = RuleMetadata {
+                network: "tcp",
+                ..to_host(host)
+            };
+            assert_eq!(engine.match_rules(&metadata), action, "{host}");
+        }
+    }
+
+    /// Regression: matching a list that refers to itself, or to one that refers
+    /// to it, ran out of stack, which ends the process.
+    #[tokio::test]
+    async fn lists_that_refer_to_themselves_do_no_harm() {
+        let engine = engine_with(
+            &["RULE-SET,one,One", "RULE-SET,two,Two", "MATCH,DIRECT"],
+            &[
+                (
+                    "one",
+                    "classical",
+                    &[
+                        "AND,((RULE-SET,one),(NETWORK,tcp))",
+                        "OR,((RULE-SET,two),(DOMAIN,one.example))",
+                    ],
+                ),
+                (
+                    "two",
+                    "classical",
+                    &[
+                        "AND,((RULE-SET,one),(DOMAIN,one.example))",
+                        "DOMAIN,two.example",
+                        // Twice in a row is no harm.
+                        "AND,((RULE-SET,names),(RULE-SET,names))",
+                    ],
+                ),
+                ("names", "domain", &["+.names.example"]),
+            ],
+        )
+        .await;
+        for (host, action) in [
+            ("one.example", proxy("One")),
+            ("two.example", proxy("One")),
+            ("a.names.example", proxy("One")),
+            ("example.com", Action::Direct),
+        ] {
+            assert_eq!(engine.match_rules(&to_host(host)), action, "{host}");
+        }
+    }
+
+    /// Regression: a rule may come from a list of someone else. One with very
+    /// many parentheses in each other ran out of stack, one with very many next
+    /// to each other took minutes.
+    #[test]
+    fn rules_in_rules_have_a_limit() {
+        let nested = |depth: usize| {
+            let (open, close) = ("NOT,((".repeat(depth), "))".repeat(depth));
+            parse_rule(&format!("{open}NETWORK,tcp{close},DIRECT"))
+        };
+        assert!(nested(40).is_ok());
+        for depth in [60, 100_000] {
+            assert!(nested(depth).is_err(), "{depth}");
+        }
+
+        // This took more than a minute.
+        let start = std::time::Instant::now();
+        let many = "(NETWORK,tcp),".repeat(300_000);
+        let rule = parse_rule(&format!("OR,({}),DIRECT", many.trim_end_matches(','))).unwrap();
+        assert_eq!(rule.sub_rules.len(), 300_000);
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+    }
+
+    /// Regression: these were taken for rules. One with nothing to look for
+    /// matched every host there is, the others none, both without a word. The
+    /// messages are those of mihomo.
+    #[test]
+    fn rules_that_make_no_sense_are_refused() {
+        for (rule, expected) in [
+            ("DOMAIN,a.example", "format invalid"),
+            (
+                "DOMAIN-REGEX,DIRECT",
+                "missing subsequent parameters: DOMAIN-REGEX",
+            ),
+            ("MATCH", "format invalid"),
+            (
+                "DOMAIN-KEYWORD,,DIRECT",
+                "missing subsequent parameters: DOMAIN-KEYWORD",
+            ),
+            (
+                "DOMAIN-SUFIX,a.cn,DIRECT",
+                "unsupported rule type: DOMAIN-SUFIX",
+            ),
+            (
+                "NETWORK,icmp,DIRECT",
+                "unsupported network type, only TCP/UDP",
+            ),
+            ("IN-TYPE,http/,DIRECT", "in type couldn't be empty"),
+            ("IN-TYPE,http/smtp,DIRECT", "unknown type: SMTP"),
+            (
+                "AND,((DOMAIN,a),(FOO,x)),DIRECT",
+                "unsupported rule type: FOO",
+            ),
+            (
+                "AND,((DOMAIN,a),(MATCH,x)),DIRECT",
+                "unsupported rule type [MATCH] on logic rule",
+            ),
+            (
+                "NOT,((DOMAIN,)),DIRECT",
+                "missing subsequent parameters: DOMAIN",
+            ),
+            ("IP-CIDR,1.1.1.1/33,DIRECT", "payloadRule error: 1.1.1.1/33"),
+            (
+                "SRC-IP-SUFFIX,1.1.1.1/08,DIRECT",
+                "payloadRule error: 1.1.1.1/08",
+            ),
+        ] {
+            assert_eq!(
+                parse_rule(rule).unwrap_err().to_string(),
+                expected,
+                "{rule}"
+            );
+        }
+        for rule in [
+            "IN-TYPE,socks/Inner/mieru,DIRECT",
+            "NETWORK,TCP,DIRECT",
+            "match,DIRECT",
+        ] {
+            parse_rule(rule).expect(rule);
+        }
+        for (rule, expected) in [
+            (
+                "DOMAIN-KEYWORD,",
+                "missing subsequent parameters: DOMAIN-KEYWORD",
+            ),
+            (
+                "DOMAIN-KEYWORD",
+                "missing subsequent parameters: DOMAIN-KEYWORD",
+            ),
+            (
+                "MATCH",
+                "unsupported rule type on classical rule-set: MATCH",
+            ),
+        ] {
+            assert_eq!(parse_provider_rule(rule).unwrap_err().to_string(), expected);
+        }
+    }
+
+    /// Regression: a target nobody knows, a typo for example, made every
+    /// connection of the rule fail, where mihomo names the rule and stops.
+    #[tokio::test]
+    async fn every_rule_leads_somewhere() {
+        let check = |sub_rules: &str, rules: &str| {
+            let yaml = format!("sub-rules: {{{sub_rules}}}\nrules: [{rules}]");
+            let config = MiemieConfig::parse_str(&yaml).unwrap();
+            let engine = RuleEngine::from_config(&config, Path::new("/nonexistent"))?;
+            engine.check_targets(&config, |name| matches!(name, "DIRECT" | "Proxy"))
+        };
+        for (sub_rules, rules, expected) in [
+            (
+                "",
+                "'DOMAIN,a.cn,DIRECT', 'MATCH,DIRCT'",
+                "rules[1] [MATCH,DIRCT] error: proxy [DIRCT] not found",
+            ),
+            (
+                "some: ['MATCH,DIRECT']",
+                "'SUB-RULE,(NETWORK,tcp),sone'",
+                "rules[0] [SUB-RULE,(NETWORK,tcp),sone] error: sub-rule [sone] not found",
+            ),
+            (
+                "some: ['NETWORK,udp,Proxy', 'MATCH,some']",
+                "",
+                "sub-rules[some][1] [MATCH,some] error: proxy [some] not found",
+            ),
+            (
+                "some: ['NETWORK,ip,Proxy']",
+                "",
+                "sub-rules[some][0] [NETWORK,ip,Proxy] error: unsupported network type, only TCP/UDP",
+            ),
+            (
+                "a: ['SUB-RULE,(NETWORK,tcp),b'], b: ['MATCH,DIRECT', 'SUB-RULE,(NETWORK,tcp),c'], c: ['SUB-RULE,(NETWORK,udp),b']",
+                "",
+                "sub-rule error: circular references [b->c->b]",
+            ),
+            ("'': ['MATCH,DIRECT']", "", "sub-rule name is empty"),
+        ] {
+            let error = check(sub_rules, rules).unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
+        let nested = "a: ['SUB-RULE,(NETWORK,tcp),b', 'MATCH,Proxy'], b: ['MATCH,DIRECT']";
+        check(
+            nested,
+            "'SUB-RULE,(NETWORK,tcp),a', 'SUB-RULE,(NETWORK,udp),b'",
+        )
+        .unwrap();
+    }
+
+    /// mihomo compat: config.go parseRules, parseSubRules, logic.go ParseRule.
+    #[tokio::test]
+    async fn an_unknown_rule_set_fails_the_load() {
+        for rule in [
+            "RULE-SET,cn2,DIRECT",
+            "AND,((NETWORK,tcp),(NOT,((RULE-SET,cn2)))),DIRECT",
+        ] {
+            let providers = inline_providers(&[("cn", "domain", &["+.cn"])]);
+            let error = RuleEngine::new(&[rule.to_string()], &providers).await;
+            let error = error.err().expect(rule).to_string();
+            assert_eq!(
+                error,
+                format!("rules[0] [{rule}] error: rule set [cn2] not found")
+            );
+
+            let mut engine = engine_with(&["MATCH,DIRECT"], &[]).await;
+            let groups = HashMap::from([("group".to_string(), vec![rule.to_string()])]);
+            assert!(engine.set_sub_rules(&groups).is_err());
+        }
+    }
+
+    /// mihomo compat: rule_set.go Match — the host is resolved for the rules
+    /// of the list as for any other, unless the reference says `no-resolve`.
+    #[tokio::test]
+    async fn a_rule_set_of_addresses_resolves_the_host() {
+        let lists: &[(&str, &str, &[&str])] = &[
+            ("cidr", "ipcidr", &["1.2.3.0/24", "2001:db8::/32"]),
+            ("classical", "classical", &["IP-CIDR,1.2.3.0/24"]),
+        ];
+        for list in ["cidr", "classical"] {
+            let plain = format!("RULE-SET,{list},DIRECT");
+            let engine = engine_with(&[&plain, "MATCH,Proxy"], lists).await;
+            let ip = "1.2.3.4".parse().unwrap();
+            assert_eq!(
+                resolving(&engine, "a.example", Some("1.2.3.4")).await,
+                (Action::Direct, 1, Some(ip)),
+                "{list}"
+            );
+
+            let unresolved = format!("RULE-SET,{list},DIRECT,no-resolve");
+            let engine = engine_with(&[&unresolved, "MATCH,Proxy"], lists).await;
+            assert_eq!(
+                resolving(&engine, "a.example", Some("1.2.3.4")).await,
+                (proxy("Proxy"), 0, None),
+                "{list}"
+            );
+            let to_ip = RuleMetadata {
+                dst_ip: Some(ip),
+                ..Default::default()
+            };
+            assert_eq!(engine.match_rules(&to_ip), Action::Direct, "{list}");
+        }
+    }
+
+    /// mihomo compat: rule_set.go Match swaps source and destination for a
+    /// reference with `src`.
+    #[tokio::test]
+    async fn a_rule_set_can_be_about_the_source() {
+        let engine = engine_with(
+            &["RULE-SET,lan,DIRECT,src", "MATCH,Proxy"],
+            &[("lan", "ipcidr", &["192.168.0.0/16"])],
+        )
+        .await;
+        let metadata = |src: &str, dst: &str| RuleMetadata {
+            src_ip: Some(src.parse().unwrap()),
+            dst_ip: Some(dst.parse().unwrap()),
+            ..Default::default()
+        };
+        let from = metadata("192.168.1.2", "8.8.8.8");
+        assert_eq!(engine.match_rules(&from), Action::Direct);
+        let to = metadata("8.8.8.8", "192.168.1.2");
+        assert_eq!(engine.match_rules(&to), proxy("Proxy"));
+    }
+
+    /// Only then is it looked up, see `find-process-mode: strict`.
+    #[tokio::test]
+    async fn some_rules_ask_for_the_process() {
+        let lists: &[(&str, &str, &[&str])] = &[
+            ("names", "domain", &["process.example"]),
+            (
+                "mixed",
+                "classical",
+                &["DOMAIN,a.example", "PROCESS-NAME,curl"],
+            ),
+        ];
+        for (rule, providers, asks) in [
+            ("DOMAIN,process.example,DIRECT", 0, false),
+            ("PROCESS-PATH-REGEX,^/opt/,DIRECT", 0, true),
+            ("UID,1000,DIRECT", 0, true),
+            (
+                "AND,((NETWORK,udp),(NOT,((PROCESS-NAME,curl)))),DIRECT",
+                0,
+                true,
+            ),
+            ("RULE-SET,names,DIRECT", 1, false),
+            ("RULE-SET,mixed,DIRECT", 2, true),
+        ] {
+            let engine = engine_with(&[rule], &lists[..providers]).await;
+            assert_eq!(engine.asks_for_process(), asks, "{rule}");
+        }
+        let mut engine = engine_of(&["SUB-RULE,(NETWORK,tcp),group"]).await;
+        let group = HashMap::from([("group".into(), vec!["PROCESS-NAME,curl,DIRECT".into()])]);
+        assert!(!engine.asks_for_process());
+        engine.set_sub_rules(&group).unwrap();
+        assert!(engine.asks_for_process());
+    }
+
+    /// Regression: the lists were read once, at start. An update has to reach
+    /// the engine in use, and the DNS filters that share the provider.
+    #[tokio::test]
+    async fn an_update_reaches_the_engine_in_use() {
+        let home = tempfile::tempdir().unwrap();
+        let write = |content: &str| std::fs::write(home.path().join("list"), content).unwrap();
+        write("payload: [old.example]");
+        let yaml = "{list: {type: file, behavior: domain, path: list}}";
+        let providers = serde_yaml::from_str(yaml).unwrap();
+        let rules = ["RULE-SET,list,DIRECT", "MATCH,Proxy"].map(str::to_string);
+        let engine = RuleEngine::in_home(home.path(), &rules, &providers).unwrap();
+        let direct = |host: &str| {
+            let direct = engine.match_rules(&to_host(host)) == Action::Direct;
+            assert_eq!(engine.provider_domain_match("list", host), direct);
+            direct
+        };
+        assert!(direct("old.example") && !direct("new.example"));
+
+        let http = HttpClient::default();
+        write("payload: [new.example, newer.example]");
+        engine.providers()["list"].update(&http).await.unwrap();
+        assert!(!direct("old.example") && direct("new.example"));
+        assert_eq!(engine.providers()["list"].rule_count(), 2);
+
+        // What is no list does not replace one.
+        write("<html>Please log in</html>");
+        assert!(engine.providers()["list"].update(&http).await.is_err());
+        assert!(direct("new.example"));
     }
 
     // ---------------------------------------------------------------------
@@ -2638,8 +3158,7 @@ mod tests {
             // Domain family.
             "DOMAIN,exact.golden.test,R-domain",
             "DOMAIN-SUFFIX,suffix.golden.test,R-domain-suffix",
-            "DOMAIN-SUFFIX-STRICT,strict.golden.test,R-domain-suffix-strict",
-            "DOMAIN-STAR,star.golden.test,R-domain-star",
+            "RULE-SET,golden-set,R-rule-set",
             "DOMAIN-KEYWORD,kwgolden,R-domain-keyword",
             "DOMAIN-WILDCARD,wild?.golden.test,R-domain-wildcard",
             r"DOMAIN-REGEX,^re[0-9]+\.golden\.test$,R-domain-regex",
@@ -2692,9 +3211,9 @@ mod tests {
     }
 
     async fn golden_engine() -> RuleEngine {
-        let mut engine = RuleEngine::new(&golden_rules(), &HashMap::new())
-            .await
-            .unwrap();
+        let patterns = [".strict.golden.test", "*.star.golden.test"];
+        let providers = inline_providers(&[("golden-set", "domain", &patterns)]);
+        let mut engine = RuleEngine::new(&golden_rules(), &providers).await.unwrap();
         let mut groups = HashMap::new();
         groups.insert(
             "golden-group".to_string(),
@@ -2703,7 +3222,7 @@ mod tests {
                 "MATCH,R-subrule".to_string(),
             ],
         );
-        engine.set_sub_rules(&groups);
+        engine.set_sub_rules(&groups).unwrap();
         engine
     }
 
@@ -2748,24 +3267,24 @@ mod tests {
                 "suffix.golden.test",
             ),
             (
-                "domain suffix strict, subdomain only",
+                "rule set, .suffix matches subdomains",
                 RuleMetadata {
                     domain: Some("a.strict.golden.test".into()),
                     ..Default::default()
                 },
-                "R-domain-suffix-strict",
-                "DOMAIN-SUFFIX-STRICT",
-                "strict.golden.test",
+                "R-rule-set",
+                "RULE-SET",
+                "golden-set",
             ),
             (
-                "domain star, exactly one extra label",
+                "rule set, * is exactly one label",
                 RuleMetadata {
                     domain: Some("one.star.golden.test".into()),
                     ..Default::default()
                 },
-                "R-domain-star",
-                "DOMAIN-STAR",
-                "star.golden.test",
+                "R-rule-set",
+                "RULE-SET",
+                "golden-set",
             ),
             (
                 "domain keyword",
@@ -2800,7 +3319,7 @@ mod tests {
             (
                 "process name, case-insensitive",
                 RuleMetadata {
-                    process_name: Some("GoldenCurl".into()),
+                    process: named("GoldenCurl"),
                     ..Default::default()
                 },
                 "R-process-name",
@@ -2810,7 +3329,7 @@ mod tests {
             (
                 "process path",
                 RuleMetadata {
-                    process_path: Some("/usr/bin/goldenwget".into()),
+                    process: at_path("/usr/bin/goldenwget"),
                     ..Default::default()
                 },
                 "R-process-path",
@@ -2820,7 +3339,7 @@ mod tests {
             (
                 "process name regex",
                 RuleMetadata {
-                    process_name: Some("goldenre7".into()),
+                    process: named("goldenre7"),
                     ..Default::default()
                 },
                 "R-process-name-regex",
@@ -2830,7 +3349,7 @@ mod tests {
             (
                 "process path regex",
                 RuleMetadata {
-                    process_path: Some("/opt/goldenre7".into()),
+                    process: at_path("/opt/goldenre7"),
                     ..Default::default()
                 },
                 "R-process-path-regex",
@@ -2840,7 +3359,7 @@ mod tests {
             (
                 "process name wildcard",
                 RuleMetadata {
-                    process_name: Some("goldenwcanything".into()),
+                    process: named("goldenwcanything"),
                     ..Default::default()
                 },
                 "R-process-name-wildcard",
@@ -2850,7 +3369,7 @@ mod tests {
             (
                 "process path wildcard",
                 RuleMetadata {
-                    process_path: Some("/opt/goldenwc/bin".into()),
+                    process: at_path("/opt/goldenwc/bin"),
                     ..Default::default()
                 },
                 "R-process-path-wildcard",
@@ -2930,7 +3449,7 @@ mod tests {
             (
                 "uid",
                 RuleMetadata {
-                    uid: Some(4242),
+                    process: of_user(4242),
                     ..Default::default()
                 },
                 "R-uid",
@@ -2940,7 +3459,7 @@ mod tests {
             (
                 "dscp",
                 RuleMetadata {
-                    dscp: Some(42),
+                    dscp: 42,
                     ..Default::default()
                 },
                 "R-dscp",
@@ -3162,7 +3681,7 @@ mod tests {
         assert_eq!(
             engine.match_rules(&RuleMetadata {
                 dst_ip: Some(ip("8.8.8.8")),
-                uid: Some(7777),
+                process: of_user(7777),
                 ..Default::default()
             }),
             Action::Proxy("NestedOr".into())

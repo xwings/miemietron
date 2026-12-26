@@ -8,18 +8,23 @@ pub mod udp;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tracing::{debug, info};
 
-use crate::common::addr::Address;
-use crate::config::proxy::ProxyConfig;
+use crate::common::addr::{any_of, Address};
+use crate::config::proxy::{ProxyConfig, WsOpts};
+use crate::config::yaml;
 use crate::dns::DnsResolver;
 use crate::proxy::uot::{self, UotPacketConn};
-use crate::proxy::{Handshake, OutboundHandler, OutboundPacketConn, ProxyStream};
-use crate::transport::tcp::{connect, ConnectOpts};
+use crate::proxy::{
+    dial_server, Handshake, OutboundHandler, OutboundPacketConn, ProxyStream, Unsupported,
+};
+use crate::transport::tcp::ConnectOpts;
+use crate::transport::tls::{server_pin, TlsOptions};
+use crate::transport::ws::WsOptions;
 
 use aead::{encode_address, evp_bytes_to_key, AeadCipher, SsStream};
 use plugin::{ObfsStream, PluginOpts};
@@ -85,7 +90,7 @@ impl Method {
 
         let Some(cipher) = AeadCipher::from_name(name) else {
             if UNIMPLEMENTED_METHODS.contains(&name.to_lowercase().as_str()) {
-                bail!("method not implemented");
+                bail!(Unsupported("method not implemented".to_string()));
             }
             bail!("unknown method: {name}");
         };
@@ -142,15 +147,17 @@ fn decode_psk(encoded: &str) -> Result<Vec<u8>, base64::DecodeError> {
 /// The transport a plugin puts between the TCP connection and the cipher.
 enum Plugin {
     None,
-    /// simple-obfs in http mode.
+    /// simple-obfs.
     ObfsHttp {
+        host: String,
+    },
+    ObfsTls {
         host: String,
     },
     /// v2ray-plugin: WebSocket, over TLS when asked.
     V2ray {
-        host: String,
-        path: String,
-        tls: bool,
+        tls: Option<TlsOptions>,
+        ws: WsOptions,
     },
 }
 
@@ -176,7 +183,7 @@ impl Plugin {
         match config.plugin.as_deref().unwrap_or_default() {
             "obfs" => match mode {
                 "http" => Ok(Plugin::ObfsHttp { host: host() }),
-                "tls" => bail!("ss {addr} obfs mode tls is not implemented"),
+                "tls" => Ok(Plugin::ObfsTls { host: host() }),
                 _ => bail!("ss {addr} obfs mode error: {mode}"),
             },
             "v2ray-plugin" => {
@@ -185,19 +192,37 @@ impl Plugin {
                 }
                 // mihomo compat: mux is on unless the options turn it off.
                 if opts.mux.unwrap_or(true) {
-                    bail!("ss {addr} v2ray-plugin mux is not implemented, set mux: false");
+                    let reason =
+                        format!("ss {addr} v2ray-plugin mux is not implemented, set mux: false");
+                    bail!(Unsupported(reason));
                 }
-                if opts.v2ray_http_upgrade {
-                    bail!("ss {addr} v2ray-plugin v2ray-http-upgrade is not implemented");
-                }
+                let error = || format!("ss {addr} initialize v2ray-plugin error");
+                let headers = config.plugin_opts.as_ref().and_then(|o| o.get("headers"));
+                let headers = headers.cloned().map(yaml::decode).transpose();
+                let ws = WsOpts {
+                    path: opts.path.clone(),
+                    headers: headers.with_context(error)?.unwrap_or_default(),
+                    v2ray_http_upgrade: Some(opts.v2ray_http_upgrade),
+                    v2ray_http_upgrade_fast_open: Some(opts.v2ray_http_upgrade_fast_open),
+                    ..Default::default()
+                };
+                let ws = WsOptions::new(&host(), &ws).with_context(error)?;
+                // mihomo compat: transport/v2ray-plugin/websocket.go.
+                let tls = TlsOptions {
+                    sni: ws.host().to_string(),
+                    skip_cert_verify: opts.skip_cert_verify,
+                    pin: server_pin(opts.fingerprint.as_deref()).with_context(error)?,
+                    alpn: vec!["http/1.1".to_string()],
+                    fingerprint: None,
+                };
                 Ok(Plugin::V2ray {
-                    host: host(),
-                    path: opts.path.clone().unwrap_or_else(|| "/".to_string()),
-                    tls: opts.tls,
+                    tls: opts.tls.then_some(tls),
+                    ws,
                 })
             }
             plugin @ ("gost-plugin" | "shadow-tls" | "restls" | "jls" | "kcptun") => {
-                bail!("ss {addr} plugin {plugin} is not implemented")
+                let reason = format!("ss {addr} plugin {plugin} is not implemented");
+                bail!(Unsupported(reason))
             }
             // mihomo compat: any other name is no plugin at all — the
             // if/else-if chain over `option.Plugin` has no final else.
@@ -250,7 +275,7 @@ impl ShadowsocksOutbound {
 
         let addr = join_host_port(&server, port);
         let method = Method::new(cipher_name, password)
-            .map_err(|e| anyhow!("ss {addr} cipher: {cipher_name} initialize error: {e}"))?;
+            .with_context(|| format!("ss {addr} cipher: {cipher_name} initialize error"))?;
 
         let udp = config.udp.unwrap_or(false);
         let plugin = Plugin::from_config(config, &addr)?;
@@ -286,36 +311,8 @@ impl ShadowsocksOutbound {
     /// Establish a raw TCP connection to the SS server, resolving the server
     /// address via DNS if needed.
     async fn connect_to_server(&self, dns: &DnsResolver) -> Result<TcpStream> {
-        let addr = {
-            let ip = dns
-                .resolve_proxy_server(&self.server)
-                .await
-                .map_err(|e| anyhow!("ss: failed to resolve server '{}': {}", self.server, e))?;
-            std::net::SocketAddr::new(ip, self.port)
-        };
-
-        debug!(
-            "ss: connecting to server {} ({}:{})",
-            self.server,
-            addr.ip(),
-            addr.port()
-        );
-        let stream = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            connect(addr, &self.connect_opts),
-        )
-        .await
-        .map_err(|_| anyhow!("ss: TCP connect timeout to {}:{}", addr.ip(), addr.port()))?
-        .map_err(|e| {
-            anyhow!(
-                "ss: TCP connect failed to {}:{}: {}",
-                addr.ip(),
-                addr.port(),
-                e
-            )
-        })?;
-        debug!("ss: TCP connected to {}:{}", addr.ip(), addr.port());
-        Ok(stream)
+        debug!("ss: connecting to server {}:{}", self.server, self.port);
+        dial_server(&self.server, self.port, dns, &self.connect_opts).await
     }
 
     /// Wrap a transport in the method's stream. The request header — the
@@ -398,19 +395,26 @@ impl OutboundHandler for ShadowsocksOutbound {
             // Direct TCP - wrap in the method's encrypted stream
             Plugin::None => self.wrap_method(tcp_stream, addr_header),
 
+            // simple-obfs: wrap TCP in the obfuscation, then the method
             Plugin::ObfsHttp { host } => {
-                // simple-obfs: wrap TCP in HTTP obfuscation, then the method
                 debug!("ss: using simple-obfs mode=http host={}", host);
-                self.wrap_method(ObfsStream::new_http(tcp_stream, host.clone()), addr_header)
+                self.wrap_method(
+                    ObfsStream::new_http(tcp_stream, host, self.port),
+                    addr_header,
+                )
+            }
+            Plugin::ObfsTls { host } => {
+                debug!("ss: using simple-obfs mode=tls host={}", host);
+                self.wrap_method(ObfsStream::new_tls(tcp_stream, host), addr_header)
             }
 
-            Plugin::V2ray { host, path, tls } => {
+            Plugin::V2ray { tls, ws } => {
                 // v2ray-plugin: wrap TCP in (optional TLS +) WebSocket, then the method
                 debug!("ss: using v2ray-plugin");
 
-                let transport = plugin::connect_v2ray_plugin(tcp_stream, host, path, *tls)
+                let transport = plugin::connect_v2ray_plugin(tcp_stream, tls.as_ref(), ws)
                     .await
-                    .map_err(|e| anyhow!("ss: v2ray-plugin setup failed: {e}"))?;
+                    .map_err(|e| anyhow!("ss: v2ray-plugin setup failed: {e:#}"))?;
 
                 self.wrap_method(transport, addr_header)
             }
@@ -453,7 +457,8 @@ impl OutboundHandler for ShadowsocksOutbound {
         }
 
         // Resolve server address
-        let ip = dns.resolve_proxy_server(&self.server).await?;
+        let ip = any_of(&dns.resolve_proxy_server(&self.server).await?);
+        let ip = ip.ok_or_else(|| anyhow!("couldn't find ip: {}", self.server))?;
         let server_addr = std::net::SocketAddr::new(ip, self.port);
 
         debug!(
@@ -510,7 +515,7 @@ mod tests {
     fn load_error(options: &str) -> String {
         match load(options) {
             Ok(_) => panic!("{options} must not load"),
-            Err(e) => e.to_string(),
+            Err(e) => format!("{e:#}"),
         }
     }
 
@@ -724,16 +729,13 @@ mod tests {
             load_error(&obfs(", plugin-opts: {mode: quic}")),
             "ss 1.2.3.4:8388 obfs mode error: quic"
         );
-        // The TLS mode's wire format is not implemented.
-        assert_eq!(
-            load_error(&obfs(", plugin-opts: {mode: tls}")),
-            "ss 1.2.3.4:8388 obfs mode tls is not implemented"
-        );
 
         let outbound = load(&obfs(", plugin-opts: {mode: http}")).unwrap();
         assert!(matches!(outbound.plugin, Plugin::ObfsHttp { host } if host == "bing.com"));
         let outbound = load(&obfs(", plugin-opts: {mode: http, host: example.com}")).unwrap();
         assert!(matches!(outbound.plugin, Plugin::ObfsHttp { host } if host == "example.com"));
+        let outbound = load(&obfs(", plugin-opts: {mode: tls}")).unwrap();
+        assert!(matches!(outbound.plugin, Plugin::ObfsTls { host } if host == "bing.com"));
     }
 
     /// mihomo compat: `v2rayObfsOption{Host: "bing.com", Mux: true}`, and a
@@ -748,31 +750,50 @@ mod tests {
             load_error(&v2ray(", plugin-opts: {mode: quic, mux: false}")),
             "ss 1.2.3.4:8388 obfs mode error: quic"
         );
-        // Mux is on by default, and neither it nor HTTP upgrade is implemented.
+        // Mux is on by default, and not implemented.
         assert_eq!(
             load_error(&v2ray(", plugin-opts: {mode: websocket}")),
             "ss 1.2.3.4:8388 v2ray-plugin mux is not implemented, set mux: false"
         );
-        assert_eq!(
-            load_error(&v2ray(
-                ", plugin-opts: {mode: websocket, mux: false, v2ray-http-upgrade: true}"
-            )),
-            "ss 1.2.3.4:8388 v2ray-plugin v2ray-http-upgrade is not implemented"
-        );
+        let plugin = |opts: &str| {
+            let opts = format!(", plugin-opts: {{mode: websocket, mux: false{opts}}}");
+            match load(&v2ray(&opts)).unwrap().plugin {
+                Plugin::V2ray { tls, ws } => (tls, String::from_utf8(ws.request(b"")).unwrap()),
+                _ => panic!("no v2ray-plugin"),
+            }
+        };
+        let (tls, request) = plugin("");
+        assert!(tls.is_none());
+        assert!(request.starts_with("GET / HTTP/1.1\r\nHost: bing.com\r\n"));
+        let (tls, request) = plugin(", host: example.com, path: /ws, tls: true");
+        let tls = tls.unwrap();
+        assert_eq!((&*tls.sni, tls.skip_cert_verify), ("example.com", false));
+        assert_eq!(tls.alpn, ["http/1.1"]);
+        assert!(request.starts_with("GET /ws HTTP/1.1\r\nHost: example.com\r\n"));
+        assert!(request.contains("\r\nSec-WebSocket-Key: "));
+    }
 
-        let outbound = load(&v2ray(", plugin-opts: {mode: websocket, mux: false}")).unwrap();
-        assert!(matches!(
-            outbound.plugin,
-            Plugin::V2ray { host, path, tls: false } if host == "bing.com" && path == "/"
-        ));
-        let outbound = load(&v2ray(
-            ", plugin-opts: {mode: websocket, mux: false, host: example.com, path: /ws, tls: true}",
+    /// Regression: these were ignored, and `v2ray-http-upgrade` was refused.
+    ///
+    /// mihomo compat: transport/v2ray-plugin/websocket.go.
+    #[test]
+    fn ss_v2ray_plugin_heeds_headers_and_certificates() {
+        let pin = "ab".repeat(32);
+        let outbound = load(&format!(
+            "cipher: aes-256-gcm, password: p, plugin: v2ray-plugin, plugin-opts: \
+             {{mode: websocket, mux: false, tls: true, skip-cert-verify: true, fingerprint: {pin}, \
+             v2ray-http-upgrade: true, headers: {{Host: cdn.test, X-Key: 1}}}}"
         ))
         .unwrap();
-        assert!(matches!(
-            outbound.plugin,
-            Plugin::V2ray { host, path, tls: true } if host == "example.com" && path == "/ws"
-        ));
+        let Plugin::V2ray { tls: Some(tls), ws } = outbound.plugin else {
+            panic!("no v2ray-plugin over TLS");
+        };
+        assert_eq!((&*tls.sni, tls.skip_cert_verify), ("cdn.test", true));
+        assert_eq!(tls.pin, Some([0xab; 32]));
+        let request = String::from_utf8(ws.request(b"")).unwrap();
+        assert!(request.starts_with("GET / HTTP/1.1\r\nHost: cdn.test\r\n"));
+        assert!(request.contains("\r\nX-Key: 1\r\n"));
+        assert!(!request.contains("Sec-WebSocket"));
     }
 
     /// mihomo compat: NewShadowSocks — an unset version is the legacy

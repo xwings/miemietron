@@ -19,13 +19,16 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{timeout, timeout_at, Instant};
 use tracing::{debug, warn};
 
+use super::destination::Destination;
 use super::{
-    chain_display, format_dial_error, inbound_type_display, log_metadata, ConnEntry,
-    ConnectionInfo, ConnectionManager, ConnectionMetadata, Retry, Route, Traffic,
+    detect_process, flow_of, format_dial_error, is_loading, log_connection, resolve_route,
+    rule_metadata, ConnectionInfo, ConnectionManager, Inbound, Retry, Tracked, Traffic,
 };
 use crate::common::addr::Address;
-use crate::proxy::OutboundPacketConn;
-use crate::sniffer::{quic::QuicSniffer, SniffAttempt};
+use crate::dns::DnsResolver;
+use crate::proxy::{OutboundHandler, OutboundPacketConn};
+use crate::rules::RuleMetadata;
+use crate::sniffer::{quic::QuicSniffer, Protocol, SniffAttempt};
 
 /// mihomo compat: tunnel.go `senderCapacity` — datagrams a session may have
 /// waiting; one that finds the queue full is dropped.
@@ -35,6 +38,8 @@ pub const UDP_QUEUE_SIZE: usize = 128;
 pub const UDP_TIMEOUT: Duration = Duration::from_secs(60);
 /// mihomo compat: `C.DefaultUDPTimeout`, the budget for dialing the outbound.
 const UDP_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the end of a session may take to reach a server.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SNIFF_BYTES: usize = 256 * 1024;
 const MAX_SNIFF_PACKETS: usize = 64;
 // mihomo compat: component/sniffer/quic_sniffer.go quicWaitConn.
@@ -64,11 +69,11 @@ impl UdpPacket {
 /// none. Returns the new queue's ends when a session has to be started for
 /// it. A full queue drops the datagram; a closed one is replaced without
 /// losing the datagram.
-pub fn enqueue<K: Eq + Hash>(
-    sessions: &dashmap::DashMap<K, mpsc::Sender<UdpPacket>>,
+pub fn enqueue<K: Eq + Hash, P>(
+    sessions: &dashmap::DashMap<K, mpsc::Sender<P>>,
     key: K,
-    packet: UdpPacket,
-) -> Option<(mpsc::Sender<UdpPacket>, mpsc::Receiver<UdpPacket>)> {
+    packet: P,
+) -> Option<(mpsc::Sender<P>, mpsc::Receiver<P>)> {
     let create = |packet| {
         let (tx, rx) = mpsc::channel(UDP_QUEUE_SIZE);
         let _ = tx.try_send(packet);
@@ -89,12 +94,6 @@ pub fn enqueue<K: Eq + Hash>(
             Some((tx, rx))
         }
     }
-}
-
-/// The client socket a session belongs to.
-pub struct UdpInbound {
-    pub src: SocketAddr,
-    pub conn_type: &'static str,
 }
 
 struct SniffedPackets {
@@ -129,27 +128,14 @@ async fn sniff_packets(first: UdpPacket, rx: &mut mpsc::Receiver<UdpPacket>) -> 
     SniffedPackets { packets, host }
 }
 
-/// The routing decision for a session's first datagram.
-pub(super) struct UdpRoute {
-    pub route: Route,
-    pub mode: String,
-    /// The destination host: given by the inbound, mapped back from the
-    /// address, or sniffed.
-    pub domain: Option<String>,
-    /// The destination address after the rules ran: the client's own, a
-    /// `hosts` entry, or what a rule had resolved. None when only the host
-    /// is known.
-    pub dst_ip: Option<IpAddr>,
-}
-
 /// Where the destinations a client socket addresses really go, and back.
 ///
 /// mihomo compat: tunnel/connection.go `packetSender` — `originToTarget`
 /// keyed by the metadata's host-or-address, `targetToOrigin` for the reply
 /// path, each record written only while it is missing.
 struct Targets {
-    dns: Arc<crate::dns::DnsResolver>,
-    config: Arc<crate::config::MiemieConfig>,
+    dns: Arc<DnsResolver>,
+    handler: Arc<dyn OutboundHandler>,
     map: parking_lot::Mutex<Mapping>,
     /// The first datagram's target, for a reply that names no address.
     first: SocketAddr,
@@ -176,14 +162,14 @@ fn origin_ip(packet: &UdpPacket) -> Option<IpAddr> {
 
 impl Targets {
     fn new(
-        dns: Arc<crate::dns::DnsResolver>,
-        config: Arc<crate::config::MiemieConfig>,
+        dns: Arc<DnsResolver>,
+        handler: Arc<dyn OutboundHandler>,
         first: &UdpPacket,
         target: IpAddr,
     ) -> Self {
         let targets = Self {
             dns,
-            config,
+            handler,
             map: parking_lot::Mutex::new(Mapping::default()),
             first: SocketAddr::new(target, first.dst.port()),
         };
@@ -201,10 +187,11 @@ impl Targets {
         }
     }
 
+    /// Where `packet` goes. The rules have had their say with the session's
+    /// first datagram.
+    ///
     /// mihomo compat: `processPacket` — a destination seen before goes where
-    /// it went before; a new one is mapped (preHandleMetadata), dialed by
-    /// address when it has a real one (`Pure`) and resolved otherwise
-    /// (`ResolveUDP`).
+    /// it went before.
     async fn target_of(&self, packet: &UdpPacket) -> Result<SocketAddr> {
         let known = self
             .map
@@ -212,15 +199,16 @@ impl Targets {
             .origin_to_target
             .get(&origin_key(packet))
             .copied();
-        let ip = match known {
-            Some(ip) => ip,
-            None => {
-                let ip = resolve_destination(&self.dns, &self.config, packet).await?;
-                self.add(packet, ip);
-                ip
-            }
-        };
-        Ok(SocketAddr::new(ip, packet.dst.port()))
+        if let Some(ip) = known {
+            return Ok(SocketAddr::new(ip, packet.dst.port()));
+        }
+        let mut destination = Destination::new(packet.dst, packet.host.clone());
+        destination.recover_host(&self.dns)?;
+        let target = destination
+            .datagram_target(self.handler.as_ref(), &self.dns)
+            .await?;
+        self.add(packet, target.ip());
+        Ok(target)
     }
 
     /// mihomo compat: `RestoreReadFrom` — a reply from an address a
@@ -238,57 +226,6 @@ impl Targets {
     }
 }
 
-/// The address a datagram goes to, before any rule has had a say.
-async fn resolve_destination(
-    dns: &crate::dns::DnsResolver,
-    config: &crate::config::MiemieConfig,
-    packet: &UdpPacket,
-) -> Result<IpAddr> {
-    let ip = packet.dst.ip();
-    let host = match &packet.host {
-        Some(host) => host.clone(),
-        None => match dns.reverse_lookup(&ip) {
-            Some(host) if dns.is_fake_ip(&ip) => host,
-            // A real address that happens to have a name: `Pure()` drops the
-            // name again, unless `hosts` points it elsewhere.
-            Some(host) => return Ok(super::hosts_ip(config, dns, Some(&host)).unwrap_or(ip)),
-            None if dns.is_fake_ip(&ip) => return Err(anyhow!("fake DNS record {} missing", ip)),
-            None => return Ok(ip),
-        },
-    };
-    resolve_host(dns, config, &host).await
-}
-
-/// mihomo compat: adapter/outbound/base.go `ResolveUDP`.
-async fn resolve_host(
-    dns: &crate::dns::DnsResolver,
-    config: &crate::config::MiemieConfig,
-    host: &str,
-) -> Result<IpAddr> {
-    if let Some(ip) = super::hosts_ip(config, dns, Some(host)) {
-        return Ok(ip);
-    }
-    dns.resolve_real_ip(host)
-        .await
-        .map_err(|e| anyhow!("can't resolve ip: {e}"))
-}
-
-/// Removes a session from `/connections` however it ends.
-struct Tracked<'a> {
-    manager: &'a ConnectionManager,
-    id: Arc<str>,
-    closer: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for Tracked<'_> {
-    fn drop(&mut self) {
-        self.closer.abort();
-        if self.manager.connections.remove(&self.id).is_some() {
-            self.manager.app.stats.remove_connection();
-        }
-    }
-}
-
 impl ConnectionManager {
     /// Run the session of one client socket: sniff, route and dial with its
     /// first datagram, then relay until it has been idle for [`UDP_TIMEOUT`],
@@ -296,7 +233,7 @@ impl ConnectionManager {
     /// client as coming from the given address.
     pub async fn handle_udp<F, Fut>(
         &self,
-        inbound: UdpInbound,
+        inbound: Inbound,
         mut rx: mpsc::Receiver<UdpPacket>,
         reply: F,
     ) -> Result<()>
@@ -304,93 +241,76 @@ impl ConnectionManager {
         F: Fn(Vec<u8>, SocketAddr) -> Fut,
         Fut: Future<Output = Result<()>>,
     {
-        let UdpInbound { src, conn_type } = inbound;
+        let src = inbound.src;
         let Some(first) = rx.recv().await else {
             return Ok(());
         };
-        let config = self.app.config();
+        // One generation of the components serves the whole session.
+        let policy = self.app.sniffer();
         let dns = self.app.dns_resolver();
-        let dst = first.dst;
-        let inbound_domain = first.host.clone();
-        let mut domain = inbound_domain
-            .clone()
-            .or_else(|| dns.reverse_lookup(&dst.ip()));
-        let mut sniff_host = String::new();
-        let mut sniff_overrode = false;
-        let sniff = config.sniffer.as_ref();
-        let policy = sniff.and_then(|s| s.protocol_override("QUIC", dst.port()));
-        let should_sniff = sniff.is_some_and(|s| {
-            (domain.is_none() && s.parse_pure_ip)
-                || (inbound_domain.is_none()
-                    && domain.is_some()
-                    && !dns.is_fake_ip(&dst.ip())
-                    && s.force_dns_mapping)
-                || domain
-                    .as_deref()
-                    .is_some_and(|host| s.is_force_domain(host))
-        });
-        let packets = if policy.is_some() && should_sniff {
+        let rules = self.app.rule_engine();
+        let proxies = self.app.proxy_manager();
+        if is_loading(&rules, &proxies) {
+            return Ok(());
+        }
+        let runtime = self.app.runtime_config.read().clone();
+
+        // mihomo compat: tunnel.go handleUDPConn — the sniffer gets the
+        // destination as the client gave it. The name behind the address is
+        // recovered after it, only that there is one is checked now.
+        let mut destination = Destination::new(first.dst, first.host.clone());
+        destination.clone().recover_host(&dns)?;
+        let replace = policy
+            .replaces(Protocol::Quic, destination.port)
+            .filter(|_| runtime.sniffing)
+            .filter(|_| destination.wants_sniffing(inbound.src_ip(), &policy));
+        let packets = if let Some(replace) = replace {
             let sniffed = sniff_packets(first, &mut rx).await;
-            if let Some(host) = sniffed.host.filter(|host| {
-                crate::sniffer::is_domain_name(host)
-                    && host.parse::<std::net::IpAddr>().is_err()
-                    && !sniff.unwrap().is_skip_domain(host)
-            }) {
+            if let Some(host) = sniffed.host.filter(|host| policy.accepts(host)) {
                 debug!(
                     "[Sniffer] Sniff UDP [{}]-->[{}] success, domain [{}]",
-                    src, dst, host
+                    src, destination, host
                 );
-                sniff_host = host.clone();
-                if policy == Some(true) {
-                    domain = Some(host);
-                    sniff_overrode = true;
-                }
+                destination.sniffed(host, replace);
             }
             sniffed.packets
         } else {
             vec![first]
         };
+        destination.recover_host(&dns)?;
+        destination.apply_hosts(&dns);
 
-        if domain.is_none() && dns.is_fake_ip(&dst.ip()) {
-            return Err(anyhow!("fake DNS record {} missing", dst.ip()));
-        }
-        let UdpRoute {
-            route,
-            mode,
-            domain,
-            dst_ip,
-        } = self
-            .resolve_udp_route(src, dst, conn_type, domain, sniff_overrode)
-            .await;
-
-        // mihomo compat: RemoteAddress() — what the client asked for, by name
-        // when it has one.
-        let remote = match &domain {
-            Some(host) => format!("{}:{}", host, dst.port()),
-            None => dst.to_string(),
+        let process = detect_process(&runtime, &rules, "udp", src).await;
+        let metadata = RuleMetadata {
+            process: process.clone(),
+            ..rule_metadata("udp", &inbound, &destination)
         };
+        let route = resolve_route(
+            &rules,
+            &proxies,
+            &dns,
+            metadata,
+            &mut destination,
+            &runtime.mode,
+        )
+        .await;
 
         // mihomo compat: `retry(ctx, proxy.ListenPacketContext, logMetadataErr)`
         // under DefaultUDPTimeout. Each attempt goes through the rule's target
         // again, so the groups on the way select afresh, are touched, and
         // hear about a failure.
-        let proxies = self.app.proxy_manager();
         let mut retry = Retry::new(UDP_DIAL_TIMEOUT);
         let (outbound, path, target) = loop {
             let Some(remaining) = retry.remaining() else {
                 return Err(retry.into_error());
             };
-            let path = proxies.resolve_action_path(&route.action)?;
+            let flow = flow_of(&inbound, &destination);
+            let path = proxies.resolve_action_path(&route.action, &flow)?;
             path.touch();
             let dialed = timeout(remaining, async {
-                // mihomo compat: the adapter's `ResolveUDP` — only a
-                // destination without an address is resolved.
-                let ip = match (dst_ip, &domain) {
-                    (Some(ip), _) => ip,
-                    (None, Some(host)) => resolve_host(&dns, &config, host).await?,
-                    (None, None) => return Err(anyhow!("udp addr invalid")),
-                };
-                let target = SocketAddr::new(ip, dst.port());
+                let target = destination
+                    .datagram_target(path.handler.as_ref(), &dns)
+                    .await?;
                 let outbound = path
                     .handler
                     .connect_datagram_from(Some(src), &Address::ip(target), dns.clone())
@@ -403,78 +323,37 @@ impl ConnectionManager {
                 Ok(Err(error)) => error,
                 Err(_elapsed) => anyhow!("context deadline exceeded"),
             };
-            // mihomo compat: the groups' `ListenPacketContext` report a
-            // failure (`onDialFailed`) and nothing on success.
-            path.on_dial_failed(&format!("{error:#}"));
-            warn!("{}", format_dial_error("UDP", &route, src, &remote, &error));
+            // A session that works is not reported to the groups.
+            path.on_dial_failed("udp", &error);
+            warn!(
+                "{}",
+                format_dial_error("UDP", &route, src, &destination, &error)
+            );
             if !retry.again(error).await {
                 return Err(retry.into_error());
             }
         };
 
-        let chains = path.chains();
-        log_metadata(
-            "UDP",
-            src,
-            &remote,
-            &mode,
-            &route.rule_type,
-            &route.rule_payload,
-            &chain_display(&chains),
-        );
-
         // mihomo compat: statistic.NewUDPTracker — the session is listed in
         // /connections and counted like a TCP connection.
-        let id: Arc<str> = uuid::Uuid::new_v4().to_string().into();
-        let traffic = Traffic::new(self.app.stats.clone(), 0);
-        let closer = tokio::spawn(std::future::pending::<()>());
-        self.connections.insert(
-            id.clone(),
-            ConnEntry {
-                info: ConnectionInfo {
-                    id: id.clone(),
-                    metadata: ConnectionMetadata {
-                        network: "udp",
-                        conn_type: inbound_type_display(conn_type),
-                        source_ip: src.ip(),
-                        destination_ip: dst.ip(),
-                        source_port: src.port(),
-                        destination_port: dst.port(),
-                        host: domain.clone().unwrap_or_default(),
-                        dns_mode: if domain.is_some() { "fake-ip" } else { "" },
-                        process_path: String::new(),
-                        special_proxy: "",
-                        special_rules: "",
-                        remote_destination: target.to_string(),
-                        dscp: 0,
-                        sniff_host,
-                    },
-                    upload: 0,
-                    download: 0,
-                    start: chrono::Utc::now().to_rfc3339(),
-                    chains,
-                    rule: crate::rules::rule_type_display(&route.rule_type).to_string(),
-                    rule_payload: route.rule_payload.clone(),
-                },
-                traffic: traffic.clone(),
-                abort: closer.abort_handle(),
-            },
-        );
-        self.app.stats.add_connection();
-        let mut tracked = Tracked {
-            manager: self,
-            id,
-            closer,
-        };
+        let mut info = ConnectionInfo::new("udp", &inbound, &destination, &route, path.chains());
+        info.metadata.destination_ip = Some(target.ip());
+        info.metadata.remote_destination = target.to_string();
+        info.metadata.process = process;
+        log_connection(src, &destination, &runtime.mode, &route, &info);
+        let mut tracked = Tracked::new(self, info);
 
-        let targets = Targets::new(dns, config, &packets[0], target.ip());
+        let targets = Targets::new(dns, path.handler, &packets[0], target.ip());
         let outbound: Arc<dyn OutboundPacketConn> = Arc::from(outbound);
         let result = tokio::select! {
-            result = relay_packets(outbound.as_ref(), &targets, packets, &mut rx, &traffic, reply) => result,
+            result = relay_packets(outbound.as_ref(), &targets, packets, &mut rx, &tracked.traffic, reply) => result,
             // Closed through the controller.
             _ = &mut tracked.closer => Ok(()),
         };
-        let _ = outbound.close().await;
+        // The client's next datagram begins a new session, whether this server
+        // still listens to a farewell or not.
+        drop((rx, tracked));
+        let _ = timeout(CLOSE_TIMEOUT, outbound.close()).await;
         result
     }
 }
@@ -563,40 +442,37 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::manager;
+    use super::super::test_support::{client, manager};
+    use super::super::InboundType;
     use super::*;
+    use crate::proxy::direct::DirectOutbound;
     use crate::sniffer::quic::test_support::initial_fragments;
-    use tokio::net::UdpSocket;
+    use crate::transport::tls;
+    use tokio::net::{TcpListener, UdpSocket};
 
-    const CLIENT: &str = "127.0.0.1:12345";
-
-    /// A session of `cm` for the client socket [`CLIENT`]: the queue feeding
-    /// it, the replies it delivers, and its task.
-    fn session(
-        cm: ConnectionManager,
-        conn_type: &'static str,
-    ) -> (
+    /// The queue feeding a session, the replies it delivers, and its task.
+    type Session = (
         mpsc::Sender<UdpPacket>,
         mpsc::Receiver<(Vec<u8>, SocketAddr)>,
         tokio::task::JoinHandle<Result<()>>,
-    ) {
+    );
+
+    /// A session of `cm` for a client socket.
+    fn session(cm: ConnectionManager) -> Session {
+        session_of(cm, client(InboundType::Tun))
+    }
+
+    fn session_of(cm: ConnectionManager, inbound: Inbound) -> Session {
         let (tx, rx) = mpsc::channel(UDP_QUEUE_SIZE);
         let (reply_tx, reply_rx) = mpsc::channel(16);
         let task = tokio::spawn(async move {
-            cm.handle_udp(
-                UdpInbound {
-                    src: CLIENT.parse().unwrap(),
-                    conn_type,
-                },
-                rx,
-                |data, from| {
-                    let tx = reply_tx.clone();
-                    async move {
-                        tx.send((data, from)).await?;
-                        Ok(())
-                    }
-                },
-            )
+            cm.handle_udp(inbound, rx, |data, from| {
+                let tx = reply_tx.clone();
+                async move {
+                    tx.send((data, from)).await?;
+                    Ok(())
+                }
+            })
             .await
         });
         (tx, reply_rx, task)
@@ -617,7 +493,7 @@ mod tests {
         let mut packets = initial_fragments("quic.example.com");
         packets.reverse(); // UDP fragments can arrive in either order.
         let expected = packets.clone();
-        let (tx, mut replies, task) = session(cm, "tun");
+        let (tx, mut replies, task) = session(cm);
         for packet in packets {
             tx.send(UdpPacket::new(dst, packet)).await.unwrap();
         }
@@ -644,17 +520,24 @@ mod tests {
         task.abort();
     }
 
+    /// mihomo compat: dispatcher.go replaceDomain, metadata.go RuleHost — the
+    /// sniffed name counts for domain rules whatever `override-destination`
+    /// says, which decides about the destination alone.
+    ///
+    /// This used to expect "Match" in every case, and got it because no case
+    /// sniffed: without `ports` only port 443 is looked at.
     #[tokio::test]
     async fn quic_override_and_skip_domain_control_routing() {
-        for policy in [
-            "override-destination: false",
-            "skip-domain: ['+.example.com']",
-            "parse-pure-ip: false",
+        for (policy, rule, sniff_host) in [
+            ("override-destination: false", "Domain", "quic.example.com"),
+            ("skip-domain: ['+.example.com']", "Match", ""),
+            ("parse-pure-ip: false", "Match", ""),
+            ("skip-src-address: [127.0.0.0/24]", "Match", ""),
         ] {
             let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let port = sink.local_addr().unwrap().port();
             let cm = Arc::new(manager(&format!(
-                "sniffer:\n  enable: true\n  {policy}\n  sniff: {{QUIC: {{}}}}\nrules: ['DOMAIN,quic.example.com,DIRECT', 'MATCH,DIRECT']\n"
+                "sniffer:\n  enable: true\n  {policy}\n  sniff: {{QUIC: {{ports: [{port}]}}}}\nrules: ['DOMAIN,quic.example.com,DIRECT', 'MATCH,DIRECT']\n"
             )).await);
             let (tx, rx) = mpsc::channel(UDP_QUEUE_SIZE);
             for packet in initial_fragments("quic.example.com") {
@@ -667,26 +550,67 @@ mod tests {
             }
             let running = cm.clone();
             let task = tokio::spawn(async move {
+                let client = client(InboundType::Socks5);
                 running
-                    .handle_udp(
-                        UdpInbound {
-                            src: CLIENT.parse().unwrap(),
-                            conn_type: "socks5",
-                        },
-                        rx,
-                        |_, _| async { Ok(()) },
-                    )
+                    .handle_udp(client, rx, |_, _| async { Ok(()) })
                     .await
             });
-            // The sniffed name must not have become the routing host.
+            // The sniffed name must not have become the destination.
             let mut buf = [0; 2048];
             within(sink.recv_from(&mut buf)).await.unwrap();
             let listed = cm.snapshot().connections;
             assert_eq!(listed.len(), 1, "{policy}");
-            assert_eq!(listed[0].rule, "Match", "{policy}");
+            assert_eq!(listed[0].rule, rule, "{policy}");
             assert_eq!(listed[0].metadata.host, "", "{policy}");
+            assert_eq!(listed[0].metadata.sniff_host, sniff_host, "{policy}");
             task.abort();
         }
+    }
+
+    /// See `clients_are_turned_away_until_the_first_lists_are_there` for TCP.
+    #[tokio::test]
+    async fn datagrams_are_dropped_until_the_first_lists_are_there() {
+        let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let cm = manager("rule-providers: {names: {type: http, url: 'http://127.0.0.1:1/', path: names, behavior: domain}}\nrules: ['MATCH,DIRECT']\n").await;
+        let (tx, _replies, task) = session(cm);
+        let packet = UdpPacket::new(sink.local_addr().unwrap(), b"hello".to_vec());
+        tx.send(packet).await.unwrap();
+        within(task).await.unwrap().unwrap();
+        assert!(sink.try_recv(&mut [0; 16]).is_err());
+    }
+
+    /// mihomo compat: tunnel.go resolveMetadata `FindProcess`, for datagrams
+    /// like for connections.
+    #[tokio::test]
+    async fn process_rules_match_datagrams() {
+        let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let this = std::env::current_exe().unwrap();
+        let this = this.file_name().unwrap().to_string_lossy();
+        let cm = manager(&format!(
+            "rules: ['PROCESS-NAME,{this},DIRECT', 'MATCH,REJECT']\n"
+        ))
+        .await;
+        let inbound = Inbound::new(InboundType::Tun, "test", client.local_addr().unwrap());
+        let (tx, _replies, task) = session_of(cm, inbound);
+        let packet = UdpPacket::new(sink.local_addr().unwrap(), b"hello".to_vec());
+        tx.send(packet).await.unwrap();
+        within(sink.recv_from(&mut [0; 16])).await.unwrap();
+        task.abort();
+    }
+
+    /// mihomo compat: tunnel.go match() skips a rule whose outbound has no UDP.
+    /// REJECT has, so a group set to it must not let datagrams on to the next
+    /// rules.
+    #[tokio::test]
+    async fn a_group_set_to_reject_rejects_datagrams() {
+        let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let cm = manager("proxy-groups: [{name: Ads, type: select, proxies: [REJECT]}]\nrules: ['IP-CIDR,127.0.0.0/8,Ads', 'MATCH,DIRECT']\n").await;
+        let (tx, _replies, task) = session(cm);
+        let packet = UdpPacket::new(sink.local_addr().unwrap(), b"hello".to_vec());
+        tx.send(packet).await.unwrap();
+        assert!(within(task).await.unwrap().is_err());
+        assert!(sink.try_recv(&mut [0; 16]).is_err());
     }
 
     #[tokio::test]
@@ -748,7 +672,7 @@ mod tests {
         let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let cm = manager("rules: ['MATCH,DIRECT']\n").await;
-        let (tx, mut replies, task) = session(cm, "tun");
+        let (tx, mut replies, task) = session(cm);
         let mut buf = [0; 64];
 
         tx.send(UdpPacket::new(a.local_addr().unwrap(), b"to a".to_vec()))
@@ -785,20 +709,13 @@ mod tests {
         let running = cm.clone();
         let task = tokio::spawn(async move {
             running
-                .handle_udp(
-                    UdpInbound {
-                        src: CLIENT.parse().unwrap(),
-                        conn_type: "tproxy",
-                    },
-                    rx,
-                    |data, _| {
-                        let tx = reply_tx.clone();
-                        async move {
-                            tx.send(data).await?;
-                            Ok(())
-                        }
-                    },
-                )
+                .handle_udp(client(InboundType::Tproxy), rx, |data, _| {
+                    let tx = reply_tx.clone();
+                    async move {
+                        tx.send(data).await?;
+                        Ok(())
+                    }
+                })
                 .await
         });
         tx.send(UdpPacket::new(sink.local_addr().unwrap(), vec![7; 100]))
@@ -825,6 +742,45 @@ mod tests {
         assert!(cm.snapshot().connections.is_empty());
     }
 
+    /// Regression: the end of a session waited for a server that takes nothing
+    /// anymore, without a limit, and what the client sent was still queued for
+    /// that session.
+    #[tokio::test]
+    async fn a_dead_server_does_not_keep_the_client() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (stream, _) = server.accept().await.unwrap();
+            let _never_read = tls::test_support::acceptor(&[]).accept(stream).await;
+            std::future::pending::<()>().await;
+        });
+        let cm = Arc::new(manager(&format!(
+            "proxies: [{{name: node, type: vless, server: 127.0.0.1, port: {port}, uuid: 11111111-2222-3333-4444-555555555555, udp: true, tls: true, skip-cert-verify: true}}]\nrules: ['MATCH,node']\n"
+        )).await);
+        let (tx, rx) = mpsc::channel(UDP_QUEUE_SIZE);
+        let running = cm.clone();
+        let task = tokio::spawn(async move {
+            let client = client(InboundType::Tun);
+            running
+                .handle_udp(client, rx, |_, _| async { Ok(()) })
+                .await
+        });
+        // More than there is room for on the way.
+        let packet = UdpPacket::new("192.0.2.1:9".parse().unwrap(), vec![0; 60_000]);
+        let patience = Duration::from_millis(300);
+        let is_listed = || !cm.snapshot().connections.is_empty();
+        within(async {
+            while timeout(patience, tx.send(packet.clone())).await.is_ok() || !is_listed() {}
+        })
+        .await;
+
+        assert!(cm.close_connection(&cm.snapshot().connections[0].id));
+        within(tx.closed()).await;
+        assert!(cm.snapshot().connections.is_empty());
+        tokio::time::pause(); // No need to really wait for the rest.
+        task.await.unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn replies_from_a_mapped_target_show_the_address_the_client_used() {
         let cm = manager("mode: rule\n").await;
@@ -832,7 +788,7 @@ mod tests {
         let real: IpAddr = "203.0.113.9".parse().unwrap();
         let targets = Targets::new(
             cm.app.dns_resolver(),
-            cm.app.config(),
+            Arc::new(DirectOutbound::default()),
             &UdpPacket::new(fake, Vec::new()),
             real,
         );
@@ -914,7 +870,8 @@ mod tests {
         let cm = manager("mode: rule\n").await;
         let dst: SocketAddr = "127.0.0.1:443".parse().unwrap();
         let packet = |byte: u8| UdpPacket::new(dst, vec![byte]);
-        let targets = Targets::new(cm.app.dns_resolver(), cm.app.config(), &packet(1), dst.ip());
+        let handler = Arc::new(DirectOutbound::default());
+        let targets = Targets::new(cm.app.dns_resolver(), handler, &packet(1), dst.ip());
         let traffic = Traffic::new(cm.app.stats.clone(), 0);
         let (tx, mut rx) = mpsc::channel(1);
         tx.send(packet(3)).await.unwrap();
@@ -968,7 +925,7 @@ mod tests {
         let packet = |data: &[u8]| UdpPacket::new(dst, data.to_vec());
         let targets = Targets::new(
             cm.app.dns_resolver(),
-            cm.app.config(),
+            Arc::new(DirectOutbound::default()),
             &packet(b""),
             dst.ip(),
         );

@@ -26,11 +26,12 @@ and retain cross-owner constraints and verification evidence.
 
 ## System Design
 
-`main.rs` builds the resolver, rules and proxy registry, owns shared `AppState`,
-and starts listeners, TUN, API and group health tasks. Inbound streams/packets
-pass through `conn` for domain recovery, sniffing, sequential rule matching,
-proxy-group selection and outbound dial, then a byte-counted relay. Protocol
-adapters compose shared transports. `common` holds leaf types and utilities.
+`main.rs` builds the resolver, rules, proxy registry and sniffer policy, owns
+shared `AppState`, and starts listeners, TUN, API, group health tasks and
+downloads. Inbound streams/packets pass through `conn` for domain recovery,
+sniffing, sequential rule matching, proxy-group selection and outbound dial,
+then a byte-counted relay. Protocol adapters compose shared transports. `common`
+holds leaf types and utilities.
 
 Config reload rebuilds runtime components; each connection must retain a
 consistent generation. FakeIP addresses must never be used as real routing
@@ -72,7 +73,7 @@ CI cross-build/static-link checks and local cross toolchains are described in
 
 | Source paths / task trigger | Responsibility | Read next |
 | --- | --- | --- |
-| `src/main.rs`, `src/store.rs`, `src/ntp.rs`, manifests, CI/Makefile | Boot, reload, persistence, build contract | [Runtime](ARCHITECTURE/modules/runtime.md) |
+| `src/main.rs`, `src/logging.rs`, `src/resource/`, `src/store.rs`, `src/ntp.rs`, manifests, CI/Makefile | Boot, reload, log, downloads, persistence, build contract | [Runtime](ARCHITECTURE/modules/runtime.md) |
 | `src/config/`; YAML shape/defaults/validation | Configuration boundary | [Config](ARCHITECTURE/modules/config.md) |
 | `src/dns/`, `src/conn/`, `src/rules/`; resolve/match/relay | Routing data path | [Routing index](ARCHITECTURE/indexes/routing.md) |
 | `src/proxy/`, `src/proxy_group/`; protocol or member choice | Outbound registry and groups | [Outbound index](ARCHITECTURE/indexes/outbound.md) |

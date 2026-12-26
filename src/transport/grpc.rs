@@ -1,17 +1,23 @@
-use anyhow::Result;
-use bytes::{Buf, BufMut, Bytes, BytesMut};
-use http::Request;
+//! gRPC as the V2Ray family speaks it ("gun"): a call that streams messages
+//! both ways, whose only field is a piece of the stream.
+//!
+//! A message is `0x00 | length (u32) | 0x0A | varint | data`: not compressed,
+//! the length of what follows, the tag of field 1 (length-delimited), and the
+//! length of its data.
+
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{ready, Context, Poll};
+
+use anyhow::{Context as _, Result};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use http::Request;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-// gRPC-over-HTTP/2 (gun) frame, per mihomo `transport/gun/gun.go`:
-//   0x00 | grpcLen(u32 BE) | 0x0A | uvarint(dataLen) | dataLen bytes
-// where grpcLen = 1 (the 0x0A tag) + varLen + dataLen. The `0x0A` is protobuf
-// field #1, wire type 2 (length-delimited); the inner uvarint is that field's
-// length. Omitting the tag+uvarint (as a naive gRPC-web framing would) is
-// wire-incompatible with real mihomo/Xray gRPC peers.
+use super::h2_transport::{handshake, H2Stream, DEFAULT_STREAM_WINDOW};
+
+/// The bytes of a message before the length of its data.
+const HEADER: usize = 6;
 
 /// Encode an unsigned LEB128 varint, appending to `out`. Mirrors Go's
 /// `binary.PutUvarint`.
@@ -23,94 +29,80 @@ fn put_uvarint(out: &mut BytesMut, mut v: u64) {
     out.put_u8(v as u8);
 }
 
-/// Decode an unsigned LEB128 varint from `buf`. Returns `(value, bytes_read)`,
-/// or `None` if the buffer does not yet contain a complete varint.
-fn read_uvarint(buf: &[u8]) -> Option<(u64, usize)> {
-    let mut result: u64 = 0;
-    let mut shift = 0;
-    for (i, &byte) in buf.iter().enumerate() {
-        if shift >= 64 {
-            return None; // overflow / malformed
-        }
-        result |= ((byte & 0x7f) as u64) << shift;
-        if byte & 0x80 == 0 {
-            return Some((result, i + 1));
-        }
-        shift += 7;
-    }
-    None
+/// A message with `data` in it.
+fn message(data: &[u8]) -> Bytes {
+    let mut message = BytesMut::with_capacity(HEADER + 10 + data.len());
+    message.put_slice(&[0x00, 0, 0, 0, 0, 0x0A]);
+    put_uvarint(&mut message, data.len() as u64);
+    message.put_slice(data);
+    let length = (message.len() - 5) as u32;
+    message[1..5].copy_from_slice(&length.to_be_bytes());
+    message.freeze()
 }
 
-/// A bidirectional byte stream layered on top of a gRPC (HTTP/2) connection.
+/// What comes next in the messages of the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    /// So many bytes until the length of the data.
+    Header(usize),
+    /// The length, of whose value so many bits are known.
+    Length { known: u64, bits: u32 },
+    /// So many bytes of data.
+    Data(u64),
+}
+
+/// Move the data that `incoming` starts with into `buf`, and leave what is
+/// left for the next time.
 ///
-/// On write, we wrap data in gun frames. On read, we accumulate raw HTTP/2
-/// DATA into `incoming` and parse out complete gun frames, emitting only the
-/// inner protobuf payload.
-pub struct GrpcStream {
-    /// HTTP/2 send stream -- used for writing data to the server.
-    send: h2::SendStream<Bytes>,
-    /// HTTP/2 receive stream -- used for reading data from the server.
-    recv: h2::RecvStream,
-    /// Raw HTTP/2 bytes not yet parsed into complete gun frames.
-    incoming: BytesMut,
-    /// Decoded payload bytes ready to hand to the caller.
-    read_buf: BytesMut,
-    /// True once we have sent an END_STREAM on the write half.
-    write_closed: bool,
-}
-
-impl GrpcStream {
-    fn new(send: h2::SendStream<Bytes>, recv: h2::RecvStream) -> Self {
-        Self {
-            send,
-            recv,
-            incoming: BytesMut::with_capacity(8192),
-            read_buf: BytesMut::with_capacity(8192),
-            write_closed: false,
-        }
-    }
-
-    /// Parse as many complete gun frames as possible out of `incoming` into
-    /// `read_buf`. Returns true if at least one payload byte was produced.
-    fn parse_incoming(&mut self) -> bool {
-        parse_frames(&mut self.incoming, &mut self.read_buf)
-    }
-}
-
-/// Parse complete gun frames from `incoming` into `read_buf`, consuming the
-/// framed bytes. Returns true if at least one payload byte was produced.
-/// Extracted as a free function so the framing logic is unit-testable without
-/// live h2 handles.
-fn parse_frames(incoming: &mut BytesMut, read_buf: &mut BytesMut) -> bool {
-    let mut produced = false;
-    loop {
-        let buf = &incoming[..];
-        if buf.len() < 5 {
-            break; // need the 0x00 + u32 length header
-        }
-        let grpc_len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
-        if buf.len() < 5 + grpc_len {
-            break; // full frame body not yet available
-        }
-        // body = [0x0A][uvarint dataLen][dataLen bytes]
-        let body = &buf[5..5 + grpc_len];
-        // body[0] is the 0x0A protobuf tag; skip it and read the length.
-        if body.is_empty() || body[0] != 0x0A {
-            // Malformed / unexpected framing — drop this frame to resync.
-            incoming.advance(5 + grpc_len);
-            continue;
-        }
-        if let Some((data_len, varlen)) = read_uvarint(&body[1..]) {
-            let start = 1 + varlen;
-            let end = start + data_len as usize;
-            if end <= body.len() {
-                read_buf.extend_from_slice(&body[start..end]);
-                produced = produced || data_len > 0;
+/// mihomo compat: gun.go `read` — the data is passed on as it comes, not once
+/// its message is there, and the length in the header is not looked at.
+fn read_messages(incoming: &mut Bytes, next: &mut Next, buf: &mut ReadBuf<'_>) -> io::Result<()> {
+    while !incoming.is_empty() && buf.remaining() > 0 {
+        *next = match *next {
+            Next::Header(left) => {
+                let skipped = left.min(incoming.len());
+                incoming.advance(skipped);
+                match left - skipped {
+                    0 => Next::Length { known: 0, bits: 0 },
+                    left => Next::Header(left),
+                }
             }
-        }
-        incoming.advance(5 + grpc_len);
+            Next::Length { known, bits } => {
+                if bits >= u64::BITS {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid length"));
+                }
+                let byte = incoming.get_u8();
+                let known = known | u64::from(byte & 0x7f) << bits;
+                match (byte & 0x80, known) {
+                    (0, 0) => Next::Header(HEADER),
+                    (0, length) => Next::Data(length),
+                    _ => Next::Length {
+                        known,
+                        bits: bits + 7,
+                    },
+                }
+            }
+            Next::Data(left) => {
+                let most = incoming.len().min(buf.remaining());
+                let length = usize::try_from(left).unwrap_or(usize::MAX).min(most);
+                buf.put_slice(&incoming[..length]);
+                incoming.advance(length);
+                match left - length as u64 {
+                    0 => Next::Header(HEADER),
+                    left => Next::Data(left),
+                }
+            }
+        };
     }
-    produced
+    Ok(())
+}
+
+/// A stream in the messages of a gRPC call.
+pub struct GrpcStream {
+    inner: H2Stream,
+    /// What arrived and was not read yet.
+    incoming: Bytes,
+    next: Next,
 }
 
 impl AsyncRead for GrpcStream {
@@ -120,45 +112,15 @@ impl AsyncRead for GrpcStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-
-        // 1. Drain any buffered payload data first.
-        if !this.read_buf.is_empty() {
-            let n = this.read_buf.len().min(buf.remaining());
-            buf.put_slice(&this.read_buf[..n]);
-            this.read_buf.advance(n);
-            return Poll::Ready(Ok(()));
-        }
-
-        // 2. Poll the HTTP/2 receive stream for more data.
+        let before = buf.filled().len();
         loop {
-            match this.recv.poll_data(cx) {
-                Poll::Ready(Some(Ok(data))) => {
-                    if data.is_empty() {
-                        continue;
-                    }
-                    // Release flow-control capacity so the sender can keep sending.
-                    let _ = this.recv.flow_control().release_capacity(data.len());
-
-                    this.incoming.extend_from_slice(&data);
-                    this.parse_incoming();
-
-                    if !this.read_buf.is_empty() {
-                        let n = this.read_buf.len().min(buf.remaining());
-                        buf.put_slice(&this.read_buf[..n]);
-                        this.read_buf.advance(n);
-                        return Poll::Ready(Ok(()));
-                    }
-                    // Only partial frame(s) so far; loop to poll more.
-                    continue;
-                }
-                Poll::Ready(Some(Err(e))) => {
-                    return Poll::Ready(Err(io::Error::other(e)));
-                }
-                Poll::Ready(None) => {
-                    // Stream ended (EOF).
-                    return Poll::Ready(Ok(()));
-                }
-                Poll::Pending => return Poll::Pending,
+            read_messages(&mut this.incoming, &mut this.next, buf)?;
+            if buf.filled().len() > before || buf.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            this.incoming = ready!(this.inner.poll_data(cx))?;
+            if this.incoming.is_empty() {
+                return Poll::Ready(Ok(()));
             }
         }
     }
@@ -168,179 +130,195 @@ impl AsyncWrite for GrpcStream {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        buf: &[u8],
+        data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-
-        if this.write_closed {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "gRPC write half closed",
-            )));
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
         }
-
-        // gun frame: 0x00 | grpcLen(u32 BE) | 0x0A | uvarint(dataLen) | payload
-        // where grpcLen = 1 + varLen + dataLen (gun.go:132-137).
-        let data_len = buf.len();
-        let mut frame = BytesMut::with_capacity(6 + 5 + data_len);
-        frame.put_u8(0x00); // compressed = false
-                            // Reserve the 4-byte grpc length; fill after we know varLen.
-        let grpc_len_pos = frame.len();
-        frame.put_u32(0);
-        frame.put_u8(0x0A); // protobuf field #1, wire type 2
-        put_uvarint(&mut frame, data_len as u64);
-        let var_len = frame.len() - grpc_len_pos - 4 - 1; // bytes used by uvarint
-        let grpc_len = (1 + var_len + data_len) as u32;
-        frame[grpc_len_pos..grpc_len_pos + 4].copy_from_slice(&grpc_len.to_be_bytes());
-        frame.extend_from_slice(buf);
-
-        // Wait for flow-control capacity for the full framed message.
-        this.send.reserve_capacity(frame.len());
-        match this.send.poll_capacity(cx) {
-            Poll::Ready(Some(Ok(_))) => {}
-            Poll::Ready(Some(Err(e))) => {
-                return Poll::Ready(Err(io::Error::other(e)));
-            }
-            Poll::Ready(None) => {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "gRPC stream capacity exhausted",
-                )));
-            }
-            Poll::Pending => return Poll::Pending,
-        }
-
-        this.send
-            .send_data(frame.freeze(), false)
-            .map_err(io::Error::other)?;
-
-        Poll::Ready(Ok(buf.len()))
+        // A message goes out whole: h2 keeps what the window has no room for,
+        // and takes no other before that is gone.
+        ready!(this.inner.poll_capacity(cx, data.len()))?;
+        this.inner.send(message(data))?;
+        Poll::Ready(Ok(data.len()))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        // h2 flushes automatically; nothing to do here.
-        Poll::Ready(Ok(()))
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if !this.write_closed {
-            this.write_closed = true;
-            // Send an empty DATA frame with END_STREAM.
-            let _ = this.send.send_data(Bytes::new(), true);
-        }
-        Poll::Ready(Ok(()))
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
 }
 
-/// Establish a gRPC stream over an existing async transport (typically TLS).
+/// The path of the call that streams, for a `grpc-service-name`.
 ///
-/// This performs the HTTP/2 handshake, sends a POST request to
-/// `/{service_name}/Tun`, and returns a `GrpcStream` that implements
-/// `AsyncRead + AsyncWrite`.
+/// mihomo compat: gun.go `ServiceNameToPath` — a name that starts with a slash
+/// is the whole path.
+pub fn call_path(service: Option<&str>) -> String {
+    match service.filter(|name| !name.is_empty()) {
+        Some(path) if path.starts_with('/') => path.to_string(),
+        name => format!("/{}/Tun", name.unwrap_or("GunService")),
+    }
+}
+
+/// Make a call over a connection (typically TLS with ALPN h2).
 ///
-/// The caller is responsible for TLS (with ALPN=h2) before calling this.
-pub async fn connect_grpc<S>(stream: S, service_name: &str, host: &str) -> Result<GrpcStream>
+/// It does not wait for the server: the header of the answer comes with the
+/// first message of the server, which takes ours to answer.
+///
+/// mihomo compat: transport/gun/gun.go `Transport.Dial`.
+pub async fn connect_grpc<S>(
+    stream: S,
+    authority: &str,
+    path: &str,
+    user_agent: Option<&str>,
+) -> Result<GrpcStream>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut client, h2_conn) = h2::client::handshake(stream).await?;
-
-    // Spawn a task to drive the HTTP/2 connection state machine.
-    tokio::spawn(async move {
-        if let Err(e) = h2_conn.await {
-            tracing::debug!("gRPC h2 connection ended: {}", e);
-        }
-    });
-
-    let path = format!("/{service_name}/Tun");
-    let request = Request::builder()
-        .method("POST")
-        .uri(&path)
-        .header("host", host)
+    let user_agent = user_agent.filter(|name| !name.is_empty());
+    let request = Request::post(format!("https://{authority}{path}"))
         .header("content-type", "application/grpc")
-        .header("te", "trailers")
-        .header("user-agent", "grpc-go/1.64.0")
+        .header("user-agent", user_agent.unwrap_or("grpc-go/1.36.0"))
         .body(())
-        .map_err(|e| anyhow::anyhow!("failed to build gRPC request: {e}"))?;
-
-    let (response_future, send_stream) = client.send_request(request, false)?;
-
-    // Wait for the response headers.
-    let response = response_future.await?;
-    let status = response.status();
-    if !status.is_success() {
-        anyhow::bail!("gRPC server returned HTTP {status}");
-    }
-
-    let recv_stream = response.into_body();
-
-    Ok(GrpcStream::new(send_stream, recv_stream))
+        .context("invalid grpc-opts")?;
+    let sender = handshake(stream, DEFAULT_STREAM_WINDOW).await?;
+    Ok(GrpcStream {
+        inner: H2Stream::open(sender, request)?,
+        incoming: Bytes::new(),
+        next: Next::Header(HEADER),
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
+    use std::time::Duration;
+
+    use h2::server::SendResponse;
+    use h2::RecvStream;
+    use http::Response;
+    use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt, DuplexStream};
+
     use super::*;
 
-    /// Build one gun frame exactly as `poll_write` does, for framing tests.
-    fn encode_frame(payload: &[u8]) -> BytesMut {
-        let data_len = payload.len();
-        let mut frame = BytesMut::new();
-        frame.put_u8(0x00);
-        let pos = frame.len();
-        frame.put_u32(0);
-        frame.put_u8(0x0A);
-        put_uvarint(&mut frame, data_len as u64);
-        let var_len = frame.len() - pos - 4 - 1;
-        let grpc_len = (1 + var_len + data_len) as u32;
-        frame[pos..pos + 4].copy_from_slice(&grpc_len.to_be_bytes());
-        frame.extend_from_slice(payload);
-        frame
+    #[test]
+    fn a_message_has_one_field() {
+        assert_eq!(message(b"hi")[..], *b"\0\0\0\0\x04\x0a\x02hi");
+        // From 128 bytes on the length of the data takes more than one.
+        let long = message(&[7; 300]);
+        assert_eq!(long[..8], *b"\0\0\0\x01\x2f\x0a\xac\x02");
+        assert_eq!(long[8..], [7; 300]);
+    }
+
+    /// What is in `messages` when they come in pieces of `size` bytes and are
+    /// read `room` bytes at a time.
+    fn read_all(messages: &Bytes, size: usize, room: usize) -> io::Result<Vec<u8>> {
+        let (mut data, mut next) = (Vec::new(), Next::Header(HEADER));
+        for piece in messages.chunks(size) {
+            let mut piece = messages.slice_ref(piece);
+            while !piece.is_empty() {
+                let mut buf = vec![0; room];
+                let mut buf = ReadBuf::new(&mut buf);
+                read_messages(&mut piece, &mut next, &mut buf)?;
+                data.extend_from_slice(buf.filled());
+            }
+        }
+        Ok(data)
     }
 
     #[test]
-    fn uvarint_roundtrip() {
-        for v in [0u64, 1, 127, 128, 300, 16384, 1_000_000] {
-            let mut b = BytesMut::new();
-            put_uvarint(&mut b, v);
-            let (decoded, n) = read_uvarint(&b).unwrap();
-            assert_eq!(decoded, v);
-            assert_eq!(n, b.len());
+    fn messages_are_read_however_they_are_cut() {
+        let words = [&b"first"[..], b"", &[7; 300], b"last"];
+        let messages: Bytes = words.map(message).concat().into();
+        for size in (1..20).chain([100, 1000]) {
+            for room in [1, 3, 1000] {
+                assert_eq!(read_all(&messages, size, room).unwrap(), words.concat());
+            }
+        }
+        // No length has so many bytes.
+        let endless: Bytes = [&[0; HEADER][..], &[0x80; 11]].concat().into();
+        assert!(read_all(&endless, 1, 10).is_err());
+    }
+
+    /// mihomo compat: gun.go `ServiceNameToPath`.
+    #[test]
+    fn the_service_name_makes_the_path() {
+        for (name, path) in [
+            (None, "/GunService/Tun"),
+            (Some(""), "/GunService/Tun"),
+            (Some("example"), "/example/Tun"),
+            (Some("/my/own/path"), "/my/own/path"),
+        ] {
+            assert_eq!(call_path(name), path);
         }
     }
 
-    #[test]
-    fn frame_matches_mihomo_layout() {
-        // payload "hi" (len 2): 0x00 | 00000004 | 0x0A | 0x02 | "hi"
-        let frame = encode_frame(b"hi");
-        assert_eq!(
-            &frame[..],
-            &[0x00, 0x00, 0x00, 0x00, 0x04, 0x0A, 0x02, b'h', b'i']
-        );
+    /// A stream to a server that treats the first call with `serve`.
+    async fn call<F>(
+        serve: impl FnOnce(Request<RecvStream>, SendResponse<Bytes>) -> F + Send + 'static,
+    ) -> GrpcStream
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let (client, server) = duplex(16 * 1024);
+        tokio::spawn(serve_one(server, serve));
+        connect_grpc(client, "example.com:443", "/GunService/Tun", None)
+            .await
+            .unwrap()
     }
 
-    #[test]
-    fn parse_frames_reassembles_two_messages() {
-        let mut incoming = BytesMut::new();
-        incoming.extend_from_slice(&encode_frame(b"hello"));
-        incoming.extend_from_slice(&encode_frame(b"world"));
-        let mut out = BytesMut::new();
-        assert!(parse_frames(&mut incoming, &mut out));
-        assert_eq!(&out[..], b"helloworld");
-        assert!(incoming.is_empty());
+    async fn serve_one<F>(
+        server: DuplexStream,
+        serve: impl FnOnce(Request<RecvStream>, SendResponse<Bytes>) -> F,
+    ) where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let mut connection = h2::server::handshake(server).await.unwrap();
+        let (request, respond) = connection.accept().await.unwrap().unwrap();
+        tokio::spawn(serve(request, respond));
+        while connection.accept().await.is_some() {}
     }
 
-    #[test]
-    fn parse_frames_waits_for_partial_frame() {
-        let full = encode_frame(b"partial-data");
-        // Feed all but the last byte: no complete frame yet.
-        let mut incoming = BytesMut::from(&full[..full.len() - 1]);
-        let mut out = BytesMut::new();
-        assert!(!parse_frames(&mut incoming, &mut out));
-        assert!(out.is_empty());
-        // Deliver the final byte: the frame completes.
-        incoming.extend_from_slice(&full[full.len() - 1..]);
-        assert!(parse_frames(&mut incoming, &mut out));
-        assert_eq!(&out[..], b"partial-data");
+    /// Regression: the dial waited for the header of the answer, which most
+    /// servers send along with their first data.
+    ///
+    /// mihomo compat: gun.go `Transport.Dial` makes the round trip in the
+    /// background.
+    #[tokio::test]
+    async fn a_server_may_answer_once_it_has_data() {
+        let talk = async {
+            let mut stream = call(|request, mut respond| async move {
+                assert_eq!(request.method(), "POST");
+                let address = "https://example.com:443/GunService/Tun";
+                assert_eq!(request.uri(), address);
+                assert_eq!(request.headers()["content-type"], "application/grpc");
+                assert_eq!(request.headers()["user-agent"], "grpc-go/1.36.0");
+                let data = request.into_body().data().await.unwrap().unwrap();
+                assert_eq!(data, message(b"question"));
+                let mut body = respond.send_response(Response::new(()), false).unwrap();
+                body.send_data(message(b"answer"), true).unwrap();
+            })
+            .await;
+            stream.write_all(b"question").await.unwrap();
+            let mut answer = Vec::new();
+            stream.read_to_end(&mut answer).await.unwrap();
+            assert_eq!(answer, b"answer");
+        };
+        let limit = Duration::from_secs(10);
+        tokio::time::timeout(limit, talk).await.expect("deadlock");
+    }
+
+    #[tokio::test]
+    async fn a_refused_call_is_an_error() {
+        let mut stream = call(|_, mut respond| async move {
+            let refusal = Response::builder().status(404).body(()).unwrap();
+            respond.send_response(refusal, true).unwrap();
+        })
+        .await;
+        let error = stream.read_u8().await.unwrap_err();
+        assert!(error.to_string().contains("404"), "{error}");
     }
 }

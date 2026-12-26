@@ -5,76 +5,99 @@ eatmycode_version: "2.0.0"
 
 Owner: [Project architecture](../../ARCHITECTURE.md)
 
-Read when: changing src/stack/, raw TUN packet termination, TCP channels, UDP demux or transparent UDP sockets.
+Read when: changing src/stack/, raw TUN packets, the TCP implementation, datagram/ping packets, fragments or transparent UDP sockets.
 
 ## Responsibility and Status
 
-Owns smoltcp packet termination and TPROXY UDP socket helpers. Status: `in progress` toward full parity; implemented userspace TCP/UDP with local echo; end-to-end ICMP is unsupported.
+Owns packet handling behind the TUN device and TPROXY UDP socket helpers. Status: `implemented`: TCP of its own, UDP and ICMP echo as packets, IPv4 reassembly. smoltcp only reads and writes packet headers (`smoltcp::wire`).
 
 ## Code Map
 
 | Path / symbol | Role |
 | --- | --- |
-| `src/stack/smol.rs` / `SmolStack::start` | Dedicated interface polling thread and flow channels |
-| `src/stack/smol.rs` / `SmolTcpStream` | AsyncRead/AsyncWrite over real TCP segments |
-| `src/stack/smol.rs` / `SmolUdpPacket`, `UdpSender` | Received datagrams and any-source sending |
-| `src/stack/system.rs` | Standalone TPROXY UDP/IP_TRANSPARENT helpers |
-| `src/stack/mod.rs` | Stack module boundary |
+| `src/stack/engine.rs` / `Stack::start`, `serve_device` | The thread that reads the TUN; channels of connections, datagrams and pings |
+| `src/stack/engine.rs` / `TcpStream`, `Doorbell` | AsyncRead/AsyncWrite of a client's connection; how it wakes the thread |
+| `src/stack/tcp.rs` / `Connection` | State machine of one TCP connection, without I/O or clock |
+| `src/stack/packet.rs` / `parse`, `segment`, `Datagram`, `Echo` | IP packets taken apart and put together |
+| `src/stack/fragments.rs` / `Reassembler` | IPv4 packets that arrive in fragments |
+| `src/stack/system.rs` | Sockets of the TPROXY listeners |
 
 ## Local Conventions
 
-Root conventions suffice; tests live beside their owning implementation.
+The reference is gVisor's netstack as sing-tun sets it up; constants copied
+from it say so. Tests live beside their owning implementation. `Connection`
+is told the time, so its tests take none.
 
 ## Contracts and Invariants
 
-All configured TUN stack types currently use smoltcp userspace termination.
-The system.rs UDP helper serves standalone tproxy-port; it is not the TUN data
-path. Keep this distinction explicit when interpreting system/mixed/gvisor.
+Every `tun.stack` value uses this userspace stack. The system.rs helpers serve
+TPROXY; they are not the TUN data path.
 
-The interface accepts arbitrary destinations with `set_any_ip` plus a default
-route via its own address. An incoming SYN creates a socket listening on that
-specific destination, completes real TCP handshake and yields a stream. Stream
-writes must return real TCP data segments to the client; channel acceptance is
-not sufficient correctness. Deduplicate SYN retransmits and reap closed sockets.
+A SYN for any destination makes a connection, which the app gets once the
+handshake is complete; at most 1024 may be in the middle of it, for 127 s at
+most. What belongs to no connection, or confirms another handshake, is answered
+with RST. What makes no sense is answered with where things are: always if it
+has payload, otherwise at most twice a second. The stack's own packets come
+back to it from forged addresses that lead into the TUN; none may start a loop.
 
-UDP is handed over datagram by datagram with source and destination; the stack
-keeps no per-client state. One smoltcp socket per remote endpoint receives
-what any client sends there and, through `UdpSender`, sends to a client from
-any source address, so a reply need not come from an address the client wrote
-to. Such a socket is closed after 10 s without a datagram. The poll thread
-bridges bounded channels/wakers; preserve backpressure and EOF across task
-cancellation. TUN loop avoidance is outbound interface binding,
-not firewall interception installed by the stack.
+The app and the thread share a connection behind a lock: the app reads and
+writes the buffers directly and rings the doorbell only when that calls for a
+segment. The thread sleeps in poll(2) until a packet, a ring or the next
+deadline. Wakers are taken under the lock and woken after it, also by whatever
+removes a connection from the table. Both buffers
+start at 64 KiB and grow to 512 KiB only where they hold a connection up, so
+memory follows the bandwidth-delay product. A full buffer closes the window or
+leaves `poll_write` pending: preserve backpressure and EOF across task
+cancellation.
 
-ICMP echo is answered locally under any-IP. It does not measure remote path
-latency and must not be used as proof of end-to-end reachability or forwarding.
+What was lost is found by selective acknowledgements and RACK-TLP and sent once
+more, never on the mere suspicion of a full channel; CUBIC and proportional
+rate reduction decide how much is under way. Clients without SACK or window
+scaling are served with duplicate acknowledgements and 64 KiB.
+
+A connection lasts as long as its client. One that has nothing to acknowledge,
+also because its window is closed, is probed every 15 s and given up after
+150 s of silence; one that does not acknowledge what was sent to it, after 15
+retries (a quarter of an hour). Once the app is gone, a client still gets what
+was written before, and may send until then; after that it has 60 s to close
+its side, and more data is answered with RST. The app reads EOF only from a
+client that closed its side and an error from a connection that broke, on
+which [conn](conn.md) drops the server too. Dropping `Stack` ends the thread,
+all connections and, with the last reference, the device.
+
+UDP datagrams and pings skip all of that: they go to the app as they come in
+(1024 may wait, more are lost), and whoever has a reply writes its packet to
+the device, from any source address. Packets are checked (checksums, unicast)
+before anyone sees them. IPv4 packets sent may be fragmented by the kernel.
+Reassembly waits for at most 64 packets of up to 128 fragments, 30 s each.
+
+Whatever a client sends must never panic: release builds abort on it.
 
 ## Dependencies and Boundaries
 
-[TUN](tun.md) owns device/routes and channel pumping; [conn](conn.md) owns
-routing and proxy relay. Read [transport](transport.md) if outbound interface
-binding changes. Stack code must not own rule evaluation or proxy construction.
+[TUN](tun.md) owns the device, routes and what happens to connections,
+datagrams and pings; [conn](conn.md) owns routing and relay. Stack code knows
+nothing of rules, DNS or proxies.
 
 ## Change Guide
 
 | Change trigger | Inspect / extend | Required docs / checks |
 | --- | --- | --- |
-| TCP/flow lifecycle | Poll loop, SmolTcpStream and packet fixtures | `cargo test stack::smol`; bidirectional wire assertions |
-| UDP delivery/sending | Endpoint sockets, datagram channels, `UdpSender` | Delivery, any-source send and idle-reap tests |
-| Transparent socket | `system.rs` options/control messages | Privileged IPv4/IPv6 socket integration |
+| TCP behavior | `Receiver`, `Sender`, `Congestion` in tcp.rs | `cargo test stack::tcp`; rates over a slow, lossy and long link |
+| Thread, channels, wakeups | `Engine`, `Link` | `cargo test stack::engine`; idle CPU stays 0 |
+| Datagrams/pings/fragments | packet.rs, fragments.rs | `cargo test stack`; large and burst datagrams through a TUN |
+| Transparent socket | system.rs options, `recvmsg_orig_dst` in [TUN](tun.md) | `cargo test tproxy`, IPv4 and IPv6 |
 
 ## Verification
 
-`cargo test stack::smol` at root checks handshake, bidirectional data, FIN EOF,
-reaping, retransmit dedup and UDP replies. Run `cargo test stack` for the full
-local scope. A real TUN test needs CAP_NET_ADMIN and isolated routing; verify an
-arbitrary destination SYN becomes a routed connection and application payload
-returns. Local ICMP echo alone proves only stack handling. Root aggregate
-checks apply; privileged run evidence must be reported separately.
+`cargo test stack` at root. `everything_arrives_in_the_end` (random networks)
+and `nonsense_does_no_harm` (random clients) run a few hundred cases; run many
+more of both after changing tcp.rs, with other seeds. Unit tests do not
+replace a TUN test (see [TUN](tun.md)): compare rate, retransmissions and CPU
+with mihomo over links with netem delay, loss and small queues.
 
 ## Known Gaps
 
-Real ICMP forwarding remains TODO(icmp). IPv6 extension walking and fragment
-reassembly are limited. Config values system/mixed do not reproduce upstream's
-distinct stack implementations. Unit wire tests do not replace router load and
-privileged dual-stack integration checks.
+IPv6 extension headers are not walked and IPv6 fragments not reassembled. No
+TCP timestamps, ECN or D-SACK. TIME-WAIT lasts 10 s (gVisor: 60 s). `system`
+and `mixed` do not leave TCP to the kernel as upstream does.

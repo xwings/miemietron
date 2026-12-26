@@ -1,731 +1,707 @@
-//! VMess AEAD data stream encryption/decryption.
+//! The data of a VMess connection, after the request and the response header.
 //!
-//! Data is framed as length-prefixed encrypted chunks:
+//! It travels in chunks, unless it is not encrypted and no datagrams:
 //!
 //! ```text
-//! [Length: 2 bytes encrypted + 16 byte AEAD tag]
-//! [Payload: N bytes encrypted + 16 byte AEAD tag]
+//! [length: 2 bytes, 16 more if it is sealed]
+//! [data: N bytes][tag: 16 bytes, if it is encrypted]
+//! [padding: 0-63 bytes]
 //! ```
 //!
-//! Each chunk's nonce is derived from a counter and the body IV.
-//! The counter is incremented after each chunk.
+//! The options in the request header tell the server which kind it is, for both
+//! directions. The length is that of everything after it. An empty chunk is the
+//! end of the stream.
 //!
-//! For AES-128-GCM:
-//! - Key: body_key (16 bytes)
-//! - Nonce: count (2 bytes BE) + body_iv[2..12] (10 bytes) = 12 bytes
-//!
-//! For ChaCha20-Poly1305:
-//! - Key: MD5(body_key) + MD5(MD5(body_key)) = 32 bytes (two MD5 hashes concatenated)
-//! - Nonce: count (2 bytes BE) + body_iv[2..12] (10 bytes) = 12 bytes
+//! mihomo compat: github.com/metacubex/sing-vmess client.go, and protocol.go
+//! CreateReader and CreateWriter with the chunk_*.go files they build on.
 
-use aes_gcm::aead::Aead;
-use aes_gcm::{Aes128Gcm, KeyInit, Nonce as AesNonce};
-use chacha20poly1305::{ChaCha20Poly1305, Nonce as ChaNonce};
-use md5::{Digest as _, Md5};
-use pin_project_lite::pin_project;
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{ready, Context, Poll};
+
+use bytes::{Buf, BytesMut};
+use md5::{Digest, Md5};
+use pin_project_lite::pin_project;
+use rand::RngCore;
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM, CHACHA20_POLY1305};
+use shake::{ExtendableOutput, Shake128, Shake128Reader, Update, XofReader};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio_util::io::poll_read_buf;
 
-use super::header::{resp_header_keys, sha256_16, RespHeaderKeys, VmessSecurity};
+use super::header::{
+    kdf_16, resp_header_keys, sha256_16, RespHeaderKeys, VmessHeaderResult, VmessSecurity,
+    OPT_AUTHENTICATED_LENGTH, OPT_CHUNK_MASKING, OPT_CHUNK_STREAM, OPT_GLOBAL_PADDING,
+};
 
-/// Maximum VMess chunk payload size. mihomo compat: the chunk length prefix is
-/// a 2-byte field, so a chunk carries at most 2^14 bytes of payload before the
-/// AEAD tag overhead; larger writes are split across chunks. Any server reading
-/// the length-prefixed AEAD chunk stream accepts this framing.
-const MAX_CHUNK_SIZE: usize = 16384;
+/// The most data that a chunk of ours has.
+pub const MAX_CHUNK_SIZE: usize = 15000;
 
-/// Build a 12-byte nonce from a counter and the body IV.
-fn build_nonce(count: u16, iv: &[u8; 16]) -> [u8; 12] {
-    let mut nonce = [0u8; 12];
-    nonce[0..2].copy_from_slice(&count.to_be_bytes());
-    nonce[2..12].copy_from_slice(&iv[2..12]);
-    nonce
-}
+/// How many chunks go out at once.
+const CHUNKS_PER_WRITE: usize = 4;
 
-/// Generate the 32-byte ChaCha20-Poly1305 key from a 16-byte body key.
-fn generate_chacha_key(body_key: &[u8; 16]) -> [u8; 32] {
-    let md5_1 = {
-        let mut h = Md5::new();
-        h.update(body_key);
-        h.finalize()
-    };
-    let md5_2 = {
-        let mut h = Md5::new();
-        h.update(md5_1);
-        h.finalize()
-    };
-    let mut key = [0u8; 32];
-    key[..16].copy_from_slice(&md5_1);
-    key[16..].copy_from_slice(&md5_2);
+/// Room for what may be waiting when something has to be read.
+pub const READ_SIZE: usize = 16 * 1024;
+
+/// The tag after what is encrypted.
+const TAG: usize = 16;
+
+/// The 32 bytes ChaCha20-Poly1305 needs of a key that has 16.
+fn chacha_key(key: &[u8; 16]) -> [u8; 32] {
+    let first: [u8; 16] = Md5::digest(key).into();
+    let second: [u8; 16] = Md5::digest(first).into();
+    let mut key = [0; 32];
+    key[..16].copy_from_slice(&first);
+    key[16..].copy_from_slice(&second);
     key
 }
 
-/// Cipher abstraction for VMess AEAD encryption.
-#[allow(clippy::large_enum_variant)]
-enum VmessCipher {
-    Aes128Gcm(Aes128Gcm),
-    Chacha20Poly1305(ChaCha20Poly1305),
-    None,
+/// A cipher whose nonce has the number of the chunk in it.
+struct Sealer {
+    key: LessSafeKey,
+    iv: [u8; 12],
+    count: u16,
 }
 
-impl VmessCipher {
-    fn new(security: VmessSecurity, body_key: &[u8; 16]) -> Self {
-        match security {
-            VmessSecurity::Aes128Gcm => {
-                let cipher =
-                    Aes128Gcm::new_from_slice(body_key).expect("AES-128-GCM key length valid");
-                VmessCipher::Aes128Gcm(cipher)
-            }
+impl Sealer {
+    /// `None` for data that is not encrypted.
+    fn new(security: VmessSecurity, key: &[u8; 16], iv: &[u8; 16]) -> Option<Self> {
+        let key = match security {
+            VmessSecurity::None => return None,
+            VmessSecurity::Aes128Gcm => UnboundKey::new(&AES_128_GCM, key),
             VmessSecurity::Chacha20Poly1305 => {
-                let key = generate_chacha_key(body_key);
-                let cipher = ChaCha20Poly1305::new_from_slice(&key)
-                    .expect("ChaCha20-Poly1305 key length valid");
-                VmessCipher::Chacha20Poly1305(cipher)
+                UnboundKey::new(&CHACHA20_POLY1305, &chacha_key(key))
             }
-            VmessSecurity::None => VmessCipher::None,
-        }
+        };
+        let mut nonce = [0; 12];
+        nonce.copy_from_slice(&iv[..12]);
+        Some(Self {
+            key: LessSafeKey::new(key.expect("the key is as long as the cipher needs it")),
+            iv: nonce,
+            count: 0,
+        })
     }
 
-    fn encrypt(&self, nonce: &[u8; 12], plaintext: &[u8]) -> Result<Vec<u8>, io::Error> {
-        match self {
-            VmessCipher::Aes128Gcm(cipher) => cipher
-                .encrypt(AesNonce::from_slice(nonce), plaintext)
-                .map_err(|e| io::Error::other(format!("encrypt error: {e}"))),
-            VmessCipher::Chacha20Poly1305(cipher) => cipher
-                .encrypt(ChaNonce::from_slice(nonce), plaintext)
-                .map_err(|e| io::Error::other(format!("encrypt error: {e}"))),
-            VmessCipher::None => Ok(plaintext.to_vec()),
-        }
+    fn nonce(&mut self) -> Nonce {
+        let mut nonce = self.iv;
+        nonce[..2].copy_from_slice(&self.count.to_be_bytes());
+        self.count = self.count.wrapping_add(1);
+        Nonce::assume_unique_for_key(nonce)
     }
 
-    fn decrypt(&self, nonce: &[u8; 12], ciphertext: &[u8]) -> Result<Vec<u8>, io::Error> {
-        match self {
-            VmessCipher::Aes128Gcm(cipher) => cipher
-                .decrypt(AesNonce::from_slice(nonce), ciphertext)
-                .map_err(|e| io::Error::other(format!("decrypt error: {e}"))),
-            VmessCipher::Chacha20Poly1305(cipher) => cipher
-                .decrypt(ChaNonce::from_slice(nonce), ciphertext)
-                .map_err(|e| io::Error::other(format!("decrypt error: {e}"))),
-            VmessCipher::None => Ok(ciphertext.to_vec()),
-        }
+    /// Encrypt what is in `buf` after `at` and put the tag behind it.
+    fn seal(&mut self, buf: &mut BytesMut, at: usize) {
+        let nonce = self.nonce();
+        let sealed = &mut buf[at..];
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(nonce, Aad::empty(), sealed);
+        buf.extend_from_slice(tag.expect("a chunk is not too long for a cipher").as_ref());
     }
 
-    /// AEAD tag size (0 for None security).
-    fn tag_size(&self) -> usize {
-        match self {
-            VmessCipher::Aes128Gcm(_) | VmessCipher::Chacha20Poly1305(_) => 16,
-            VmessCipher::None => 0,
-        }
+    /// Decrypt `sealed`, all but the tag at the end of it.
+    fn open(&mut self, sealed: &mut [u8]) -> io::Result<()> {
+        let nonce = self.nonce();
+        open(&self.key, nonce, sealed)
     }
 }
 
-/// Read state machine for VMess stream.
-enum ReadState {
-    /// Read the response header first (4 bytes for AEAD response).
-    ReadResponseHeader,
-    /// Waiting to read the next chunk's encrypted length (2 + tag_size bytes).
-    ReadLength,
-    /// Waiting to read the chunk payload (payload_len + tag_size bytes).
-    ReadPayload { encrypted_payload_len: usize },
-    /// Draining decrypted data to the caller.
-    Drain,
+fn open(key: &LessSafeKey, nonce: Nonce, sealed: &mut [u8]) -> io::Result<()> {
+    match key.open_in_place(nonce, Aad::empty(), sealed) {
+        Ok(_) => Ok(()),
+        Err(_) => Err(malformed("VMess decryption failed")),
+    }
 }
 
-/// Write state machine for VMess stream.
-enum WriteState {
-    /// Need to send the VMess request header first.
-    NeedHeader(Vec<u8>),
-    /// Ready to accept data for encryption.
-    Ready,
-    /// Draining a previously-encrypted chunk to the inner stream.
-    ///
-    /// The chunk was encrypted exactly once (advancing the nonce counters) into
-    /// `buf`; `pos` tracks how much ciphertext has been handed to the inner
-    /// stream. `plaintext_len` is the plaintext byte count reported to the
-    /// caller once the whole chunk is flushed. mihomo compat: re-encrypting a
-    /// chunk would advance the nonce counters twice and desync the AEAD stream.
-    Flushing {
-        buf: Vec<u8>,
-        pos: usize,
-        plaintext_len: usize,
+/// Decrypt a part of the response header. That is AES-128-GCM whatever the data
+/// is encrypted with, and each part has a key of its own.
+fn open_header(key: &[u8; 16], iv: [u8; 12], sealed: &mut [u8]) -> io::Result<()> {
+    let key = UnboundKey::new(&AES_128_GCM, key).expect("the key has 16 bytes");
+    let nonce = Nonce::assume_unique_for_key(iv);
+    open(&LessSafeKey::new(key), nonce, sealed)
+}
+
+fn malformed(reason: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
+/// How the length of a chunk is written.
+enum Length {
+    Plain,
+    Masked,
+    Sealed(Sealer),
+}
+
+/// The chunks of one direction.
+struct Chunks {
+    data: Option<Sealer>,
+    length: Length,
+    has_padding: bool,
+    /// Both sides take paddings and masks from here, in this order.
+    shake: Shake128Reader,
+}
+
+impl Chunks {
+    /// Those of the connection that begins with `request`, in the direction
+    /// `key` and `iv` are for. `None` if its data travels as it is.
+    fn new(request: &VmessHeaderResult, key: &[u8; 16], iv: &[u8; 16]) -> Option<Self> {
+        let has = |option| request.options & option != 0;
+        if !has(OPT_CHUNK_STREAM) {
+            return None;
+        }
+        let security = request.security;
+        let length = if has(OPT_AUTHENTICATED_LENGTH) {
+            // That of the request for both directions.
+            let key = kdf_16(&request.body_key, b"auth_len");
+            Sealer::new(security, &key, &request.body_iv).map_or(Length::Plain, Length::Sealed)
+        } else if has(OPT_CHUNK_MASKING) {
+            Length::Masked
+        } else {
+            Length::Plain
+        };
+        let mut shake = Shake128::default();
+        shake.update(iv);
+        Some(Self {
+            data: Sealer::new(security, key, iv),
+            length,
+            has_padding: has(OPT_GLOBAL_PADDING),
+            shake: shake.finalize_xof(),
+        })
+    }
+
+    fn overhead(&self) -> usize {
+        self.data.as_ref().map_or(0, |_| TAG)
+    }
+
+    fn next_padding(&mut self) -> usize {
+        match self.has_padding {
+            true => usize::from(next(&mut self.shake) % 64),
+            false => 0,
+        }
+    }
+
+    /// Append a chunk with `data`, `MAX_CHUNK_SIZE` at the most, to `out`.
+    fn encode(&mut self, data: &[u8], out: &mut BytesMut) {
+        let padding = self.next_padding();
+        let length = (data.len() + self.overhead() + padding) as u16;
+        let at = out.len();
+        match &mut self.length {
+            Length::Plain => out.extend_from_slice(&length.to_be_bytes()),
+            Length::Masked => {
+                let mask = next(&mut self.shake);
+                out.extend_from_slice(&(length ^ mask).to_be_bytes());
+            }
+            Length::Sealed(sealer) => {
+                out.extend_from_slice(&(length - TAG as u16).to_be_bytes());
+                sealer.seal(out, at);
+            }
+        }
+        let at = out.len();
+        out.extend_from_slice(data);
+        if let Some(sealer) = &mut self.data {
+            sealer.seal(out, at);
+        }
+        let at = out.len();
+        out.resize(at + padding, 0);
+        rand::thread_rng().fill_bytes(&mut out[at..]);
+    }
+
+    /// How many bytes tell the length of a chunk.
+    fn length_size(&self) -> usize {
+        match self.length {
+            Length::Plain | Length::Masked => 2,
+            Length::Sealed(_) => 2 + TAG,
+        }
+    }
+
+    /// How long the chunk is that `length` belongs to, and how much of it is
+    /// padding.
+    fn decode_length(&mut self, length: &mut [u8]) -> io::Result<(usize, usize)> {
+        let padding = self.next_padding();
+        if let Length::Sealed(sealer) = &mut self.length {
+            sealer.open(length)?;
+        }
+        let length = u16::from_be_bytes([length[0], length[1]]);
+        let length = match &mut self.length {
+            Length::Plain => usize::from(length),
+            Length::Masked => usize::from(length ^ next(&mut self.shake)),
+            Length::Sealed(_) => usize::from(length) + TAG,
+        };
+        match length < self.overhead() + padding {
+            true => Err(malformed("bad length chunk")),
+            false => Ok((length, padding)),
+        }
+    }
+
+    /// Reduce `chunk` to its data.
+    fn decode(&mut self, chunk: &mut BytesMut, padding: usize) -> io::Result<()> {
+        chunk.truncate(chunk.len() - padding);
+        if let Some(sealer) = &mut self.data {
+            sealer.open(chunk)?;
+            chunk.truncate(chunk.len() - TAG);
+        }
+        Ok(())
+    }
+}
+
+fn next(shake: &mut Shake128Reader) -> u16 {
+    let mut hash = [0; 2];
+    shake.read(&mut hash);
+    u16::from_be_bytes(hash)
+}
+
+/// What comes next from the server.
+#[derive(Clone, Copy)]
+enum Next {
+    /// The length of the response header.
+    HeaderLength,
+    /// The response header, so many bytes.
+    Header(usize),
+    ChunkLength,
+    Chunk {
+        length: usize,
+        padding: usize,
     },
+    /// Data as it is.
+    Data,
+    End,
 }
 
 pin_project! {
-    /// An encrypted VMess data stream.
-    ///
-    /// Wraps an underlying transport stream and transparently encrypts/decrypts
-    /// data using the VMess AEAD chunk format.
-    ///
-    /// On the first write, prepends the pre-encoded VMess request header.
-    /// On the first read, consumes the VMess AEAD response header.
+    /// A VMess connection. The request goes out with the first data, or by
+    /// itself with an empty write (see `crate::proxy::Handshake`).
     pub struct VmessStream<T> {
         #[pin]
         inner: T,
 
-        // Write-side state
-        write_cipher: VmessCipher,
-        write_iv: [u8; 16],
-        write_count: u16,
-        write_state: WriteState,
+        outgoing: Option<Chunks>,
+        // What the transport has not taken yet, the request to begin with.
+        pending: BytesMut,
+        is_new: bool,
 
-        // Read-side state (data chunks).
-        read_cipher: VmessCipher,
-        read_iv: [u8; 16],
-        read_count: u16,
-        read_state: ReadState,
-
-        // Response-header AEAD keys (AES-128-GCM, fixed nonces, no AAD).
-        // mihomo compat: separate from the body cipher (conn.go recvResponse).
-        resp_header_len_cipher: Aes128Gcm,
-        resp_header_len_nonce: [u8; 12],
-        resp_header_payload_cipher: Aes128Gcm,
-        resp_header_payload_nonce: [u8; 12],
-
-        // Read buffer: accumulates encrypted bytes from the wire.
-        read_raw: Vec<u8>,
-        // Decrypted plaintext buffer, drained to the caller.
-        read_plaintext: Vec<u8>,
-        read_plaintext_pos: usize,
-
-        // Response auth byte for verification.
+        incoming: Option<Chunks>,
+        header_keys: RespHeaderKeys,
         response_auth: u8,
+        next: Next,
+        // What has arrived and was not looked at yet.
+        received: BytesMut,
+        // What the caller has not taken yet.
+        data: BytesMut,
     }
 }
 
 impl<T> VmessStream<T> {
-    /// Create a new VMess encrypted stream.
-    ///
-    /// - `inner`: underlying transport (TCP, TLS, WS, etc.)
-    /// - `header_bytes`: pre-encoded VMess AEAD request header (from `encode_request_header`)
-    /// - `body_key`: 16-byte key for body encryption
-    /// - `body_iv`: 16-byte IV for body encryption
-    /// - `response_auth`: expected response authentication byte
-    /// - `security`: cipher selection
-    pub fn new(
-        inner: T,
-        header_bytes: Vec<u8>,
-        body_key: [u8; 16],
-        body_iv: [u8; 16],
-        response_auth: u8,
-        security: VmessSecurity,
-    ) -> Self {
-        // mihomo compat (conn.go newConn, AEAD branch):
-        //   respBodyKey = SHA256(reqBodyKey)[:16]
-        //   respBodyIV  = SHA256(reqBodyIV)[:16]
-        // These key both the response-header AEAD and the data-chunk reader.
-        let response_key = sha256_16(&body_key);
-        let response_iv = sha256_16(&body_iv);
-
-        // Response-header AEAD is always AES-128-GCM regardless of body security.
-        let RespHeaderKeys {
-            len_key,
-            len_iv,
-            payload_key,
-            payload_iv,
-        } = resp_header_keys(&response_key, &response_iv);
-
+    /// A connection over `inner` that begins with `request`.
+    pub fn new(inner: T, request: VmessHeaderResult) -> Self {
+        let (key, iv) = (request.body_key, request.body_iv);
+        let (response_key, response_iv) = (sha256_16(&key), sha256_16(&iv));
         Self {
             inner,
-            write_cipher: VmessCipher::new(security, &body_key),
-            write_iv: body_iv,
-            write_count: 0,
-            write_state: WriteState::NeedHeader(header_bytes),
-            read_cipher: VmessCipher::new(security, &response_key),
-            read_iv: response_iv,
-            read_count: 0,
-            read_state: ReadState::ReadResponseHeader,
-            resp_header_len_cipher: Aes128Gcm::new_from_slice(&len_key)
-                .expect("AES-128-GCM key length valid"),
-            resp_header_len_nonce: len_iv,
-            resp_header_payload_cipher: Aes128Gcm::new_from_slice(&payload_key)
-                .expect("AES-128-GCM key length valid"),
-            resp_header_payload_nonce: payload_iv,
-            read_raw: Vec::new(),
-            read_plaintext: Vec::new(),
-            read_plaintext_pos: 0,
-            response_auth,
+            outgoing: Chunks::new(&request, &key, &iv),
+            pending: BytesMut::from(&request.header_bytes[..]),
+            is_new: true,
+            incoming: Chunks::new(&request, &response_key, &response_iv),
+            header_keys: resp_header_keys(&response_key, &response_iv),
+            response_auth: request.response_auth,
+            next: Next::HeaderLength,
+            received: BytesMut::new(),
+            data: BytesMut::new(),
         }
     }
 }
 
-/// Helper: try to read exactly `needed` bytes from `inner` into `buf`.
-/// Returns `Poll::Ready(true)` if we have enough, `Poll::Ready(false)` on EOF,
-/// or `Poll::Pending` if waiting.
-fn try_fill<T: AsyncRead + Unpin>(
+/// Read until there are `needed` bytes in `buf`. Returns whether the stream
+/// went on for so long.
+fn poll_fill<T: AsyncRead>(
     mut inner: Pin<&mut T>,
     cx: &mut Context<'_>,
-    buf: &mut Vec<u8>,
+    buf: &mut BytesMut,
     needed: usize,
 ) -> Poll<io::Result<bool>> {
     while buf.len() < needed {
-        let mut tmp = vec![0u8; needed - buf.len()];
-        let mut read_buf = ReadBuf::new(&mut tmp);
-        match inner.as_mut().poll_read(cx, &mut read_buf) {
-            Poll::Ready(Ok(())) => {
-                let filled = read_buf.filled();
-                if filled.is_empty() {
-                    // EOF
-                    return Poll::Ready(Ok(false));
+        buf.reserve(needed.max(READ_SIZE) - buf.len());
+        match poll_read_buf(inner.as_mut(), cx, buf)? {
+            Poll::Ready(0) => return Poll::Ready(Ok(false)),
+            Poll::Ready(_) => {}
+            Poll::Pending => {
+                // A connection where nothing happens needs no room.
+                if buf.is_empty() {
+                    *buf = BytesMut::new();
                 }
-                buf.extend_from_slice(filled);
+                return Poll::Pending;
             }
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Pending => return Poll::Pending,
         }
     }
     Poll::Ready(Ok(true))
 }
 
-impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for VmessStream<T> {
+/// Write until there is nothing in `pending`.
+fn poll_drain<T: AsyncWrite>(
+    mut inner: Pin<&mut T>,
+    cx: &mut Context<'_>,
+    pending: &mut BytesMut,
+) -> Poll<io::Result<()>> {
+    while !pending.is_empty() {
+        match ready!(inner.as_mut().poll_write(cx, pending))? {
+            0 => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+            written => pending.advance(written),
+        }
+    }
+    *pending = BytesMut::new();
+    Poll::Ready(Ok(()))
+}
+
+impl<T: AsyncRead> AsyncRead for VmessStream<T> {
+    /// One read gives what is left of one chunk at most.
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let mut this = self.project();
-
+        let mut me = self.project();
         loop {
-            match this.read_state {
-                ReadState::Drain => {
-                    // Drain decrypted plaintext to caller.
-                    if *this.read_plaintext_pos < this.read_plaintext.len() {
-                        let remaining = &this.read_plaintext[*this.read_plaintext_pos..];
-                        let n = remaining.len().min(buf.remaining());
-                        buf.put_slice(&remaining[..n]);
-                        *this.read_plaintext_pos += n;
-                        if *this.read_plaintext_pos >= this.read_plaintext.len() {
-                            this.read_plaintext.clear();
-                            *this.read_plaintext_pos = 0;
-                            *this.read_state = ReadState::ReadLength;
-                        }
-                        return Poll::Ready(Ok(()));
-                    }
-                    *this.read_state = ReadState::ReadLength;
+            if !me.data.is_empty() {
+                let len = me.data.len().min(buf.remaining());
+                buf.put_slice(&me.data[..len]);
+                me.data.advance(len);
+                if me.data.is_empty() {
+                    // Its room is that of `received`.
+                    *me.data = BytesMut::new();
                 }
-
-                ReadState::ReadResponseHeader => {
-                    // mihomo compat (conn.go recvResponse, AEAD branch):
-                    //   [Encrypted Header Length: 2 + 16 = 18 bytes]  (AES-128-GCM,
-                    //     key/nonce = kdf(respBodyKey/IV, "AEAD Resp Header Len ..."),
-                    //     no AAD, FIXED nonce)
-                    //   [Encrypted Header Payload: len + 16 bytes]    (AES-128-GCM,
-                    //     key/nonce = kdf(respBodyKey/IV, "AEAD Resp Header ..."),
-                    //     no AAD, FIXED nonce)
-                    // The response header is independent of the data-chunk cipher
-                    // and does not advance the data-chunk counter.
-                    const LEN_BLOCK: usize = 18;
-
-                    match try_fill(this.inner.as_mut(), cx, this.read_raw, LEN_BLOCK) {
-                        Poll::Ready(Ok(true)) => {}
-                        Poll::Ready(Ok(false)) => {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "VMess response header truncated",
-                            )));
-                        }
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Pending => return Poll::Pending,
-                    }
-
-                    let length_plaintext = this
-                        .resp_header_len_cipher
-                        .decrypt(
-                            AesNonce::from_slice(this.resp_header_len_nonce),
-                            &this.read_raw[..LEN_BLOCK],
-                        )
-                        .map_err(|e| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("VMess response length decrypt failed: {e}"),
-                            )
-                        })?;
-                    this.read_raw.drain(..LEN_BLOCK);
-
-                    if length_plaintext.len() < 2 {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "VMess response length too short",
-                        )));
-                    }
-
-                    let payload_len =
-                        u16::from_be_bytes([length_plaintext[0], length_plaintext[1]]) as usize;
-                    let payload_block_size = payload_len + 16;
-
-                    match try_fill(this.inner.as_mut(), cx, this.read_raw, payload_block_size) {
-                        Poll::Ready(Ok(true)) => {}
-                        Poll::Ready(Ok(false)) => {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "VMess response payload truncated",
-                            )));
-                        }
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Pending => return Poll::Pending,
-                    }
-
-                    let payload_plaintext = this
-                        .resp_header_payload_cipher
-                        .decrypt(
-                            AesNonce::from_slice(this.resp_header_payload_nonce),
-                            &this.read_raw[..payload_block_size],
-                        )
-                        .map_err(|e| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("VMess response payload decrypt failed: {e}"),
-                            )
-                        })?;
-                    this.read_raw.drain(..payload_block_size);
-
-                    // mihomo: buf[0] != respV => error; buf[2] != 0 => dynamic
-                    // port unsupported.
-                    if payload_plaintext.len() < 4 {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "VMess response header too short",
-                        )));
-                    }
-                    if payload_plaintext[0] != *this.response_auth {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "VMess response auth mismatch",
-                        )));
-                    }
-                    if payload_plaintext[2] != 0 {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "VMess dynamic port is not supported",
-                        )));
-                    }
-
-                    // Response header consumed. Switch to reading data chunks.
-                    *this.read_state = ReadState::ReadLength;
-                }
-
-                ReadState::ReadLength => {
-                    let tag_size = this.read_cipher.tag_size();
-                    let length_block_size = 2 + tag_size;
-
-                    match try_fill(this.inner.as_mut(), cx, this.read_raw, length_block_size) {
-                        Poll::Ready(Ok(true)) => {}
-                        Poll::Ready(Ok(false)) => {
-                            // mihomo compat: a clean EOF between chunks is normal
-                            // end-of-stream, but EOF mid-length-header is a
-                            // truncation (io.EOF vs io.ErrUnexpectedEOF).
-                            if this.read_raw.is_empty() {
-                                return Poll::Ready(Ok(()));
-                            }
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "VMess chunk length truncated",
-                            )));
-                        }
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Pending => return Poll::Pending,
-                    }
-
-                    let nonce = build_nonce(*this.read_count, this.read_iv);
-                    *this.read_count = this.read_count.wrapping_add(1);
-
-                    let length_plaintext = this
-                        .read_cipher
-                        .decrypt(&nonce, &this.read_raw[..length_block_size])?;
-                    this.read_raw.drain(..length_block_size);
-
-                    if length_plaintext.len() < 2 {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "VMess chunk length too short",
-                        )));
-                    }
-
-                    let payload_len =
-                        u16::from_be_bytes([length_plaintext[0], length_plaintext[1]]) as usize;
-
-                    if payload_len == 0 {
-                        // Zero-length chunk signals end of stream.
-                        return Poll::Ready(Ok(()));
-                    }
-
-                    *this.read_state = ReadState::ReadPayload {
-                        encrypted_payload_len: payload_len + tag_size,
-                    };
-                }
-
-                ReadState::ReadPayload {
-                    encrypted_payload_len,
-                } => {
-                    let needed = *encrypted_payload_len;
-
-                    match try_fill(this.inner.as_mut(), cx, this.read_raw, needed) {
-                        Poll::Ready(Ok(true)) => {}
-                        Poll::Ready(Ok(false)) => {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "VMess chunk payload truncated",
-                            )));
-                        }
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Pending => return Poll::Pending,
-                    }
-
-                    let nonce = build_nonce(*this.read_count, this.read_iv);
-                    *this.read_count = this.read_count.wrapping_add(1);
-
-                    let plaintext = this.read_cipher.decrypt(&nonce, &this.read_raw[..needed])?;
-                    this.read_raw.drain(..needed);
-
-                    *this.read_plaintext = plaintext;
-                    *this.read_plaintext_pos = 0;
-                    *this.read_state = ReadState::Drain;
-                }
+                return Poll::Ready(Ok(()));
             }
+            let needed = match (*me.next, &me.incoming) {
+                (Next::HeaderLength, _) => 2 + TAG,
+                (Next::Header(length), _) | (Next::Chunk { length, .. }, _) => length,
+                (Next::ChunkLength, Some(chunks)) => chunks.length_size(),
+                (Next::ChunkLength, None) | (Next::Data, _) => {
+                    if me.received.is_empty() {
+                        *me.received = BytesMut::new();
+                        return me.inner.poll_read(cx, buf);
+                    }
+                    std::mem::swap(me.data, me.received);
+                    continue;
+                }
+                (Next::End, _) => return Poll::Ready(Ok(())),
+            };
+            if !ready!(poll_fill(me.inner.as_mut(), cx, me.received, needed))? {
+                // A stream may end between two chunks.
+                if matches!(me.next, Next::ChunkLength) && me.received.is_empty() {
+                    return Poll::Ready(Ok(()));
+                }
+                let reason = "the VMess server closed the connection";
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::UnexpectedEof, reason)));
+            }
+            let mut part = me.received.split_to(needed);
+            *me.next = match (*me.next, &mut me.incoming) {
+                (Next::HeaderLength, _) => {
+                    open_header(&me.header_keys.len_key, me.header_keys.len_iv, &mut part)?;
+                    let length = u16::from_be_bytes([part[0], part[1]]);
+                    Next::Header(usize::from(length) + TAG)
+                }
+                (Next::Header(_), chunks) => {
+                    let keys = &me.header_keys;
+                    open_header(&keys.payload_key, keys.payload_iv, &mut part)?;
+                    if part[0] != *me.response_auth {
+                        return Poll::Ready(Err(malformed("bad VMess response header")));
+                    }
+                    match chunks {
+                        Some(_) => Next::ChunkLength,
+                        None => Next::Data,
+                    }
+                }
+                (Next::ChunkLength, Some(chunks)) => {
+                    let (length, padding) = chunks.decode_length(&mut part)?;
+                    match length == chunks.overhead() + padding {
+                        true => Next::End,
+                        false => Next::Chunk { length, padding },
+                    }
+                }
+                (Next::Chunk { padding, .. }, Some(chunks)) => {
+                    chunks.decode(&mut part, padding)?;
+                    *me.data = part;
+                    Next::ChunkLength
+                }
+                (next, _) => next,
+            };
         }
     }
 }
 
-impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VmessStream<T> {
+impl<T: AsyncWrite> AsyncWrite for VmessStream<T> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        buf: &[u8],
+        data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let mut this = self.project();
+        let mut me = self.project();
+        if data.is_empty() || !*me.is_new {
+            ready!(poll_drain(me.inner.as_mut(), cx, me.pending))?;
+        }
+        *me.is_new = false;
 
-        // If we still need to send the header, send it first.
-        if let WriteState::NeedHeader(ref mut header) = this.write_state {
-            let header_data = std::mem::take(header);
-            // Try to write the header.
-            let mut pos = 0;
-            while pos < header_data.len() {
-                match this.inner.as_mut().poll_write(cx, &header_data[pos..]) {
-                    Poll::Ready(Ok(n)) => {
-                        if n == 0 {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::WriteZero,
-                                "VMess header write returned 0",
-                            )));
-                        }
-                        pos += n;
-                    }
-                    Poll::Ready(Err(e)) => {
-                        // Put remaining header back.
-                        *this.write_state = WriteState::NeedHeader(header_data[pos..].to_vec());
-                        return Poll::Ready(Err(e));
-                    }
-                    Poll::Pending => {
-                        *this.write_state = WriteState::NeedHeader(header_data[pos..].to_vec());
-                        return Poll::Pending;
-                    }
+        let len = data.len().min(CHUNKS_PER_WRITE * MAX_CHUNK_SIZE);
+        match me.outgoing {
+            Some(chunks) => {
+                for data in data[..len].chunks(MAX_CHUNK_SIZE) {
+                    chunks.encode(data, me.pending);
                 }
             }
-            *this.write_state = WriteState::Ready;
+            None => me.pending.extend_from_slice(&data[..len]),
         }
-
-        // Drain any chunk that was already encrypted on a prior call. The chunk
-        // is encrypted exactly once (see WriteState::Flushing); we only report
-        // its plaintext length once the whole ciphertext has been handed over.
-        if let WriteState::Flushing {
-            ref buf,
-            ref mut pos,
-            plaintext_len,
-        } = this.write_state
-        {
-            let plaintext_len = *plaintext_len;
-            while *pos < buf.len() {
-                match this.inner.as_mut().poll_write(cx, &buf[*pos..]) {
-                    Poll::Ready(Ok(n)) => {
-                        if n == 0 {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::WriteZero,
-                                "VMess chunk write returned 0",
-                            )));
-                        }
-                        *pos += n;
-                    }
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Pending => return Poll::Pending,
-                }
-            }
-            *this.write_state = WriteState::Ready;
-            return Poll::Ready(Ok(plaintext_len));
+        // What the transport does not take now waits for the next write or
+        // flush.
+        if let Poll::Ready(Err(error)) = poll_drain(me.inner.as_mut(), cx, me.pending) {
+            return Poll::Ready(Err(error));
         }
-
-        // An empty write sends the request header and nothing else: a
-        // zero-length chunk is VMess's end-of-stream marker.
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-
-        // Encrypt the data chunk exactly once into a persistent buffer, then
-        // drain it. Nonce counters advance here and only here per chunk.
-        let chunk_size = buf.len().min(MAX_CHUNK_SIZE);
-        let data = &buf[..chunk_size];
-
-        // Encrypt the length (2 bytes, big-endian).
-        let length_nonce = build_nonce(*this.write_count, this.write_iv);
-        *this.write_count = this.write_count.wrapping_add(1);
-
-        let length_bytes = (chunk_size as u16).to_be_bytes();
-        let encrypted_length = this.write_cipher.encrypt(&length_nonce, &length_bytes)?;
-
-        // Encrypt the payload.
-        let payload_nonce = build_nonce(*this.write_count, this.write_iv);
-        *this.write_count = this.write_count.wrapping_add(1);
-
-        let encrypted_payload = this.write_cipher.encrypt(&payload_nonce, data)?;
-
-        // Combine into a single write: [encrypted_length][encrypted_payload].
-        let mut combined = Vec::with_capacity(encrypted_length.len() + encrypted_payload.len());
-        combined.extend_from_slice(&encrypted_length);
-        combined.extend_from_slice(&encrypted_payload);
-
-        // Write the combined chunk. On a Pending mid-write, park the remainder
-        // in Flushing and return Pending — the executor re-polls when the inner
-        // stream is writable, so we never re-encrypt or busy-spin.
-        let mut pos = 0;
-        while pos < combined.len() {
-            match this.inner.as_mut().poll_write(cx, &combined[pos..]) {
-                Poll::Ready(Ok(n)) => {
-                    if n == 0 {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::WriteZero,
-                            "VMess chunk write returned 0",
-                        )));
-                    }
-                    pos += n;
-                }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => {
-                    *this.write_state = WriteState::Flushing {
-                        buf: combined,
-                        pos,
-                        plaintext_len: chunk_size,
-                    };
-                    return Poll::Pending;
-                }
-            }
-        }
-
-        Poll::Ready(Ok(chunk_size))
+        Poll::Ready(Ok(len))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.project().inner.poll_flush(cx)
+        let mut me = self.project();
+        ready!(poll_drain(me.inner.as_mut(), cx, me.pending))?;
+        me.inner.poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.project().inner.poll_shutdown(cx)
+        let mut me = self.project();
+        ready!(poll_drain(me.inner.as_mut(), cx, me.pending))?;
+        me.inner.poll_shutdown(cx)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::header::test_support::open_request;
+    use super::super::header::{encode_request_header, CMD_TCP, CMD_UDP};
     use super::*;
+    use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
 
-    #[test]
-    fn build_nonce_format() {
-        let iv = [
-            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E,
-            0x0F, 0x10,
-        ];
-        let nonce = build_nonce(1, &iv);
-        assert_eq!(nonce[0..2], 1u16.to_be_bytes());
-        assert_eq!(&nonce[2..12], &iv[2..12]);
+    const UUID: [u8; 16] = *b"\x11\x11\x11\x11\x22\x22\x33\x33\x44\x44\x55\x55\x55\x55\x55\x55";
+
+    const CIPHERS: [VmessSecurity; 3] = [
+        VmessSecurity::Aes128Gcm,
+        VmessSecurity::Chacha20Poly1305,
+        VmessSecurity::None,
+    ];
+
+    /// What the client of a connection sent and what the server did, between
+    /// mihomo and mihomo.
+    fn recorded() -> Vec<(String, u8, Vec<u8>, Vec<u8>)> {
+        let lines = include_str!("testdata/mihomo.txt").lines();
+        lines
+            .filter(|line| !line.starts_with('#'))
+            .map(|line| {
+                let fields: Vec<_> = line.split(' ').collect();
+                let [_, _, network, sent, received] = fields[..] else {
+                    panic!("malformed: {line}");
+                };
+                let cmd = if network == "udp" { CMD_UDP } else { CMD_TCP };
+                let name = fields[..3].join(" ");
+                let bytes = |digits| hex::decode(digits).unwrap();
+                (name, cmd, bytes(sent), bytes(received))
+            })
+            .collect()
     }
 
-    #[test]
-    fn build_nonce_counter_zero() {
-        let iv = [0u8; 16];
-        let nonce = build_nonce(0, &iv);
-        assert_eq!(nonce, [0u8; 12]);
+    /// The data in the chunks of `sent`, as many as there are.
+    fn decode_all(chunks: &mut Chunks, mut sent: &[u8]) -> Vec<BytesMut> {
+        let mut data = Vec::new();
+        while !sent.is_empty() {
+            let (length, rest) = sent.split_at(chunks.length_size());
+            let (length, padding) = chunks.decode_length(&mut length.to_vec()).unwrap();
+            let (chunk, rest) = rest.split_at(length);
+            let mut chunk = BytesMut::from(chunk);
+            chunks.decode(&mut chunk, padding).unwrap();
+            data.push(chunk);
+            sent = rest;
+        }
+        data
     }
 
-    #[test]
-    fn generate_chacha_key_deterministic() {
-        let body_key = [0xAA; 16];
-        let k1 = generate_chacha_key(&body_key);
-        let k2 = generate_chacha_key(&body_key);
-        assert_eq!(k1, k2);
-        assert_eq!(k1.len(), 32);
+    fn request_chunks(request: &VmessHeaderResult) -> Option<Chunks> {
+        Chunks::new(request, &request.body_key, &request.body_iv)
     }
 
-    #[test]
-    fn cipher_roundtrip_aes() {
-        let key = [0x42; 16];
-        let cipher = VmessCipher::new(VmessSecurity::Aes128Gcm, &key);
-        let nonce = [0u8; 12];
-        let plaintext = b"hello vmess aes";
-        let encrypted = cipher.encrypt(&nonce, plaintext).unwrap();
-        let decrypted = cipher.decrypt(&nonce, &encrypted).unwrap();
-        assert_eq!(&decrypted, plaintext);
+    fn response_chunks(request: &VmessHeaderResult) -> Option<Chunks> {
+        let key = sha256_16(&request.body_key);
+        Chunks::new(request, &key, &sha256_16(&request.body_iv))
     }
 
-    #[test]
-    fn cipher_roundtrip_chacha() {
-        let key = [0x42; 16];
-        let cipher = VmessCipher::new(VmessSecurity::Chacha20Poly1305, &key);
-        let nonce = [0u8; 12];
-        let plaintext = b"hello vmess chacha";
-        let encrypted = cipher.encrypt(&nonce, plaintext).unwrap();
-        let decrypted = cipher.decrypt(&nonce, &encrypted).unwrap();
-        assert_eq!(&decrypted, plaintext);
+    /// What a server answers `request` with before its data.
+    fn response_header(request: &VmessHeaderResult) -> Vec<u8> {
+        let keys = resp_header_keys(&sha256_16(&request.body_key), &sha256_16(&request.body_iv));
+        let seal = |key: &[u8; 16], iv, data: &[u8]| {
+            let key = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, key).unwrap());
+            let mut sealed = data.to_vec();
+            let nonce = Nonce::assume_unique_for_key(iv);
+            key.seal_in_place_append_tag(nonce, Aad::empty(), &mut sealed)
+                .unwrap();
+            sealed
+        };
+        let header = [request.response_auth, 0, 0, 0];
+        [
+            seal(&keys.len_key, keys.len_iv, &[0, 4]),
+            seal(&keys.payload_key, keys.payload_iv, &header),
+        ]
+        .concat()
     }
 
+    /// Regression: the data had a framing that no other program knows.
     #[test]
-    fn cipher_none_passthrough() {
-        let key = [0u8; 16];
-        let cipher = VmessCipher::new(VmessSecurity::None, &key);
-        let nonce = [0u8; 12];
-        let plaintext = b"plain data";
-        let encrypted = cipher.encrypt(&nonce, plaintext).unwrap();
-        assert_eq!(&encrypted, plaintext);
-        let decrypted = cipher.decrypt(&nonce, &encrypted).unwrap();
-        assert_eq!(&decrypted, plaintext);
+    fn the_chunks_are_those_of_mihomo() {
+        for (name, cmd, sent, _) in recorded() {
+            let (request, sent_cmd, _) = open_request(&UUID, &sent);
+            assert_eq!(sent_cmd, cmd, "{name}");
+            let data = &sent[request.header_bytes.len()..];
+            match request_chunks(&request) {
+                Some(mut chunks) => {
+                    let words = match cmd {
+                        CMD_UDP => [&b"one"[..], b"two"],
+                        _ => [&b"hello "[..], b"world"],
+                    };
+                    assert_eq!(decode_all(&mut chunks, data), words, "{name}");
+                }
+                None => assert_eq!(data, b"hello world", "{name}"),
+            }
+            // It asked for what we would have asked for.
+            let extra = request.options & (OPT_GLOBAL_PADDING | OPT_AUTHENTICATED_LENGTH);
+            let ours = encode_request_header(&UUID, cmd, request.security, extra, None);
+            assert_eq!(ours.options, request.options, "{name}");
+        }
     }
 
     #[tokio::test]
-    async fn poll_write_survives_pending_mid_chunk() {
-        use tokio::io::AsyncWriteExt;
-
-        // With VmessSecurity::None the ciphertext equals the plaintext (no tag),
-        // so a "hello" write frames as [len_be(2)] + "hello" = 7 wire bytes.
-        // The mock accepts 5 bytes, then returns Pending, then the remaining 2.
-        // If poll_write re-encrypted after Pending it would advance the nonce
-        // counters twice and corrupt the framing; this asserts it does not.
-        let mock = tokio_test::io::Builder::new()
-            .write(b"\x00\x05hel")
-            .wait(std::time::Duration::from_millis(1))
-            .write(b"lo")
-            .build();
-
-        let mut stream = VmessStream::new(
-            mock,
-            Vec::new(),
-            [0u8; 16],
-            [0u8; 16],
-            0,
-            VmessSecurity::None,
-        );
-
-        stream.write_all(b"hello").await.unwrap();
+    async fn an_answer_of_mihomo_is_read_however_it_is_cut() {
+        for (name, cmd, sent, received) in recorded() {
+            for size in [1, 2, 7, 19, 1000] {
+                let (request, ..) = open_request(&UUID, &sent);
+                let (client, mut server) = duplex(size);
+                let received = received.clone();
+                tokio::spawn(async move { server.write_all(&received).await });
+                let mut data = Vec::new();
+                let mut stream = VmessStream::new(client, request);
+                stream.read_to_end(&mut data).await.unwrap();
+                match cmd {
+                    CMD_UDP => assert_eq!(data, b"ONETWO", "{name}, {size}"),
+                    _ => assert_eq!(data, b"good bye", "{name}, {size}"),
+                }
+            }
+        }
     }
 
-    #[test]
-    fn cipher_tag_sizes() {
-        let key = [0u8; 16];
-        assert_eq!(
-            VmessCipher::new(VmessSecurity::Aes128Gcm, &key).tag_size(),
-            16
-        );
-        assert_eq!(
-            VmessCipher::new(VmessSecurity::Chacha20Poly1305, &key).tag_size(),
-            16
-        );
-        assert_eq!(VmessCipher::new(VmessSecurity::None, &key).tag_size(), 0);
+    /// Much data in both directions at once, over a transport that takes a
+    /// part of a chunk at a time.
+    #[tokio::test]
+    async fn a_server_gets_all_that_is_written() {
+        let extras = [0, OPT_GLOBAL_PADDING | OPT_AUTHENTICATED_LENGTH];
+        for (security, extra) in CIPHERS.into_iter().flat_map(|c| extras.map(|e| (c, e))) {
+            let data: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+            let request = encode_request_header(&UUID, CMD_TCP, security, extra, None);
+            let (client, server) = duplex(701);
+            let (mut from_client, mut to_client) = tokio::io::split(server);
+
+            let answer = {
+                let mut answer = BytesMut::from(&response_header(&request)[..]);
+                match response_chunks(&request) {
+                    Some(mut chunks) => {
+                        for data in data.chunks(MAX_CHUNK_SIZE) {
+                            chunks.encode(data, &mut answer);
+                        }
+                    }
+                    None => answer.extend_from_slice(&data),
+                }
+                answer
+            };
+            tokio::spawn(async move {
+                to_client.write_all(&answer).await.unwrap();
+                to_client.shutdown().await.unwrap();
+            });
+            let (mut reader, mut writer) = tokio::io::split(VmessStream::new(client, request));
+            let sent = data.clone();
+            tokio::spawn(async move {
+                writer.write_all(&sent).await.unwrap();
+                writer.shutdown().await.unwrap();
+            });
+            let (mut sent, mut received) = (Vec::new(), Vec::new());
+            let (read_there, read_here) = tokio::join!(
+                from_client.read_to_end(&mut sent),
+                reader.read_to_end(&mut received)
+            );
+            (read_there.unwrap(), read_here.unwrap());
+            assert!(received == data, "{security:?} {extra}");
+
+            let (request, ..) = open_request(&UUID, &sent);
+            let sent = &sent[request.header_bytes.len()..];
+            let sent = match request_chunks(&request) {
+                Some(mut chunks) => decode_all(&mut chunks, sent).concat(),
+                None => sent.to_vec(),
+            };
+            assert!(sent == data, "{security:?} {extra}");
+        }
+    }
+
+    /// The request goes out in one piece with what comes first, or alone when
+    /// nothing does.
+    #[tokio::test]
+    async fn the_request_travels_with_the_first_data() {
+        for data in [&b"data"[..], b""] {
+            let request = encode_request_header(&UUID, CMD_TCP, VmessSecurity::None, 0, None);
+            let header = request.header_bytes.clone();
+            let mock = tokio_test::io::Builder::new()
+                .write(&[&header, data].concat())
+                .write(b"more")
+                .build();
+            let mut stream = VmessStream::new(mock, request);
+            assert_eq!(stream.write(data).await.unwrap(), data.len());
+            stream.write_all(b"more").await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_ends_with_an_empty_chunk_or_between_two() {
+        for security in [VmessSecurity::Aes128Gcm, VmessSecurity::Chacha20Poly1305] {
+            let extra = OPT_GLOBAL_PADDING | OPT_AUTHENTICATED_LENGTH;
+            let new_request = || encode_request_header(&UUID, CMD_TCP, security, extra, None);
+            let answer = |request: &VmessHeaderResult, words: &[&str]| {
+                let mut answer = BytesMut::from(&response_header(request)[..]);
+                let mut chunks = response_chunks(request).unwrap();
+                for word in words {
+                    chunks.encode(word.as_bytes(), &mut answer);
+                }
+                answer
+            };
+            for words in [&["word"][..], &["word", "", "after the end"]] {
+                let request = new_request();
+                let answer = answer(&request, words);
+                let mut stream = VmessStream::new(&answer[..], request);
+                let mut data = String::new();
+                stream.read_to_string(&mut data).await.unwrap();
+                assert_eq!(data, "word");
+            }
+            // Anywhere else it was cut off, and must not look complete.
+            let request = new_request();
+            let answer = answer(&request, &["word"]);
+            let mut stream = VmessStream::new(&answer[..answer.len() - 1], request);
+            let error = stream.read_to_end(&mut Vec::new()).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_to_another_request_is_refused() {
+        let request = encode_request_header(&UUID, CMD_TCP, VmessSecurity::None, 0, None);
+        let mut answer = response_header(&request);
+        answer.extend_from_slice(b"data");
+
+        let mut other = open_request(&UUID, &request.header_bytes).0;
+        other.response_auth ^= 1;
+        let mut stream = VmessStream::new(&answer[..], other);
+        let error = stream.read_to_end(&mut Vec::new()).await.unwrap_err();
+        assert!(error.to_string().contains("bad VMess response header"));
+
+        answer[20] ^= 1;
+        let mut stream = VmessStream::new(&answer[..], request);
+        let error = stream.read_to_end(&mut Vec::new()).await.unwrap_err();
+        assert!(error.to_string().contains("decryption failed"));
     }
 }

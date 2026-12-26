@@ -294,7 +294,7 @@ impl<T> CipherStream<T> {
 }
 
 /// Write `pending[*pos..]` out until the transport has taken all of it.
-fn poll_drain<T: AsyncWrite>(
+pub(super) fn poll_drain<T: AsyncWrite>(
     mut inner: Pin<&mut T>,
     cx: &mut Context<'_>,
     pending: &[u8],

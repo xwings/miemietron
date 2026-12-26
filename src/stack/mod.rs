@@ -1,10 +1,14 @@
 // Network stack abstraction.
 //
-// The "system" stack provides the TPROXY reply socket helper for the kernel
-// datapath (redir/tproxy listeners). The "gvisor" (and "mixed") stack uses a
-// real user-space TCP/IP stack (smoltcp, in `smol`) that terminates TCP/UDP
-// from the TUN device — the faithful equivalent of mihomo's sing-tun gVisor
-// stack.
+// Whatever `tun.stack` says, the packets from the TUN device end in a
+// userspace TCP/IP stack (`engine`), the equivalent of mihomo's sing-tun
+// gVisor stack: TCP connections in state machines of their own (`tcp`), UDP
+// datagrams and pings as the IP packets they come in (`packet`, `fragments`).
+// `system` has the sockets of the kernel datapath, that is of the TPROXY
+// listeners.
 
-pub mod smol;
+pub mod engine;
+mod fragments;
+pub mod packet;
 pub mod system;
+mod tcp;

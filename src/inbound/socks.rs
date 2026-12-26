@@ -1,25 +1,29 @@
-//! SOCKS5 proxy inbound listener.
+//! SOCKS proxy inbound.
 //!
-//! Implements RFC 1928 (SOCKS5) with no-auth and username/password (RFC 1929)
-//! authentication methods. Supports CONNECT (TCP) and UDP ASSOCIATE commands.
-//! UDP datagrams are routed through the ConnectionManager's rule engine.
+//! Implements SOCKS4 and SOCKS4a, and RFC 1928 (SOCKS5) with no-auth and
+//! username/password (RFC 1929) authentication methods. Supports CONNECT (TCP)
+//! and, for SOCKS5, UDP ASSOCIATE. UDP datagrams are routed through the
+//! ConnectionManager's rule engine.
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use dashmap::DashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tracing::{debug, warn};
+use tokio::net::{TcpStream, UdpSocket};
+use tracing::debug;
 
+use crate::common::addr::Address;
 use crate::conn::{
-    udp::{self, UdpInbound, UdpPacket},
-    ConnectionManager,
+    udp::{self, UdpPacket},
+    ConnectionManager, Inbound, InboundType,
 };
 use tokio::sync::mpsc;
 
+pub const VERSION_4: u8 = 0x04;
+pub const VERSION_5: u8 = 0x05;
+
 // SOCKS5 constants
-const SOCKS5_VERSION: u8 = 0x05;
 const AUTH_NONE: u8 = 0x00;
 const AUTH_USER_PASS: u8 = 0x02;
 const AUTH_NO_ACCEPTABLE: u8 = 0xFF;
@@ -31,46 +35,70 @@ const ATYP_IPV6: u8 = 0x04;
 const REP_SUCCESS: u8 = 0x00;
 const REP_CMD_NOT_SUPPORTED: u8 = 0x07;
 
-/// Start a SOCKS5 proxy listener on `addr`.
-pub async fn run_socks_proxy(
-    addr: SocketAddr,
-    conn_manager: Arc<ConnectionManager>,
-    auth: Arc<Vec<String>>,
+// SOCKS4 replies
+const GRANTED: u8 = 90;
+const USER_MISMATCH: u8 = 93;
+
+/// Serve a SOCKS4 or SOCKS4a client, who has to be one of `users`, if there
+/// are any. It can only give a name, so the password has to be empty.
+///
+/// mihomo compat: transport/socks4 ServerHandshake.
+pub async fn serve_v4(
+    mut stream: TcpStream,
+    mut inbound: Inbound,
+    users: &[String],
+    conn_manager: &ConnectionManager,
 ) -> Result<()> {
-    let listener = TcpListener::bind(addr).await?;
-    let _udp = UdpListener::start(addr, conn_manager.clone()).await?;
-    tracing::info!("SOCKS5 proxy listening on {}", addr);
+    let mut request = [0; 8];
+    stream.read_exact(&mut request).await?;
+    let [_, command, port @ .., _, _, _, _] = request;
+    let ip: [u8; 4] = request[4..].try_into()?;
+    if command != CMD_CONNECT {
+        bail!("unsupported SOCKS4 command: {command}");
+    }
+    inbound.user = read_until_null(&mut stream).await?;
+    let port = u16::from_be_bytes(port);
+    let target = match ip {
+        // SOCKS4a: the client leaves it to us to look the host up.
+        [0, 0, 0, 1..=255] => Address::of_host(&read_until_null(&mut stream).await?, port),
+        _ => Address::Ip((ip, port).into()),
+    };
 
+    let is_known = users.is_empty() || users.contains(&format!("{}:", inbound.user));
+    request[0] = 0;
+    request[1] = if is_known { GRANTED } else { USER_MISMATCH };
+    stream.write_all(&request).await?;
+    if !is_known {
+        bail!("SOCKS4 auth failed for user '{}'", inbound.user);
+    }
+    conn_manager.handle_tcp(inbound, target, stream).await
+}
+
+/// A string of a SOCKS4 request.
+async fn read_until_null(stream: &mut TcpStream) -> Result<String> {
+    const MAX_LEN: usize = 256;
+    let mut bytes = Vec::new();
     loop {
-        let (stream, peer) = match listener.accept().await {
-            Ok(v) => v,
-            Err(e) => {
-                warn!("SOCKS5 accept error: {}", e);
-                continue;
-            }
-        };
-        crate::transport::tcp::apply_inbound_keepalive(&stream);
-
-        let cm = conn_manager.clone();
-        let auth = auth.clone();
-        tokio::spawn(async move {
-            if let Err(e) = handle_socks5(stream, peer, cm, &auth).await {
-                debug!("SOCKS5 connection from {} ended: {}", peer, e);
-            }
-        });
+        match stream.read_u8().await? {
+            0 => return Ok(String::from_utf8(bytes)?),
+            _ if bytes.len() == MAX_LEN => bail!("SOCKS4 request too long"),
+            byte => bytes.push(byte),
+        }
     }
 }
 
-async fn handle_socks5(
+/// Serve a SOCKS5 client, who has to authenticate as one of `users`, if there
+/// are any.
+pub async fn serve_v5(
     mut stream: TcpStream,
-    peer: SocketAddr,
-    conn_manager: Arc<ConnectionManager>,
-    auth_list: &[String],
+    mut inbound: Inbound,
+    users: &[String],
+    conn_manager: &ConnectionManager,
 ) -> Result<()> {
-    let require_auth = !auth_list.is_empty();
+    let require_auth = !users.is_empty();
 
     let version = stream.read_u8().await?;
-    if version != SOCKS5_VERSION {
+    if version != VERSION_5 {
         return Err(anyhow!("unsupported SOCKS version: {version}"));
     }
 
@@ -83,9 +111,7 @@ async fn handle_socks5(
         if methods.contains(&AUTH_USER_PASS) {
             AUTH_USER_PASS
         } else {
-            stream
-                .write_all(&[SOCKS5_VERSION, AUTH_NO_ACCEPTABLE])
-                .await?;
+            stream.write_all(&[VERSION_5, AUTH_NO_ACCEPTABLE]).await?;
             return Err(anyhow!("client does not support required auth method"));
         }
     } else {
@@ -95,14 +121,12 @@ async fn handle_socks5(
         } else if methods.contains(&AUTH_USER_PASS) {
             AUTH_USER_PASS
         } else {
-            stream
-                .write_all(&[SOCKS5_VERSION, AUTH_NO_ACCEPTABLE])
-                .await?;
+            stream.write_all(&[VERSION_5, AUTH_NO_ACCEPTABLE]).await?;
             return Err(anyhow!("no acceptable auth method"));
         }
     };
 
-    stream.write_all(&[SOCKS5_VERSION, chosen]).await?;
+    stream.write_all(&[VERSION_5, chosen]).await?;
 
     // Handle username/password sub-negotiation (RFC 1929)
     if chosen == AUTH_USER_PASS {
@@ -124,36 +148,25 @@ async fn handle_socks5(
             // Validate against the configured authentication list
             // Each entry is "username:password"
             let credential = format!("{username}:{password}");
-            if !auth_list.iter().any(|entry| entry == &credential) {
+            if !users.contains(&credential) {
                 stream.write_all(&[0x01, 0x01]).await?; // failure
-                return Err(anyhow!(
-                    "SOCKS5 auth failed for user '{username}' from {peer}"
-                ));
+                return Err(anyhow!("SOCKS5 auth failed for user '{username}'"));
             }
         }
+        inbound.user = username.to_string();
 
         stream.write_all(&[0x01, 0x00]).await?; // success
     }
 
     let ver = stream.read_u8().await?;
-    if ver != SOCKS5_VERSION {
+    if ver != VERSION_5 {
         return Err(anyhow!("unexpected version in request: {ver}"));
     }
     let cmd = stream.read_u8().await?;
     let _rsv = stream.read_u8().await?; // reserved
     let atyp = stream.read_u8().await?;
 
-    let (host, port) = read_address(&mut stream, atyp).await?;
-
-    // Build dst SocketAddr and host_override (for domain targets)
-    let (dst, host_override) = match host.parse::<std::net::IpAddr>() {
-        Ok(ip) => (SocketAddr::new(ip, port), None),
-        // Domain target — use placeholder IP, pass domain via host_override
-        Err(_) => (
-            SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
-            Some(host),
-        ),
-    };
+    let target = read_address(&mut stream, atyp).await?;
 
     // mihomo compat: transport/socks5 ServerHandshake — BND.ADDR is the
     // address this connection was accepted on, for CONNECT and for UDP
@@ -165,9 +178,7 @@ async fn handle_socks5(
         CMD_CONNECT => {
             send_reply(&mut stream, REP_SUCCESS, &bound).await?;
 
-            conn_manager
-                .handle_tcp_with_host(peer, dst, stream, "socks5", host_override)
-                .await?;
+            conn_manager.handle_tcp(inbound, target, stream).await?;
         }
         CMD_UDP_ASSOCIATE => {
             send_reply(&mut stream, REP_SUCCESS, &bound).await?;
@@ -177,7 +188,7 @@ async fn handle_socks5(
             let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
         }
         _ => {
-            send_reply(&mut stream, REP_CMD_NOT_SUPPORTED, &dst).await?;
+            send_reply(&mut stream, REP_CMD_NOT_SUPPORTED, &bound).await?;
             return Err(anyhow!("unsupported SOCKS5 command: {cmd}"));
         }
     }
@@ -185,32 +196,15 @@ async fn handle_socks5(
     Ok(())
 }
 
-/// The UDP side of a SOCKS5 or mixed listener.
+/// The UDP side of a SOCKS5 or mixed listener at `addr`. The socket is closed
+/// with it, although there may be sessions that go on for a while.
 ///
 /// mihomo compat: listener/socks/udp.go — one socket on the listener's own
 /// address serves every client. A session belongs to the address a client
 /// sends from (the NAT key), not to the TCP connection that asked for the
 /// association.
-pub struct UdpListener {
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for UdpListener {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-impl UdpListener {
-    pub async fn start(addr: SocketAddr, conn_manager: Arc<ConnectionManager>) -> Result<Self> {
-        let socket = Arc::new(UdpSocket::bind(addr).await?);
-        Ok(Self {
-            task: tokio::spawn(relay_udp(socket, conn_manager)),
-        })
-    }
-}
-
-async fn relay_udp(socket: Arc<UdpSocket>, conn_manager: Arc<ConnectionManager>) {
+pub async fn relay_udp(socket: UdpSocket, addr: SocketAddr, conn_manager: Arc<ConnectionManager>) {
+    let socket = Arc::new(socket);
     let nat_table: Arc<DashMap<SocketAddr, mpsc::Sender<UdpPacket>>> = Arc::new(DashMap::new());
     let mut buf = vec![0u8; 65535];
     loop {
@@ -221,7 +215,6 @@ async fn relay_udp(socket: Arc<UdpSocket>, conn_manager: Arc<ConnectionManager>)
                 continue;
             }
         };
-        let src = SocketAddr::new(src.ip().to_canonical(), src.port());
         let Some(packet) = decode_udp_packet(&buf[..n]) else {
             continue;
         };
@@ -230,22 +223,19 @@ async fn relay_udp(socket: Arc<UdpSocket>, conn_manager: Arc<ConnectionManager>)
         };
         let cm = conn_manager.clone();
         let nat = nat_table.clone();
-        let socket = socket.clone();
+        let socket = Arc::downgrade(&socket);
+        // mihomo compat: listener/socks/udp.go NewUDPWithConfig — the name is
+        // the same on the mixed port.
+        let inbound = Inbound::new(InboundType::Socks5, "DEFAULT-SOCKS", src).at(addr);
         tokio::spawn(async move {
-            let session = cm.handle_udp(
-                UdpInbound {
-                    src,
-                    conn_type: "socks5",
-                },
-                rx,
-                |data, from| {
-                    let socket = &socket;
-                    async move {
-                        socket.send_to(&encode_udp_packet(from, &data), src).await?;
-                        Ok(())
-                    }
-                },
-            );
+            let session = cm.handle_udp(inbound, rx, |data, from| {
+                let socket = socket.upgrade();
+                async move {
+                    let socket = socket.context("the listener was closed")?;
+                    socket.send_to(&encode_udp_packet(from, &data), src).await?;
+                    Ok(())
+                }
+            });
             if let Err(error) = session.await {
                 debug!("SOCKS5 UDP session {} error: {}", src, error);
             }
@@ -278,15 +268,12 @@ fn decode_udp_packet(packet: &[u8]) -> Option<UdpPacket> {
             let octets: [u8; 16] = body[1..17].try_into().ok()?;
             (IpAddr::from(octets), None)
         }
-        _ => {
-            let host = String::from_utf8_lossy(&body[2..port_at]).to_string();
-            match host.parse::<IpAddr>() {
-                // mihomo compat: tunnel.go fixMetadata — an address written
-                // as a name is an address.
-                Ok(ip) => (ip, None),
-                Err(_) => (IpAddr::V4(Ipv4Addr::UNSPECIFIED), Some(host)),
-            }
-        }
+        // mihomo compat: tunnel.go fixMetadata — an address written as a name
+        // is an address.
+        _ => match Address::of_host(&String::from_utf8_lossy(&body[2..port_at]), port) {
+            Address::Ip(addr) => (addr.ip(), None),
+            Address::Domain(host, _) => (Ipv4Addr::UNSPECIFIED.into(), Some(host)),
+        },
     };
     Some(UdpPacket {
         dst: SocketAddr::new(ip.to_canonical(), port),
@@ -316,29 +303,24 @@ fn encode_udp_packet(from: SocketAddr, data: &[u8]) -> Vec<u8> {
 }
 
 /// Read a SOCKS5 address (ATYP + addr + port).
-async fn read_address(stream: &mut TcpStream, atyp: u8) -> Result<(String, u16)> {
+async fn read_address(stream: &mut TcpStream, atyp: u8) -> Result<Address> {
     match atyp {
         ATYP_IPV4 => {
             let mut buf = [0u8; 4];
             stream.read_exact(&mut buf).await?;
-            let ip = Ipv4Addr::new(buf[0], buf[1], buf[2], buf[3]);
-            let port = stream.read_u16().await?;
-            Ok((ip.to_string(), port))
+            Ok(Address::Ip((buf, stream.read_u16().await?).into()))
         }
         ATYP_DOMAIN => {
             let len = stream.read_u8().await? as usize;
             let mut buf = vec![0u8; len];
             stream.read_exact(&mut buf).await?;
             let domain = String::from_utf8(buf)?;
-            let port = stream.read_u16().await?;
-            Ok((domain, port))
+            Ok(Address::of_host(&domain, stream.read_u16().await?))
         }
         ATYP_IPV6 => {
             let mut buf = [0u8; 16];
             stream.read_exact(&mut buf).await?;
-            let ip = Ipv6Addr::from(buf);
-            let port = stream.read_u16().await?;
-            Ok((ip.to_string(), port))
+            Ok(Address::Ip((buf, stream.read_u16().await?).into()))
         }
         _ => Err(anyhow!("unsupported SOCKS5 address type: {atyp}")),
     }
@@ -351,7 +333,7 @@ async fn send_reply<S: AsyncWriteExt + Unpin>(
     bind_addr: &SocketAddr,
 ) -> Result<()> {
     let mut buf = Vec::with_capacity(32);
-    buf.push(SOCKS5_VERSION);
+    buf.push(VERSION_5);
     buf.push(rep);
     buf.push(0x00); // reserved
 
@@ -372,25 +354,18 @@ async fn send_reply<S: AsyncWriteExt + Unpin>(
     Ok(())
 }
 
-/// Handle a single already-accepted SOCKS5 connection (used by the mixed-port
-/// listener).
-pub async fn run_socks_single(
-    stream: TcpStream,
-    peer: SocketAddr,
-    conn_manager: Arc<ConnectionManager>,
-    auth: Arc<Vec<String>>,
-) -> Result<()> {
-    handle_socks5(stream, peer, conn_manager, &auth).await
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::start;
+    use super::super::Listener;
     use super::*;
-    use std::net::SocketAddrV4;
+    use crate::common::listen::test_support::free_addr;
+    use std::net::{Ipv6Addr, SocketAddrV4};
+    use tokio::net::TcpListener;
 
     #[test]
     fn socks5_constants_match_rfc1928() {
-        assert_eq!(SOCKS5_VERSION, 0x05);
+        assert_eq!(VERSION_5, 0x05);
         assert_eq!(AUTH_NONE, 0x00);
         assert_eq!(AUTH_USER_PASS, 0x02);
         assert_eq!(AUTH_NO_ACCEPTABLE, 0xFF);
@@ -415,7 +390,7 @@ mod tests {
         let n = client.read(&mut buf).await.unwrap();
         // Expected: version(5) + rep(0) + rsv(0) + atyp(1) + ip(4 bytes) + port(2 bytes)
         assert_eq!(n, 10);
-        assert_eq!(buf[0], SOCKS5_VERSION);
+        assert_eq!(buf[0], VERSION_5);
         assert_eq!(buf[1], REP_SUCCESS);
         assert_eq!(buf[2], 0x00); // reserved
         assert_eq!(buf[3], ATYP_IPV4);
@@ -510,11 +485,9 @@ mod tests {
         // mihomo: `socks.NewUDP` on the listener's address; BND is the TCP
         // connection's local address; replies name where they came from; the
         // association outlives nothing but itself.
-        let reserve = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let listen = reserve.local_addr().unwrap();
-        drop(reserve);
+        let listen = free_addr();
         let cm = Arc::new(crate::conn::test_support::manager("rules: ['MATCH,DIRECT']\n").await);
-        let server = tokio::spawn(run_socks_proxy(listen, cm, Arc::new(Vec::new())));
+        let server = tokio::spawn(Listener::Socks.run(listen, cm));
 
         let mut control = loop {
             match TcpStream::connect(listen).await {
@@ -578,9 +551,38 @@ mod tests {
         let n = client.read(&mut buf).await.unwrap();
         // Expected: version(5) + rep(0) + rsv(0) + atyp(4) + ip(16 bytes) + port(2 bytes)
         assert_eq!(n, 22);
-        assert_eq!(buf[0], SOCKS5_VERSION);
+        assert_eq!(buf[0], VERSION_5);
         assert_eq!(buf[1], REP_SUCCESS);
         assert_eq!(buf[3], ATYP_IPV6);
         assert_eq!(u16::from_be_bytes([buf[20], buf[21]]), 9090);
+    }
+
+    /// mihomo compat: transport/socks4 ServerHandshake, and listener/mixed for
+    /// where it is spoken.
+    #[tokio::test]
+    async fn socks4_clients_are_served_as_well() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port().to_be_bytes();
+        let config = "authentication: ['me:', 'you:secret']\nhosts: {a.test: 127.0.0.1}\nrules: ['AND,((IN-TYPE,SOCKS4),(IN-USER,me)),DIRECT', 'MATCH,REJECT']\n";
+        for (ip, rest, reply) in [
+            ([127, 0, 0, 1], &b"me\0"[..], GRANTED),
+            ([0, 0, 0, 7], b"me\0a.test\0", GRANTED),
+            // Without a password in SOCKS4, a user that has one is nobody.
+            ([127, 0, 0, 1], b"you\0", USER_MISMATCH),
+        ] {
+            let (proxy, _manager) = start(Listener::Mixed, config).await;
+            let mut client = TcpStream::connect(proxy).await.unwrap();
+            let request = [&[VERSION_4, CMD_CONNECT], &port[..], &ip, rest, b"hi"].concat();
+            client.write_all(&request).await.unwrap();
+            let mut answer = [0; 8];
+            client.read_exact(&mut answer).await.unwrap();
+            assert_eq!(answer[..2], [0, reply]);
+            if reply == GRANTED {
+                let mut received = [0; 2];
+                let (mut accepted, _) = server.accept().await.unwrap();
+                accepted.read_exact(&mut received).await.unwrap();
+                assert_eq!(&received, b"hi");
+            }
+        }
     }
 }

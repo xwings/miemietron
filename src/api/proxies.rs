@@ -1,12 +1,19 @@
+use std::collections::HashSet;
+use std::time::Duration;
+
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
+    response::{IntoResponse, Response},
     Json,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::ApiState;
+use super::{not_found, update_outcome, updated_at, ApiState};
+use crate::proxy::provider::ProxyProvider;
+use crate::proxy_group::health::AT_ONCE;
+use crate::proxy_group::{parse_expected_status, Probe, ProxyGroup, DEFAULT_TEST_URL};
 
 /// Get delay history JSON array for a proxy from the state store.
 /// Returns `[]` if no history exists. Matches mihomo's `Proxy.DelayHistory()`.
@@ -43,17 +50,10 @@ fn proxy_extra(state: &ApiState, name: &str) -> Value {
     Value::Object(extras.into_iter().collect())
 }
 
-/// mihomo compat: constant/adapters.go DefaultTestURL
-const DEFAULT_TEST_URL: &str = "https://www.gstatic.com/generate_204";
-
 /// Group config fields needed by `group_json`.
 struct GroupConfigFields {
-    /// Raw `url:` from config (per-type blanking/defaulting happens in
-    /// `group_json`).
-    url: Option<String>,
     hidden: bool,
     icon: String,
-    disable_udp: bool,
     /// mihomo compat: parser.go:123-127 — expected-status is trimmed and
     /// normalized to "*" when unset/empty.
     expected_status: String,
@@ -71,26 +71,17 @@ fn group_config_fields(state: &ApiState, name: &str) -> GroupConfigFields {
             .filter(|s| !s.is_empty())
             .unwrap_or("*")
             .to_string();
-        let empty_fallback = g
-            .extra
-            .get("empty-fallback")
-            .and_then(|v| v.as_str())
-            .unwrap_or("COMPATIBLE")
-            .to_string();
+        let empty_fallback = g.empty_fallback().unwrap_or("COMPATIBLE").to_string();
         GroupConfigFields {
-            url: g.url.clone(),
             hidden: g.hidden.unwrap_or(false),
             icon: g.icon.clone().unwrap_or_default(),
-            disable_udp: g.disable_udp.unwrap_or(false),
             expected_status,
             empty_fallback,
         }
     } else {
         GroupConfigFields {
-            url: None,
             hidden: false,
             icon: String::new(),
-            disable_udp: false,
             expected_status: "*".to_string(),
             empty_fallback: "COMPATIBLE".to_string(),
         }
@@ -109,30 +100,17 @@ fn group_config_fields(state: &ApiState, name: &str) -> GroupConfigFields {
 ///   (the force-pinned name).
 /// - LoadBalance (loadbalance.go:225-239): NO `now` key, `testUrl`,
 ///   `expectedStatus`.
-fn group_json(state: &ApiState, name: &str, group: &dyn crate::proxy_group::ProxyGroup) -> Value {
+fn group_json(state: &ApiState, name: &str, group: &dyn ProxyGroup) -> Value {
     let cfg = group_config_fields(state, name);
     let gtype = group.group_type();
+    let test_url = group.base().test_url();
 
-    // mihomo compat: SupportUDP — selector.go:38-44 / urltest.go:156-161 /
-    // fallback.go:64-71 resolve the active member's SupportUDP (recursively
-    // through nested groups); loadbalance.go:123-125 is just !disableUDP.
-    let udp = if cfg.disable_udp {
-        false
-    } else if gtype == "LoadBalance" {
-        true
-    } else {
-        state
-            .app
-            .proxy_manager()
-            .resolve(name)
-            .map(|h| h.supports_udp())
-            .unwrap_or(false)
-    };
+    let udp = state.app.proxy_manager().takes_datagrams(name);
 
     let mut obj = serde_json::Map::new();
     obj.insert("name".to_string(), json!(name));
     obj.insert("type".to_string(), json!(gtype));
-    obj.insert("udp".to_string(), json!(udp));
+    obj.insert("udp".to_string(), json!(udp.unwrap_or(false)));
     obj.insert("history".to_string(), json!(proxy_history(state, name)));
     obj.insert("extra".to_string(), proxy_extra(state, name));
     obj.insert("all".to_string(), json!(group.all()));
@@ -143,29 +121,21 @@ fn group_json(state: &ApiState, name: &str, group: &dyn crate::proxy_group::Prox
 
     match gtype {
         "LoadBalance" => {
-            obj.insert(
-                "testUrl".to_string(),
-                json!(cfg.url.as_deref().unwrap_or(DEFAULT_TEST_URL)),
-            );
+            obj.insert("testUrl".to_string(), json!(test_url));
             obj.insert("expectedStatus".to_string(), json!(cfg.expected_status));
         }
         "URLTest" | "Fallback" => {
             obj.insert("now".to_string(), json!(group.now()));
-            obj.insert(
-                "testUrl".to_string(),
-                json!(cfg.url.as_deref().unwrap_or(DEFAULT_TEST_URL)),
-            );
+            obj.insert("testUrl".to_string(), json!(test_url));
             obj.insert("expectedStatus".to_string(), json!(cfg.expected_status));
             obj.insert("fixed".to_string(), json!(group.fixed()));
         }
         // Selector (and unknown types treated as selector)
         _ => {
             obj.insert("now".to_string(), json!(group.now()));
-            let url = match cfg.url.as_deref() {
-                None | Some(DEFAULT_TEST_URL) => "",
-                Some(u) => u,
-            };
-            obj.insert("testUrl".to_string(), json!(url));
+            let is_default = test_url == DEFAULT_TEST_URL;
+            let shown = if is_default { "" } else { test_url };
+            obj.insert("testUrl".to_string(), json!(shown));
         }
     }
 
@@ -185,19 +155,14 @@ fn proxy_json(state: &ApiState, name: &str, proxy_type: &str, udp: bool) -> Valu
     })
 }
 
-/// Non-group proxy JSON as emitted under `/proxies`, with the empty
-/// `all`/`now` fields dashboards expect for plain proxies.
-fn plain_proxy_json(state: &ApiState, name: &str, proxy_type: &str, udp: bool) -> Value {
-    json!({
-        "name": name,
-        "type": proxy_type,
-        "udp": udp,
-        "history": proxy_history(state, name),
-        "all": [],
-        "now": "",
-        "alive": proxy_alive(state, name),
-        "extra": proxy_extra(state, name),
-    })
+/// The JSON object of the group or proxy called `name`, if there is one.
+fn object_json(state: &ApiState, name: &str) -> Option<Value> {
+    let proxies = state.app.proxy_manager();
+    if let Some(group) = proxies.get_group(name) {
+        return Some(group_json(state, name, group.as_ref()));
+    }
+    let proxy = proxies.get(name)?;
+    Some(proxy_json(state, name, proxy.proto(), proxy.supports_udp()))
 }
 
 /// Group names in config order, then any live groups not in config
@@ -241,8 +206,7 @@ fn persist_selection(state: &ApiState, group: &str, selected: &str) {
             .get_group(name)
             .is_some_and(|group| group.group_type() == "Selector")
     };
-    if let Err(e) = crate::store::set_selected(&state.app.home_dir, group, selected, is_selector)
-    {
+    if let Err(e) = crate::store::set_selected(&state.app.home_dir, group, selected, is_selector) {
         tracing::warn!("Failed to persist the selection of {}: {}", group, e);
     }
 }
@@ -282,7 +246,7 @@ pub async fn get_proxies(State(state): State<ApiState>) -> Json<Value> {
         if p.name == "DIRECT" || p.name == "REJECT" || p.name == "REJECT-DROP" {
             proxies.insert(
                 p.name.clone(),
-                plain_proxy_json(&state, &p.name, &p.proxy_type, p.udp),
+                proxy_json(&state, &p.name, &p.proxy_type, p.udp),
             );
         }
     }
@@ -294,31 +258,17 @@ pub async fn get_proxies(State(state): State<ApiState>) -> Json<Value> {
         }
         proxies.insert(
             p.name.clone(),
-            plain_proxy_json(&state, &p.name, &p.proxy_type, p.udp),
+            proxy_json(&state, &p.name, &p.proxy_type, p.udp),
         );
     }
 
     Json(json!({ "proxies": Value::Object(proxies) }))
 }
 
-pub async fn get_proxy(
-    State(state): State<ApiState>,
-    Path(name): Path<String>,
-) -> Result<Json<Value>, StatusCode> {
-    // Check live groups first (groups are also exposed under /proxies/{name})
-    if let Some(group) = state.app.proxy_manager().get_group(&name) {
-        return Ok(Json(group_json(&state, &name, group.as_ref())));
-    }
-
-    if let Some(handler) = state.app.proxy_manager().get(&name) {
-        Ok(Json(plain_proxy_json(
-            &state,
-            handler.name(),
-            handler.proto(),
-            handler.supports_udp(),
-        )))
-    } else {
-        Err(StatusCode::NOT_FOUND)
+pub async fn get_proxy(State(state): State<ApiState>, Path(name): Path<String>) -> Response {
+    match object_json(&state, &name) {
+        Some(object) => Json(object).into_response(),
+        None => not_found(),
     }
 }
 
@@ -332,19 +282,11 @@ pub struct DelayQuery {
     keep_fixed: Option<String>,
 }
 
-// mihomo compat: expected-status parsing/matching lives with the groups
-// (utils.NewUnsignedRanges / IntRanges.Check ports).
-use crate::proxy_group::{measure_unified_delay, parse_expected_status, status_matches};
-
 pub async fn get_proxy_delay(
     State(state): State<ApiState>,
     Path(name): Path<String>,
     Query(query): Query<DelayQuery>,
 ) -> (StatusCode, Json<Value>) {
-    let url_str = query
-        .url
-        .as_deref()
-        .unwrap_or("http://www.gstatic.com/generate_204");
     // mihomo compat: proxies.go:108-114 — `timeout` is required and parsed
     // with bitSize 16; missing/invalid returns 400 "Body invalid".
     let timeout_ms = match query.timeout.as_deref().unwrap_or("").parse::<i16>() {
@@ -368,67 +310,39 @@ pub async fn get_proxy_delay(
     };
 
     let pm = state.app.proxy_manager();
-    let handler = pm.get(&name).or_else(|| pm.resolve(&name));
-    let handler = match handler {
-        Some(h) => h,
-        None => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({"message": "Resource not found"})),
-            )
-        }
-    };
-
-    let dns = state.app.dns_resolver();
-    let timeout = std::time::Duration::from_millis(timeout_ms);
-
-    let result =
-        tokio::time::timeout(timeout, measure_unified_delay(&handler, url_str, &dns)).await;
-
-    let store = state.app.proxy_state_store();
-    match result {
-        Ok(Ok((delay, status))) => {
-            let satisfied = expected_status
-                .as_deref()
-                .is_none_or(|r| status_matches(status, r));
-            if satisfied {
-                store.record_result(&name, url_str, Some(delay));
-            } else {
-                // mihomo compat: adapter.go URLTest — an unexpected status is
-                // not an error: the default state stays alive with the real
-                // delay; only the per-URL extra state goes dead. The API
-                // still returns 200 with the delay (proxies.go:135-147).
-                store.record_unexpected_status(&name, url_str, delay);
-            }
-            if delay == 0 {
-                // mihomo compat: proxies.go:135 — delay == 0 is a failure.
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(json!({"message": "An error occurred in the delay test"})),
-                )
-            } else {
-                (StatusCode::OK, Json(json!({ "delay": delay })))
-            }
-        }
-        Ok(Err(_)) => {
-            store.record_result(&name, url_str, None);
-            // mihomo compat: proxies.go:135-143 — on error delay is always 0,
-            // so the body is the fixed delay-test error message.
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"message": "An error occurred in the delay test"})),
-            )
-        }
-        Err(_) => {
-            store.record_result(&name, url_str, None);
-            // mihomo compat: proxies.go:129-133 — context deadline exceeded
-            // returns 504 "Timeout" (ErrRequestTimeout).
-            (
-                StatusCode::GATEWAY_TIMEOUT,
-                Json(json!({"message": "Timeout"})),
-            )
-        }
+    if pm.get(&name).is_none() && pm.get_group(&name).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"message": "Resource not found"})),
+        );
     }
+
+    let probe = Probe {
+        url: query.url.unwrap_or_else(default_delay_url),
+        timeout: Duration::from_millis(timeout_ms),
+        expected_status,
+    };
+    let (dns, store) = (state.app.dns_resolver(), state.app.proxy_state_store());
+    match probe.test(&name, &pm, &dns, store).await {
+        Ok(Ok(delay)) => (StatusCode::OK, Json(json!({ "delay": delay }))),
+        // mihomo compat: proxies.go:135-143 — on error delay is always 0,
+        // so the body is the fixed delay-test error message.
+        Ok(Err(_)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"message": "An error occurred in the delay test"})),
+        ),
+        // mihomo compat: proxies.go:129-133 — context deadline exceeded
+        // returns 504 "Timeout" (ErrRequestTimeout).
+        Err(_) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({"message": "Timeout"})),
+        ),
+    }
+}
+
+/// What a delay test without a `url` uses.
+fn default_delay_url() -> String {
+    "http://www.gstatic.com/generate_204".to_string()
 }
 
 #[derive(Deserialize)]
@@ -483,6 +397,18 @@ pub async fn put_proxy(
             Json(json!({"message": "Must be a Selector"})),
         )
             .into_response();
+    }
+
+    // mihomo compat: fallback.go Set — a member that counts as dead is tested
+    // at once, as the pin of one that stays dead does not last.
+    let base = group.base();
+    if group.group_type() == "Fallback" && base.contains(&body.name) && !base.alive(&body.name) {
+        let (dns, store) = (state.app.dns_resolver(), state.app.proxy_state_store());
+        let probe = Probe {
+            timeout: Duration::from_secs(5),
+            ..base.probe().clone()
+        };
+        let _ = probe.test(&body.name, &proxy_manager, &dns, store).await;
     }
 
     if group.select(&body.name) {
@@ -571,14 +497,10 @@ pub async fn get_groups(State(state): State<ApiState>) -> Json<Value> {
     Json(json!({ "proxies": groups }))
 }
 
-pub async fn get_group(
-    State(state): State<ApiState>,
-    Path(name): Path<String>,
-) -> Result<Json<Value>, StatusCode> {
-    if let Some(group) = state.app.proxy_manager().get_group(&name) {
-        Ok(Json(group_json(&state, &name, group.as_ref())))
-    } else {
-        Err(StatusCode::NOT_FOUND)
+pub async fn get_group(State(state): State<ApiState>, Path(name): Path<String>) -> Response {
+    match state.app.proxy_manager().get_group(&name) {
+        Some(group) => Json(group_json(&state, &name, group.as_ref())).into_response(),
+        None => not_found(),
     }
 }
 
@@ -620,7 +542,6 @@ pub async fn get_group_delay(
             )
         }
     };
-    let timeout = std::time::Duration::from_millis(timeout_ms);
 
     // mihomo compat: a valid group delay test unpins a SelectAble
     // non-Selector group and records that, unless `keep-fixed=true`.
@@ -631,136 +552,62 @@ pub async fn get_group_delay(
         group.clear_selection();
         persist_selection(&state, &name, "");
     }
-    let proxy_names = group.all();
 
-    // mihomo compat: urltest.go:195-197 — URLTest.URLTest ignores the passed
-    // url and always tests the group's own testUrl, so the results refresh
-    // the auto-selection state. Other group types use the query url.
-    let url_str = if group.group_type() == "URLTest" {
-        state
-            .app
-            .config()
-            .proxy_groups
-            .iter()
-            .find(|g| g.name == name)
-            .and_then(|g| g.url.clone())
-            .unwrap_or_else(|| DEFAULT_TEST_URL.to_string())
-    } else {
-        query
-            .url
-            .clone()
-            .unwrap_or_else(|| "http://www.gstatic.com/generate_204".to_string())
+    // mihomo compat: urltest.go URLTest ignores the passed url and always
+    // tests the group's own, so the results refresh the auto-selection state.
+    let own_url = Some(group.base().test_url().to_string());
+    let probe = Probe {
+        url: own_url
+            .filter(|_| group.group_type() == "URLTest")
+            .or(query.url)
+            .unwrap_or_else(default_delay_url),
+        timeout: Duration::from_millis(timeout_ms),
+        expected_status,
     };
-
-    let dns = state.app.dns_resolver();
-
-    // mihomo compat: test all proxies concurrently (groupbase.go URLTest)
-    let mut handles = Vec::new();
-    for proxy_name in proxy_names {
-        // mihomo compat: group members can themselves be groups (Proxy.URLTest
-        // on a group dials through its current selection). Resolve nested
-        // groups to their underlying handler but record under the member name.
-        let handler = match pm.get(&proxy_name).or_else(|| pm.resolve(&proxy_name)) {
-            Some(h) => h,
-            None => continue,
-        };
-        let dns = dns.clone();
-        let pname = proxy_name.clone();
-        let url = url_str.clone();
-        handles.push(tokio::spawn(async move {
-            let result =
-                tokio::time::timeout(timeout, measure_unified_delay(&handler, &url, &dns)).await;
-
-            match result {
-                Ok(Ok((delay, status))) => (pname, Some((delay, status))),
-                _ => (pname, None),
-            }
-        }));
-    }
-
-    let store = state.app.proxy_state_store();
-    let mut result = serde_json::Map::new();
-    for h in handles {
-        if let Ok((pname, outcome)) = h.await {
-            match outcome {
-                Some((delay, status)) => {
-                    let satisfied = expected_status
-                        .as_deref()
-                        .is_none_or(|r| status_matches(status, r));
-                    if satisfied {
-                        store.record_result(&pname, &url_str, Some(delay));
-                    } else {
-                        // mihomo compat: adapter.go URLTest — unexpected status
-                        // keeps the default state alive with the real delay.
-                        store.record_unexpected_status(&pname, &url_str, delay);
-                    }
-                    // mihomo compat: groupbase.go URLTest — every proxy whose
-                    // probe returned without error is included in the map,
-                    // even with an unexpected status.
-                    result.insert(pname, json!(delay));
-                }
-                None => {
-                    store.record_result(&pname, &url_str, None);
-                    // mihomo compat: failed proxies are NOT included in the response
-                }
-            }
-        }
-    }
-
-    // mihomo compat: returns 504 if all proxies timeout (groupbase.go:252-256)
-    if result.is_empty() {
+    // mihomo compat: groupbase.go URLTest — all members at once; those that
+    // failed are left out, one with an unexpected status is not.
+    let (dns, store) = (state.app.dns_resolver(), state.app.proxy_state_store());
+    let names = group.all();
+    let delays = probe.test_all(&names, names.len(), &pm, &dns, store).await;
+    if delays.is_empty() {
         return (
             StatusCode::GATEWAY_TIMEOUT,
             Json(json!({"message": "get delay: all proxies timeout"})),
         );
     }
-
-    (StatusCode::OK, Json(Value::Object(result)))
-}
-
-/// Build the list of all non-group proxy objects (the members of the reserved
-/// `default` provider). mihomo's `default` Compatible provider contains every
-/// configured proxy (`config.go:961`, `provider.ReservedName`).
-fn all_proxy_objects(state: &ApiState) -> Vec<Value> {
-    state
-        .app
-        .proxy_manager()
-        .list_proxies()
-        .iter()
-        .map(|p| proxy_json(state, &p.name, &p.proxy_type, p.udp))
-        .collect()
+    let delays = delays.into_iter().map(|(name, delay)| (name, json!(delay)));
+    (StatusCode::OK, Json(Value::Object(delays.collect())))
 }
 
 pub async fn get_providers(State(state): State<ApiState>) -> Json<Value> {
     let mut providers = serde_json::Map::new();
-
-    // mihomo compat: the reserved `default` Compatible provider holds every
-    // proxy. yacd/metacubexd enumerate all proxies through it, so it must exist
-    // with `type: "Proxy"` and a populated `proxies` array (provider.go:35-44).
-    providers.insert(
-        "default".to_string(),
-        json!({
-            "name": "default",
-            "type": "Proxy",
-            "vehicleType": "Compatible",
-            "proxies": all_proxy_objects(&state),
-        }),
-    );
-
-    for (name, config) in state.app.proxy_manager().list_provider_configs().iter() {
-        providers.insert(name.clone(), provider_json(&state, name, config));
+    providers.insert("default".to_string(), default_provider_json(&state));
+    for (name, provider) in state.app.proxy_manager().providers() {
+        providers.insert(name.clone(), provider_json(&state, provider));
     }
     Json(json!({ "providers": Value::Object(providers) }))
 }
 
-/// Build a proxy-provider JSON object matching mihomo's marshaled shape:
-/// `type` is always `"Proxy"`; `vehicleType` reflects the source; `proxies` is
-/// the provider's member proxies (provider.go:130-141).
-fn provider_json(
-    state: &ApiState,
-    name: &str,
-    config: &crate::config::proxy::ProxyProviderConfig,
-) -> Value {
+/// mihomo compat: the reserved `default` Compatible provider holds every
+/// proxy and group. yacd/metacubexd enumerate them through it (config.go
+/// parseProxies, provider.go:35-44).
+fn default_provider_json(state: &ApiState) -> Value {
+    let proxies = state.app.proxy_manager();
+    let members = proxies.listed().iter();
+    json!({
+        "name": "default",
+        "type": "Proxy",
+        "vehicleType": "Compatible",
+        "proxies": members.filter_map(|name| object_json(state, name)).collect::<Vec<_>>(),
+        "testUrl": "",
+        "expectedStatus": "*",
+        "updatedAt": updated_at(None),
+    })
+}
+
+/// mihomo compat: adapter/provider/provider.go providerForApi.
+fn provider_json(state: &ApiState, provider: &ProxyProvider) -> Value {
+    let name = provider.name();
     let members: Vec<Value> = state
         .app
         .proxy_manager()
@@ -771,72 +618,112 @@ fn provider_json(
     json!({
         "name": name,
         "type": "Proxy",
-        "vehicleType": if config.url.is_some() { "HTTP" } else { "File" },
-        "updatedAt": "",
-        "subscriptionInfo": {},
+        "vehicleType": provider.vehicle_type(),
         "proxies": members,
+        "testUrl": provider.test_url(),
+        "expectedStatus": "*",
+        "updatedAt": updated_at(provider.updated_at()),
     })
 }
 
-pub async fn get_provider(
-    State(state): State<ApiState>,
-    Path(name): Path<String>,
-) -> Result<Json<Value>, StatusCode> {
-    // mihomo compat: the reserved `default` provider is addressable by name.
+pub async fn get_provider(State(state): State<ApiState>, Path(name): Path<String>) -> Response {
     if name == "default" {
-        return Ok(Json(json!({
-            "name": "default",
-            "type": "Proxy",
-            "vehicleType": "Compatible",
-            "proxies": all_proxy_objects(&state),
-        })));
+        return Json(default_provider_json(&state)).into_response();
     }
-    let proxy_manager = state.app.proxy_manager();
-    if let Some(config) = proxy_manager.get_provider_config(&name) {
-        Ok(Json(provider_json(&state, &name, config)))
-    } else {
-        Err(StatusCode::NOT_FOUND)
+    match state.app.proxy_manager().providers().get(&name) {
+        Some(provider) => Json(provider_json(&state, provider)).into_response(),
+        None => not_found(),
     }
 }
 
-pub async fn put_provider(
+/// `PUT /providers/proxies/:name` — read the list anew. The groups that use
+/// it have the new proxies when this is answered.
+pub async fn put_provider(State(state): State<ApiState>, Path(name): Path<String>) -> Response {
+    let Some(provider) = state.app.proxy_manager().providers().get(&name).cloned() else {
+        return not_found();
+    };
+    let updated = provider.update(&state.http()).await;
+    if matches!(updated, Ok(true)) {
+        state.app.rebuild_proxies().await;
+    }
+    update_outcome(updated)
+}
+
+/// `GET /providers/proxies/:name/healthcheck` — test all proxies of a provider
+/// with the URLs its own health check and the groups using it name.
+///
+/// mihomo compat: adapter/provider/healthcheck.go check, whose extra URLs come
+/// from outboundgroup/parser.go addTestUrlToProviders.
+pub async fn get_provider_healthcheck(
     State(state): State<ApiState>,
     Path(name): Path<String>,
-) -> Result<StatusCode, (StatusCode, Json<Value>)> {
-    let proxy_manager = state.app.proxy_manager();
-    match proxy_manager.update_provider(&name).await {
-        Ok(()) => Ok(StatusCode::NO_CONTENT),
-        Err(e) => {
-            tracing::error!("Failed to update provider '{}': {}", name, e);
-            Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "message": format!("{}", e) })),
-            ))
+) -> Response {
+    let proxies = state.app.proxy_manager();
+    let provider = proxies.providers().get(&name);
+    if name != "default" && provider.is_none() {
+        return not_found();
+    }
+    let own = provider.map(|provider| Probe {
+        url: provider.test_url().to_string(),
+        timeout: Duration::from_secs(5),
+        expected_status: None,
+    });
+    let config = state.app.config();
+    let users = config
+        .proxy_groups
+        .iter()
+        .filter(|group| group.url.is_some() && group.uses_provider(&name))
+        .filter_map(|group| proxies.get_group(&group.name));
+    let of_groups = users.map(|group| group.base().probe().clone());
+
+    let members = proxies.provider_proxy_infos(&name);
+    let names: Vec<String> = members.into_iter().map(|member| member.name).collect();
+    let (dns, store) = (state.app.dns_resolver(), state.app.proxy_state_store());
+    let mut tested = HashSet::new();
+    for probe in own.into_iter().chain(of_groups) {
+        if !probe.url.is_empty() && tested.insert(probe.url.clone()) {
+            probe.test_all(&names, AT_ONCE, &proxies, &dns, store).await;
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// Whether `provider` has a proxy of this name. `default` has all of them.
+fn has_member(state: &ApiState, provider: &str, name: &str) -> bool {
+    let proxies = state.app.proxy_manager();
+    match provider {
+        "default" => proxies.get(name).is_some(),
+        _ => {
+            let members = proxies.provider_proxy_infos(provider);
+            members.iter().any(|member| member.name == name)
         }
     }
 }
 
-pub async fn get_provider_healthcheck(
-    State(_state): State<ApiState>,
-    Path(_name): Path<String>,
-) -> StatusCode {
-    StatusCode::NO_CONTENT
-}
-
-/// GET /providers/proxies/{provider}/{name} — get a specific proxy within a provider.
+/// `GET /providers/proxies/:provider/:name` — one proxy of a provider.
 pub async fn get_provider_proxy(
-    State(_state): State<ApiState>,
-    Path((_provider, _name)): Path<(String, String)>,
-) -> Result<Json<Value>, StatusCode> {
-    Err(StatusCode::NOT_FOUND)
+    State(state): State<ApiState>,
+    Path((provider, name)): Path<(String, String)>,
+) -> Response {
+    match has_member(&state, &provider, &name) {
+        true => get_proxy(State(state), Path(name)).await.into_response(),
+        false => not_found(),
+    }
 }
 
-/// GET /providers/proxies/{provider}/{name}/healthcheck — healthcheck a proxy in provider.
+/// `GET /providers/proxies/:provider/:name/healthcheck` — the delay of one
+/// proxy of a provider.
 pub async fn get_provider_proxy_healthcheck(
-    State(_state): State<ApiState>,
-    Path((_provider, _name)): Path<(String, String)>,
-) -> Json<Value> {
-    Json(json!({"delay": 0}))
+    State(state): State<ApiState>,
+    Path((provider, name)): Path<(String, String)>,
+    query: Query<DelayQuery>,
+) -> Response {
+    match has_member(&state, &provider, &name) {
+        true => get_proxy_delay(State(state), Path(name), query)
+            .await
+            .into_response(),
+        false => not_found(),
+    }
 }
 
 #[cfg(test)]
@@ -887,5 +774,184 @@ mod tests {
         assert!(auto.select("b"));
         assert_eq!(delay("50", None).await.0, StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(auto.fixed(), "");
+    }
+
+    /// yacd takes whatever has an `all` for a group.
+    #[tokio::test]
+    async fn a_proxy_is_not_shown_as_a_group() {
+        let app = crate::conn::test_support::app_state(
+            "proxies: [{name: node, type: direct}]\nproxy-groups: [{name: Pick, type: select, proxies: [node]}]\n",
+        )
+        .await;
+        let state = ApiState {
+            conn_manager: Arc::new(ConnectionManager::new(app.clone())),
+            app,
+        };
+        let Json(shown) = get_proxies(State(state.clone())).await;
+        assert_eq!(shown["proxies"]["Pick"]["all"], json!(["node"]));
+        for proxy in ["node", "DIRECT"] {
+            assert_eq!(shown["proxies"][proxy].get("all"), None);
+        }
+
+        let default = default_provider_json(&state);
+        let members = default["proxies"].as_array().unwrap().iter();
+        let names: Vec<_> = members.map(|member| &member["name"]).collect();
+        assert_eq!(names, ["DIRECT", "REJECT", "node", "Pick"]);
+        let missing = get_proxy(State(state), Path("none".to_string())).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// Regression: the pin of a member that counted as dead was gone before
+    /// the test it led to was done, and that one was of all members.
+    ///
+    /// mihomo compat: fallback.go Set.
+    #[tokio::test]
+    async fn a_dead_member_is_tested_before_it_is_pinned() {
+        use crate::resource::http::test_support::Server;
+
+        let target = Server::start("").await;
+        let url = target.url("/alive");
+        let app = crate::conn::test_support::app_state(&format!(
+            "proxies: [{{name: first, type: direct}}, {{name: back, type: direct}}, {{name: gone, type: reject}}]\nproxy-groups: [{{name: Safe, type: fallback, proxies: [first, back, gone], url: '{url}'}}]\n"
+        ))
+        .await;
+        let state = ApiState {
+            conn_manager: Arc::new(ConnectionManager::new(app.clone())),
+            app,
+        };
+        let store = state.app.proxy_state_store();
+        for dead in ["back", "gone"] {
+            store.record_result(dead, &url, None);
+        }
+        let safe = state.app.proxy_manager().get_group("Safe").unwrap();
+        for (name, now, tests) in [
+            ("back", "back", 1),
+            ("back", "back", 1),
+            ("gone", "first", 1),
+        ] {
+            let body = json!({ "name": name }).to_string().into();
+            let group = Path("Safe".to_string());
+            let answer = put_proxy(State(state.clone()), group, body).await;
+            assert_eq!(answer.status(), StatusCode::NO_CONTENT);
+            assert_eq!(safe.now(), now, "{name}");
+            assert_eq!(target.requests().len(), tests, "{name}");
+        }
+    }
+
+    /// Regression: such a group used the default URL.
+    #[tokio::test]
+    async fn a_group_without_a_url_has_that_of_its_provider() {
+        let provider = |name: &str, url: &str| {
+            format!("{name}: {{type: inline, payload: [{{name: of-{name}, type: direct}}], health-check: {{url: '{url}'}}}}")
+        };
+        let app = crate::conn::test_support::app_state(&format!(
+            "proxy-providers: {{{}, {}, {}}}\nproxy-groups:\n- {{name: Used, type: url-test, use: [none, z, a]}}\n- {{name: All, type: url-test, include-all: true}}\n- {{name: Own, type: url-test, use: [a], url: 'http://own.example/'}}\n- {{name: None, type: url-test, use: [none], url: ''}}\n",
+            provider("a", "http://a.example/"),
+            provider("z", "http://z.example/"),
+            provider("none", ""),
+        ))
+        .await;
+        let state = ApiState {
+            conn_manager: Arc::new(ConnectionManager::new(app.clone())),
+            app,
+        };
+        for (group, url) in [
+            ("Used", "http://z.example/"),
+            ("All", "http://a.example/"),
+            ("Own", "http://own.example/"),
+            ("None", DEFAULT_TEST_URL),
+        ] {
+            assert_eq!(object_json(&state, group).unwrap()["testUrl"], url);
+        }
+    }
+
+    /// Regression: `PUT` took effect only at the next reload, and the other
+    /// endpoints of a provider did nothing.
+    #[tokio::test]
+    async fn a_proxy_provider_can_be_updated_and_tested() {
+        use crate::resource::http::test_support::Server;
+
+        let list = Server::start("proxies: [{name: a, type: direct}]").await;
+        let target = Server::start("").await;
+        let home = tempfile::tempdir().unwrap();
+        let app = crate::conn::test_support::app_state_in(
+            home.path(),
+            &format!(
+                "proxy-providers: {{nodes: {{type: http, url: '{}', path: nodes, health-check: {{url: '{}'}}}}}}\nproxy-groups: [{{name: Pick, type: select, use: [nodes], url: '{}'}}]\nrules: ['MATCH,DIRECT']\n",
+                list.url("/"),
+                target.url("/provider"),
+                target.url("/group"),
+            ),
+        )
+        .await;
+        let state = ApiState {
+            conn_manager: Arc::new(ConnectionManager::new(app.clone())),
+            app,
+        };
+        let nodes = || Path("nodes".to_string());
+        let shown = || async {
+            let shown = get_provider(State(state.clone()), nodes()).await;
+            let body = axum::body::to_bytes(shown.into_body(), 1 << 16).await;
+            serde_json::from_slice::<Value>(&body.unwrap()).unwrap()
+        };
+        let before = shown().await;
+        assert_eq!(before["vehicleType"], "HTTP");
+        assert_eq!(before["updatedAt"], "0001-01-01T00:00:00Z");
+        assert_eq!(before["proxies"], json!([]));
+
+        let updated = put_provider(State(state.clone()), nodes()).await;
+        assert_eq!(updated.status(), StatusCode::NO_CONTENT);
+        let pick = state.app.proxy_manager().get_group("Pick").unwrap();
+        assert_eq!(pick.all(), ["a"]);
+        let after = shown().await;
+        assert_eq!(after["proxies"][0]["name"], "a");
+        assert_eq!(after["testUrl"], target.url("/provider"));
+        assert_ne!(after["updatedAt"], before["updatedAt"]);
+
+        // A list that is no good is reported and changes nothing.
+        list.answer("<html></html>");
+        let updated = put_provider(State(state.clone()), nodes()).await;
+        assert_eq!(updated.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(shown().await["proxies"][0]["name"], "a");
+
+        let tested = get_provider_healthcheck(State(state.clone()), nodes()).await;
+        assert_eq!(tested.status(), StatusCode::NO_CONTENT);
+        let mut paths: Vec<_> = target
+            .requests()
+            .iter()
+            .map(|r| r.uri.to_string())
+            .collect();
+        paths.sort();
+        assert_eq!(paths, ["/group", "/provider"]);
+
+        for (provider, name, status) in [
+            ("nodes", "a", StatusCode::OK),
+            ("default", "DIRECT", StatusCode::OK),
+            ("nodes", "DIRECT", StatusCode::NOT_FOUND),
+            ("gone", "a", StatusCode::NOT_FOUND),
+        ] {
+            let path = || Path((provider.to_string(), name.to_string()));
+            let shown = get_provider_proxy(State(state.clone()), path()).await;
+            assert_eq!(shown.status(), status, "{provider}/{name}");
+        }
+        let query = Query(DelayQuery {
+            url: Some(target.url("/delay")),
+            timeout: Some("5000".to_string()),
+            expected: None,
+            keep_fixed: None,
+        });
+        let path = Path(("nodes".to_string(), "a".to_string()));
+        let delay = get_provider_proxy_healthcheck(State(state.clone()), path, query).await;
+        assert_eq!(delay.status(), StatusCode::OK);
+        assert_eq!(target.requests().last().unwrap().uri.path(), "/delay");
+
+        let gone = || Path("gone".to_string());
+        for answer in [
+            get_provider(State(state.clone()), gone()).await,
+            put_provider(State(state.clone()), gone()).await,
+            get_provider_healthcheck(State(state.clone()), gone()).await,
+        ] {
+            assert_eq!(answer.status(), StatusCode::NOT_FOUND);
+        }
     }
 }

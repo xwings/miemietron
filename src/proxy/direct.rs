@@ -1,119 +1,176 @@
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use tokio::net::UdpSocket;
-use tracing::debug;
 
+use super::loopback::{Detector, Entry};
 use super::{OutboundHandler, OutboundPacketConn, ProxyStream};
-use crate::common::addr::Address;
+use crate::common::addr::{any_of, Address};
 use crate::dns::DnsResolver;
 use crate::transport::tcp::{self, ConnectOpts};
 
-/// Direct outbound: connect directly to the destination.
+/// Connects to the destination itself: `DIRECT`, `COMPATIBLE`, and proxies of
+/// `type: direct`, which have a name and socket options of their own.
 ///
-/// Uses `tcp::connect` with SO_MARK so that outgoing packets bypass the
-/// TUN/nftables redirect rules and use the correct routing table.
+/// mihomo compat: adapter/outbound/direct.go.
 pub struct DirectOutbound {
-    pub routing_mark: Option<u32>,
+    name: String,
+    proto: &'static str,
+    connect_opts: ConnectOpts,
+    own: Detector,
 }
 
 impl DirectOutbound {
-    pub fn new(routing_mark: Option<u32>) -> Self {
-        Self { routing_mark }
+    pub fn new(name: &str, connect_opts: ConnectOpts) -> Self {
+        Self {
+            name: name.to_string(),
+            proto: "Direct",
+            connect_opts,
+            own: Detector::default(),
+        }
+    }
+
+    /// `COMPATIBLE`, which a group may name as well as `DIRECT`.
+    pub fn compatible() -> Self {
+        Self {
+            proto: "Compatible",
+            ..Self::new("COMPATIBLE", ConnectOpts::default())
+        }
+    }
+}
+
+impl Default for DirectOutbound {
+    fn default() -> Self {
+        Self::new("DIRECT", ConnectOpts::default())
     }
 }
 
 #[async_trait]
 impl OutboundHandler for DirectOutbound {
     fn name(&self) -> &str {
-        "DIRECT"
+        &self.name
     }
 
     fn proto(&self) -> &str {
-        "Direct"
+        self.proto
     }
 
     fn supports_udp(&self) -> bool {
         true
     }
 
+    /// mihomo compat: adapter/outbound/direct.go DialContext — a destination
+    /// with a name is resolved here, by `DirectHostResolver`, and every
+    /// address it has is tried.
     async fn connect_stream(
         &self,
         target: &Address,
         dns: &DnsResolver,
     ) -> Result<Box<dyn ProxyStream>> {
-        let addr = match target {
-            Address::Ip(sockaddr) => *sockaddr,
-            Address::Domain(domain, port) => {
-                let ip = dns.query_upstream(domain).await?;
-                std::net::SocketAddr::new(ip, *port)
+        let stream = match target {
+            Address::Ip(addr) => tcp::connect(*addr, &self.connect_opts).await?,
+            Address::Domain(host, port) => {
+                let ips = dns.resolve_direct(host).await?;
+                tcp::connect_any(&ips, *port, &self.connect_opts).await?
             }
         };
+        Ok(Box::new(self.own.watch(stream)?))
+    }
 
-        let opts = ConnectOpts {
-            routing_mark: self.routing_mark,
-            ..Default::default()
-        };
-        let stream = tcp::connect(addr, &opts).await?;
-        Ok(Box::new(stream))
+    async fn connect_stream_from(
+        &self,
+        source: Option<SocketAddr>,
+        target: &Address,
+        dns: &DnsResolver,
+    ) -> Result<Box<dyn ProxyStream>> {
+        if let Some(source) = source {
+            self.own.check_stream(source, target)?;
+        }
+        self.connect_stream(target, dns).await
     }
 
     async fn connect_datagram(
         &self,
-        _target: &Address,
+        target: &Address,
         dns: Arc<DnsResolver>,
     ) -> Result<Box<dyn OutboundPacketConn>> {
-        let socket = UdpSocket::bind("0.0.0.0:0").await?;
+        let remote = resolve(target, &dns).await?;
+        let (socket, is_ipv6) = tcp::dual_stack_udp_socket(remote.ip(), &self.connect_opts)?;
+        let _entry = self.own.watch_datagrams(&socket)?;
+        Ok(Box::new(DirectPacketConn {
+            socket,
+            is_ipv6,
+            dns,
+            _entry,
+        }))
+    }
 
-        // mihomo compat: only set SO_MARK when routing-mark is configured.
-        // When not configured, GID 65534 (via OpenClash procd) handles bypass.
-        if let Some(mark) = self.routing_mark {
-            if let Err(e) = socket2::SockRef::from(&socket).set_mark(mark) {
-                tracing::warn!("DIRECT UDP: failed to set SO_MARK {mark}: {e}");
-            }
+    async fn connect_datagram_from(
+        &self,
+        source: Option<SocketAddr>,
+        target: &Address,
+        dns: Arc<DnsResolver>,
+    ) -> Result<Box<dyn OutboundPacketConn>> {
+        if let Some(source) = source {
+            self.own.check_datagrams(source, target)?;
         }
+        self.connect_datagram(target, dns).await
+    }
 
-        // mihomo compat: bind the DIRECT UDP socket to the auto-detected physical
-        // interface (when set) so proxied/direct UDP under a userspace TUN stack
-        // bypasses the TUN instead of looping back into it.
-        #[cfg(target_os = "linux")]
-        if let Some(iface) = crate::transport::tcp::default_outbound_interface_public() {
-            if let Err(e) = socket2::SockRef::from(&socket).bind_device(Some(iface.as_bytes())) {
-                tracing::warn!("DIRECT UDP: failed to bind to device '{iface}': {e}");
-            }
+    /// mihomo compat: adapter/outbound/direct.go ResolveUDP — nameservers of
+    /// DIRECT's own are asked even when the host's address is known.
+    async fn resolve_udp(
+        &self,
+        host: &str,
+        known: Option<IpAddr>,
+        dns: &DnsResolver,
+    ) -> Result<IpAddr> {
+        match known {
+            Some(ip) if !dns.has_direct_nameserver() => Ok(ip),
+            _ => resolve_host(host, dns).await,
         }
+    }
+}
 
-        debug!(
-            "DIRECT: created UDP packet conn (mark={:?})",
-            self.routing_mark
-        );
-        Ok(Box::new(DirectPacketConn { socket, dns }))
+async fn resolve_host(host: &str, dns: &DnsResolver) -> Result<IpAddr> {
+    let ips = dns
+        .resolve_direct(host)
+        .await
+        .map_err(|e| anyhow!("can't resolve ip: {e:#}"))?;
+    any_of(&ips).ok_or_else(|| anyhow!("can't resolve ip: {host}"))
+}
+
+async fn resolve(target: &Address, dns: &DnsResolver) -> Result<SocketAddr> {
+    match target {
+        Address::Ip(addr) => Ok(*addr),
+        Address::Domain(host, port) => Ok(SocketAddr::new(resolve_host(host, dns).await?, *port)),
     }
 }
 
 /// Direct UDP packet connection — wraps a plain UdpSocket with DNS resolution.
 pub struct DirectPacketConn {
     socket: UdpSocket,
+    /// See [`tcp::dual_stack_udp_socket`].
+    is_ipv6: bool,
     dns: Arc<DnsResolver>,
+    _entry: Entry<u16>,
 }
 
 #[async_trait]
 impl OutboundPacketConn for DirectPacketConn {
     async fn send_to(&self, data: &[u8], target: &Address) -> Result<usize> {
-        let addr = match target {
-            Address::Ip(sockaddr) => *sockaddr,
-            Address::Domain(domain, port) => {
-                let ip = self.dns.query_upstream(domain).await?;
-                std::net::SocketAddr::new(ip, *port)
-            }
-        };
-        let n = self.socket.send_to(data, addr).await?;
-        Ok(n)
+        let mut addr = resolve(target, &self.dns).await?;
+        if let (true, IpAddr::V4(ip)) = (self.is_ipv6, addr.ip()) {
+            addr.set_ip(ip.to_ipv6_mapped().into());
+        }
+        Ok(self.socket.send_to(data, addr).await?)
     }
 
     async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, Address)> {
         let (n, addr) = self.socket.recv_from(buf).await?;
+        let addr = SocketAddr::new(addr.ip().to_canonical(), addr.port());
         Ok((n, Address::Ip(addr)))
     }
 
@@ -122,139 +179,55 @@ impl OutboundPacketConn for DirectPacketConn {
     }
 }
 
-/// Reject outbound: immediately returns an error.
-pub struct RejectOutbound;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dns::upstream::test_support::counting_nameserver;
 
-#[async_trait]
-impl OutboundHandler for RejectOutbound {
-    fn name(&self) -> &str {
-        "REJECT"
+    /// Regression: DIRECT connections asked `nameserver` whatever
+    /// `direct-nameserver` said.
+    #[tokio::test]
+    async fn direct_connections_have_nameservers_of_their_own() {
+        let (main, asked) = counting_nameserver([192, 0, 2, 1]).await;
+        let (own, _) = counting_nameserver([127, 0, 0, 1]).await;
+        let config =
+            format!("dns: {{enable: true, nameserver: ['{main}'], direct-nameserver: ['{own}']}}");
+        let app = crate::conn::test_support::app_state(&config).await;
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = Address::domain("www.example", server.local_addr().unwrap().port());
+        let (dns, direct) = (app.dns_resolver(), DirectOutbound::default());
+        let connected = direct.connect_stream(&target, &dns);
+        let connected = tokio::time::timeout(std::time::Duration::from_secs(5), connected).await;
+        assert!(connected.is_ok_and(|connected| connected.is_ok()));
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
-    fn proto(&self) -> &str {
-        "Reject"
-    }
-
-    fn supports_udp(&self) -> bool {
-        false
-    }
-
-    async fn connect_stream(
-        &self,
-        _target: &Address,
-        _dns: &DnsResolver,
-    ) -> Result<Box<dyn ProxyStream>> {
-        Err(anyhow::anyhow!("connection rejected"))
-    }
-}
-
-/// User-named DIRECT outbound (config `type: direct`).
-///
-/// mihomo compat: `adapter/outbound/direct.go::NewDirectWithOption`. Lets a
-/// config author bind a custom name to direct-dial behavior so proxy groups
-/// and rules can target it (e.g. `proxies: [{name: my-direct, type: direct}]`).
-/// The behavior is identical to the built-in DIRECT — only the display name
-/// and `routing-mark` differ.
-pub struct NamedDirectOutbound {
-    proxy_name: String,
-    inner: DirectOutbound,
-}
-
-impl NamedDirectOutbound {
-    pub fn new(name: String, routing_mark: Option<u32>) -> Self {
-        Self {
-            proxy_name: name,
-            inner: DirectOutbound::new(routing_mark),
+    /// Regression: a client's port reached only destinations of the same
+    /// address family as the first one.
+    ///
+    /// mihomo compat: adapter/outbound/direct.go ListenPacketContext.
+    #[tokio::test]
+    async fn datagrams_reach_both_address_families() {
+        let dns = crate::conn::test_support::app_state("")
+            .await
+            .dns_resolver();
+        let ipv4 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let Ok(ipv6) = UdpSocket::bind("[::1]:0").await else {
+            return; // no IPv6 on this machine
+        };
+        for servers in [[&ipv4, &ipv6], [&ipv6, &ipv4]] {
+            let addresses = servers.map(|server| Address::ip(server.local_addr().unwrap()));
+            let direct = DirectOutbound::default();
+            let session = direct.connect_datagram(&addresses[0], dns.clone()).await;
+            let session = session.unwrap();
+            for (server, address) in servers.iter().zip(&addresses) {
+                let mut buf = [0; 8];
+                session.send_to(b"ping", address).await.unwrap();
+                let (_, client) = server.recv_from(&mut buf).await.unwrap();
+                server.send_to(b"pong", client).await.unwrap();
+                let (_, from) = session.recv_from(&mut buf).await.unwrap();
+                assert_eq!(from.to_string(), address.to_string());
+            }
         }
-    }
-}
-
-#[async_trait]
-impl OutboundHandler for NamedDirectOutbound {
-    fn name(&self) -> &str {
-        &self.proxy_name
-    }
-    fn proto(&self) -> &str {
-        "Direct"
-    }
-    fn supports_udp(&self) -> bool {
-        true
-    }
-    async fn connect_stream(
-        &self,
-        target: &Address,
-        dns: &DnsResolver,
-    ) -> Result<Box<dyn ProxyStream>> {
-        self.inner.connect_stream(target, dns).await
-    }
-    async fn connect_datagram(
-        &self,
-        target: &Address,
-        dns: Arc<DnsResolver>,
-    ) -> Result<Box<dyn OutboundPacketConn>> {
-        self.inner.connect_datagram(target, dns).await
-    }
-}
-
-/// User-named REJECT outbound (config `type: reject`).
-///
-/// mihomo compat: `adapter/outbound/reject.go::NewRejectWithOption`. Same
-/// behavior as the built-in REJECT — the dial fails with a "connection
-/// rejected" error — but with a caller-chosen display name.
-pub struct NamedRejectOutbound {
-    proxy_name: String,
-}
-
-impl NamedRejectOutbound {
-    pub fn new(name: String) -> Self {
-        Self { proxy_name: name }
-    }
-}
-
-#[async_trait]
-impl OutboundHandler for NamedRejectOutbound {
-    fn name(&self) -> &str {
-        &self.proxy_name
-    }
-    fn proto(&self) -> &str {
-        "Reject"
-    }
-    fn supports_udp(&self) -> bool {
-        false
-    }
-    async fn connect_stream(
-        &self,
-        _target: &Address,
-        _dns: &DnsResolver,
-    ) -> Result<Box<dyn ProxyStream>> {
-        Err(anyhow::anyhow!("connection rejected"))
-    }
-}
-
-/// RejectDrop: silently drops the connection.
-pub struct RejectDropOutbound;
-
-#[async_trait]
-impl OutboundHandler for RejectDropOutbound {
-    fn name(&self) -> &str {
-        "REJECT-DROP"
-    }
-
-    fn proto(&self) -> &str {
-        "RejectDrop"
-    }
-
-    fn supports_udp(&self) -> bool {
-        false
-    }
-
-    async fn connect_stream(
-        &self,
-        _target: &Address,
-        _dns: &DnsResolver,
-    ) -> Result<Box<dyn ProxyStream>> {
-        // Wait briefly then drop — don't hold fds for 24 hours
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-        Err(anyhow::anyhow!("connection dropped"))
     }
 }

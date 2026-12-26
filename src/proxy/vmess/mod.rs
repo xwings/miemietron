@@ -1,21 +1,37 @@
 pub mod crypto;
 pub mod header;
+mod packet;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use std::net::SocketAddr;
-use tokio::net::TcpStream;
-use tracing::{debug, warn};
+use tracing::warn;
 
 use crate::common::addr::Address;
-use crate::config::proxy::{GrpcOpts, H2Opts, ProxyConfig, WsOpts};
+use crate::config::proxy::ProxyConfig;
 use crate::dns::DnsResolver;
-use crate::proxy::{Handshake, OutboundHandler, ProxyStream};
-use crate::transport::stack::{self, SecuritySpec, TransportSpec};
-use crate::transport::tcp::{self, ConnectOpts};
+use crate::proxy::carrier::{Carrier, Protocol};
+use crate::proxy::datagrams::{packet_addr, StreamPacketConn, Xudp};
+use crate::proxy::{Handshake, OutboundHandler, OutboundPacketConn, ProxyStream};
 
+use super::vless::header::user_id;
 use crypto::VmessStream;
-use header::{encode_request_header, parse_uuid, VmessSecurity, CMD_TCP};
+use header::{
+    encode_request_header, VmessSecurity, CMD_MUX, CMD_TCP, CMD_UDP, OPT_AUTHENTICATED_LENGTH,
+    OPT_GLOBAL_PADDING,
+};
+use packet::{PacketAddr, Plain};
+
+/// How datagrams travel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PacketEncoding {
+    /// All to the destination of the first.
+    Plain,
+    PacketAddr,
+    Xudp,
+}
 
 /// VMess outbound proxy handler.
 ///
@@ -24,30 +40,18 @@ use header::{encode_request_header, parse_uuid, VmessSecurity, CMD_TCP};
 /// will log a warning, falling back to AEAD mode.
 pub struct VmessOutbound {
     name: String,
-    server: String,
-    port: u16,
     uuid: [u8; 16],
     security: VmessSecurity,
-    tls: bool,
-    sni: String,
-    skip_cert_verify: bool,
-    alpn: Vec<String>,
-    fingerprint: Option<String>,
-    network: String,
-    ws_opts: Option<WsOpts>,
-    grpc_opts: Option<GrpcOpts>,
-    h2_opts: Option<H2Opts>,
+    extra_options: u8,
+    carrier: Carrier,
     udp: bool,
-    connect_opts: ConnectOpts,
+    packet_encoding: PacketEncoding,
 }
 
 impl VmessOutbound {
     /// Create a new VMess outbound handler from proxy config.
     pub fn new(config: &ProxyConfig) -> Result<Self> {
-        let server = config.server.clone().context("VMess: missing 'server'")?;
-        let port = config.port.context("VMess: missing 'port'")?;
-        let uuid_str = config.uuid.as_deref().context("VMess: missing 'uuid'")?;
-        let uuid = parse_uuid(uuid_str).map_err(|e| anyhow::anyhow!("VMess: invalid UUID: {e}"))?;
+        let uuid = user_id(config.uuid.as_deref().context("VMess: missing 'uuid'")?);
 
         // Check alterId -- we only support 0 (AEAD mode).
         let alter_id = config.alter_id.unwrap_or(0);
@@ -59,120 +63,47 @@ impl VmessOutbound {
             );
         }
 
-        let security = VmessSecurity::from_str(config.cipher.as_deref().unwrap_or("auto"));
+        let security = VmessSecurity::from_config(config.cipher.as_deref().unwrap_or("auto"))?;
+        let mut extra_options = 0;
+        for (name, option) in [
+            ("global-padding", OPT_GLOBAL_PADDING),
+            ("authenticated-length", OPT_AUTHENTICATED_LENGTH),
+        ] {
+            if config.option(name)?.unwrap_or(false) {
+                extra_options |= option;
+            }
+        }
 
-        let tls = config.tls.unwrap_or(false);
-        let sni = config
-            .sni
-            .clone()
-            .or_else(|| config.servername.clone())
-            .unwrap_or_else(|| server.clone());
-        let skip_cert_verify = config.skip_cert_verify.unwrap_or(false);
-        let alpn = config.alpn.clone().unwrap_or_default();
-        let fingerprint = config
-            .client_fingerprint
-            .clone()
-            .or_else(|| config.fingerprint.clone());
-        let network = config.network.clone().unwrap_or_else(|| "tcp".to_string());
-
-        let connect_opts = ConnectOpts::from_proxy_config(config);
+        // mihomo compat: adapter/outbound/vmess.go NewVmess — unlike VLESS it
+        // sends datagrams to a single destination if it is not told otherwise.
+        let encoding = config.packet_encoding.as_deref();
+        let packet_encoding = if encoding == Some("xudp") || config.xudp == Some(true) {
+            PacketEncoding::Xudp
+        } else if matches!(encoding, Some("packetaddr" | "packet"))
+            || config.packet_addr == Some(true)
+        {
+            PacketEncoding::PacketAddr
+        } else {
+            PacketEncoding::Plain
+        };
 
         Ok(Self {
             name: config.name.clone(),
-            server,
-            port,
             uuid,
             security,
-            tls,
-            sni,
-            skip_cert_verify,
-            alpn,
-            fingerprint,
-            network,
-            ws_opts: config.ws_opts.clone(),
-            grpc_opts: config.grpc_opts.clone(),
-            h2_opts: config.h2_opts.clone(),
-            udp: config.udp.unwrap_or(true),
-            connect_opts,
-        })
-    }
-
-    /// Resolve the proxy server address and open a TCP connection.
-    async fn dial_server(&self, dns: &DnsResolver) -> Result<TcpStream> {
-        let ip = dns.resolve_proxy_server(&self.server).await?;
-        let addr = SocketAddr::new(ip, self.port);
-        debug!(
-            "VMess [{}]: connecting to {}:{}",
-            self.name, self.server, self.port
-        );
-        let stream = tcp::connect(addr, &self.connect_opts).await?;
-        Ok(stream)
-    }
-
-    /// The security + transport chain this config asks for.
-    fn transport_spec(&self) -> Result<TransportSpec> {
-        Ok(TransportSpec {
-            label: "VMess",
-            security: self.security_for(),
-            transport: stack::transport_kind(
-                &self.network,
-                &self.sni,
-                self.ws_opts.as_ref(),
-                self.grpc_opts.as_ref(),
-                self.h2_opts.as_ref(),
-                // VMess has no XHTTP transport in mihomo.
-                None,
-            )?,
-        })
-    }
-
-    /// TLS or nothing — VMess has no Reality path in mihomo. Where TLS applies,
-    /// the transport dictates the ALPN.
-    fn security_for(&self) -> SecuritySpec {
-        // mihomo compat: every transport routes its TLS through
-        // `streamTLSConn` (`vmess.go`), whose whole body is inside
-        // `if v.option.TLS` — and gRPC's `gun.Config` gets a nil `tlsConfig`
-        // unless `option.TLS` (`vmess.go` NewVmess). So `tls: false` means
-        // plain TCP / ws / h2c / gRPC-over-h2c, never an implicit TLS layer.
-        if !self.tls {
-            return SecuritySpec::None;
-        }
-
-        let base = stack::tls_options(
-            &self.sni,
-            self.skip_cert_verify,
-            &self.alpn,
-            self.fingerprint.as_deref(),
-        );
-        SecuritySpec::Tls(match self.network.as_str() {
-            // mihomo compat: vmess.go:132 forces ALPN http/1.1 for WebSocket
-            // regardless of config `alpn` (WS needs HTTP/1.1).
-            "ws" => base.with_alpn(vec!["http/1.1".to_string()]),
-            // mihomo compat: `streamTLSConn(_, isH2: true)` overrides NextProtos
-            // with ["h2"] for h2, and NewVmess's gun config hardcodes the same
-            // for gRPC.
-            "grpc" | "h2" => base.with_alpn(vec!["h2".to_string()]),
-            _ => base,
+            extra_options,
+            carrier: Carrier::new(Protocol::Vmess, config)?,
+            udp: config.udp.unwrap_or(false),
+            packet_encoding,
         })
     }
 
     /// Encode the VMess request header and wrap a transport stream into
     /// an encrypted VmessStream.
-    fn wrap_vmess<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
-        &self,
-        transport: T,
-        target: &Address,
-    ) -> Box<dyn ProxyStream> {
-        let result = encode_request_header(&self.uuid, CMD_TCP, self.security, target);
-        let vmess_stream = VmessStream::new(
-            transport,
-            result.header_bytes,
-            result.body_key,
-            result.body_iv,
-            result.response_auth,
-            result.security,
-        );
-        Box::new(vmess_stream)
+    fn wrap_vmess<T>(&self, transport: T, cmd: u8, target: Option<&Address>) -> VmessStream<T> {
+        let extra = self.extra_options;
+        let request = encode_request_header(&self.uuid, cmd, self.security, extra, target);
+        VmessStream::new(transport, request)
     }
 }
 
@@ -188,8 +119,6 @@ impl OutboundHandler for VmessOutbound {
     }
 
     fn supports_udp(&self) -> bool {
-        // UDP relay (connect_datagram) is not yet implemented for VMess; this
-        // flag only mirrors config, so requesting UDP errors at runtime.
         self.udp
     }
 
@@ -204,10 +133,44 @@ impl OutboundHandler for VmessOutbound {
         target: &Address,
         dns: &DnsResolver,
     ) -> Result<Box<dyn ProxyStream>> {
-        let tcp_stream = self.dial_server(dns).await?;
+        let stream = self.carrier.connect(dns).await?;
+        Ok(Box::new(self.wrap_vmess(stream, CMD_TCP, Some(target))))
+    }
 
-        let stream = stack::wrap_transport(tcp_stream, self.transport_spec()?).await?;
-        Ok(self.wrap_vmess(stream, target))
+    async fn connect_datagram(
+        &self,
+        target: &Address,
+        dns: Arc<DnsResolver>,
+    ) -> Result<Box<dyn OutboundPacketConn>> {
+        self.connect_datagram_from(None, target, dns).await
+    }
+
+    async fn connect_datagram_from(
+        &self,
+        source: Option<SocketAddr>,
+        target: &Address,
+        dns: Arc<DnsResolver>,
+    ) -> Result<Box<dyn OutboundPacketConn>> {
+        if !self.udp {
+            anyhow::bail!("VMess: UDP is disabled");
+        }
+        let stream = self.carrier.connect(&dns).await?;
+        let first = target.clone();
+        Ok(match self.packet_encoding {
+            PacketEncoding::Plain => {
+                let stream = self.wrap_vmess(stream, CMD_UDP, Some(target));
+                Box::new(StreamPacketConn::new(stream, Plain(first.clone()), first))
+            }
+            PacketEncoding::PacketAddr => {
+                let destination = packet_addr::destination();
+                let stream = self.wrap_vmess(stream, CMD_UDP, Some(&destination));
+                Box::new(StreamPacketConn::new(stream, PacketAddr, first))
+            }
+            PacketEncoding::Xudp => {
+                let stream = self.wrap_vmess(stream, CMD_MUX, None);
+                Box::new(StreamPacketConn::new(stream, Xudp::new(source), first))
+            }
+        })
     }
 }
 
@@ -260,12 +223,8 @@ mod tests {
             ss_opts: None,
             interface_name: None,
             routing_mark: None,
-            tcp_concurrent: None,
             ip_version: None,
             dialer_proxy: None,
-            keep_alive_idle: None,
-            keep_alive_interval: None,
-            disable_keep_alive: None,
             extra: HashMap::new(),
         }
     }
@@ -276,53 +235,39 @@ mod tests {
         let outbound = VmessOutbound::new(&config).unwrap();
 
         assert_eq!(outbound.name, "vmess-test");
-        assert_eq!(outbound.server, "1.2.3.4");
-        assert_eq!(outbound.port, 443);
-        assert!(outbound.tls);
-        assert_eq!(outbound.sni, "example.com");
-        assert_eq!(outbound.network, "tcp");
+        assert_eq!(outbound.uuid[..4], [0x12, 0x34, 0x56, 0x78]);
         assert!(outbound.udp);
-        assert_eq!(outbound.alpn, vec!["h2".to_string()]);
-        assert_eq!(outbound.fingerprint, Some("chrome".to_string()));
     }
 
+    /// mihomo compat: adapter/outbound/vmess.go NewVmess.
     #[test]
-    fn vmess_security_auto_maps_to_aes128gcm() {
-        assert_eq!(VmessSecurity::from_str("auto"), VmessSecurity::Aes128Gcm,);
-    }
-
-    #[test]
-    fn vmess_security_chacha20() {
-        assert_eq!(
-            VmessSecurity::from_str("chacha20-poly1305"),
-            VmessSecurity::Chacha20Poly1305,
-        );
-    }
-
-    #[test]
-    fn vmess_security_none() {
-        assert_eq!(VmessSecurity::from_str("none"), VmessSecurity::None,);
-    }
-
-    #[test]
-    fn vmess_security_zero_maps_to_none() {
-        assert_eq!(VmessSecurity::from_str("zero"), VmessSecurity::None,);
-    }
-
-    #[test]
-    fn vmess_security_aes128gcm_explicit() {
-        assert_eq!(
-            VmessSecurity::from_str("aes-128-gcm"),
-            VmessSecurity::Aes128Gcm,
-        );
-    }
-
-    #[test]
-    fn vmess_security_unknown_defaults_to_aes128gcm() {
-        assert_eq!(
-            VmessSecurity::from_str("something-random"),
-            VmessSecurity::Aes128Gcm,
-        );
+    fn the_packet_encoding_follows_the_options() {
+        let encoding = |encoding: Option<&str>, xudp, packet_addr| {
+            let mut config = make_vmess_config();
+            config.packet_encoding = encoding.map(str::to_string);
+            (config.xudp, config.packet_addr) = (xudp, packet_addr);
+            VmessOutbound::new(&config).unwrap().packet_encoding
+        };
+        assert_eq!(encoding(None, None, None), PacketEncoding::Plain);
+        assert_eq!(encoding(Some("other"), None, None), PacketEncoding::Plain);
+        for (name, xudp, packet_addr) in [
+            (Some("packetaddr"), None, None),
+            (Some("packet"), None, None),
+            (None, None, Some(true)),
+        ] {
+            assert_eq!(
+                encoding(name, xudp, packet_addr),
+                PacketEncoding::PacketAddr
+            );
+        }
+        for (name, xudp, packet_addr) in [
+            (Some("xudp"), None, None),
+            (Some("xudp"), None, Some(true)),
+            (Some("packetaddr"), Some(true), None),
+            (None, Some(true), Some(true)),
+        ] {
+            assert_eq!(encoding(name, xudp, packet_addr), PacketEncoding::Xudp);
+        }
     }
 
     #[test]
@@ -337,85 +282,5 @@ mod tests {
         let mut config = make_vmess_config();
         config.uuid = None;
         assert!(VmessOutbound::new(&config).is_err());
-    }
-
-    #[test]
-    fn vmess_invalid_uuid_fails() {
-        let mut config = make_vmess_config();
-        config.uuid = Some("not-a-valid-uuid".to_string());
-        assert!(VmessOutbound::new(&config).is_err());
-    }
-
-    #[test]
-    fn vmess_sni_falls_back_to_server() {
-        let mut config = make_vmess_config();
-        config.sni = None;
-        config.servername = None;
-        let outbound = VmessOutbound::new(&config).unwrap();
-        assert_eq!(outbound.sni, "1.2.3.4");
-    }
-
-    #[test]
-    fn vmess_default_network_is_tcp() {
-        let mut config = make_vmess_config();
-        config.network = None;
-        let outbound = VmessOutbound::new(&config).unwrap();
-        assert_eq!(outbound.network, "tcp");
-    }
-
-    /// The ALPN a given `network` + `tls` + `alpn` combination ends up sending,
-    /// or `None` when no TLS layer is used at all.
-    fn effective_alpn(network: &str, tls: bool, alpn: &[&str]) -> Option<Vec<String>> {
-        let mut config = make_vmess_config();
-        config.network = Some(network.to_string());
-        config.tls = Some(tls);
-        config.alpn = Some(alpn.iter().map(|s| s.to_string()).collect());
-        match VmessOutbound::new(&config).unwrap().security_for() {
-            SecuritySpec::Tls(opts) => Some(opts.alpn),
-            SecuritySpec::None => None,
-            SecuritySpec::Reality(_) => panic!("VMess has no Reality path"),
-        }
-    }
-
-    #[test]
-    fn ws_forces_http11_alpn_over_the_config() {
-        // mihomo compat: vmess.go:132.
-        assert_eq!(
-            effective_alpn("ws", true, &["h2", "http/1.1"]),
-            Some(vec!["http/1.1".to_string()])
-        );
-    }
-
-    #[test]
-    fn grpc_and_h2_force_h2_alpn() {
-        for network in ["grpc", "h2"] {
-            assert_eq!(
-                effective_alpn(network, true, &["http/1.1"]),
-                Some(vec!["h2".to_string()]),
-                "network {network}"
-            );
-        }
-    }
-
-    #[test]
-    fn tcp_keeps_the_config_alpn() {
-        assert_eq!(
-            effective_alpn("tcp", true, &["h2", "http/1.1"]),
-            Some(vec!["h2".to_string(), "http/1.1".to_string()])
-        );
-    }
-
-    #[test]
-    fn tls_false_adds_no_security_layer_for_any_network() {
-        // mihomo compat: `streamTLSConn` (vmess.go) is a no-op unless
-        // `option.TLS`, and NewVmess leaves gun's tlsConfig nil — so gRPC and
-        // H2 run over h2c, they do not silently gain TLS.
-        for network in ["tcp", "ws", "grpc", "h2"] {
-            assert_eq!(
-                effective_alpn(network, false, &[]),
-                None,
-                "network {network}"
-            );
-        }
     }
 }

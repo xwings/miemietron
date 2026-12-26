@@ -13,4 +13,4 @@ Read when: selecting the owner for routing source or behavior changes.
 | --- | --- | --- |
 | `src/dns/`; answers/cache/FakeIP/bootstrap | Resolution and mappings | [DNS](../modules/dns.md) |
 | `src/conn/`; metadata/routing/retry/relay, including `conn/udp.rs` queues | Connection integration and relay | [Connection](../modules/conn.md) |
-| `src/rules/`; parsing/matching/providers/geodata | Sequential rule engine | [Rules](../modules/rules.md) |
+| `src/rules/`; parsing/matching/providers/geodata, lists in DNS and sniffer options | Sequential rule engine | [Rules](../modules/rules.md) |

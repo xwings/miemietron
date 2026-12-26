@@ -2,8 +2,10 @@ pub mod dns;
 pub mod proxy;
 pub mod rules;
 pub mod tun;
+pub mod yaml;
 
 use anyhow::Result;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{de, Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
@@ -12,6 +14,7 @@ pub use self::dns::DnsConfig;
 pub use self::proxy::{ProxyConfig, ProxyGroupConfig, ProxyProviderConfig};
 pub use self::rules::{RuleProviderConfig, RuleString};
 pub use self::tun::TunConfig;
+use crate::logging::parse_level;
 
 /// Visitor for config numbers that may also arrive as quoted strings —
 /// subscription configs often have `port: "7890"` or `interval: "3600"`.
@@ -28,7 +31,7 @@ impl<T> FlexNumVisitor<T> {
 
 impl<'de, T> de::Visitor<'de> for FlexNumVisitor<T>
 where
-    T: TryFrom<u64> + std::str::FromStr,
+    T: TryFrom<u64> + TryFrom<i64> + std::str::FromStr,
     <T as std::str::FromStr>::Err: std::fmt::Display,
 {
     type Value = Option<T>;
@@ -44,8 +47,9 @@ where
     }
 
     fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
-        let v = u64::try_from(v).map_err(|_| E::custom(format!("number {v} out of range")))?;
-        self.visit_u64(v)
+        T::try_from(v)
+            .map(Some)
+            .map_err(|_| E::custom(format!("number {v} out of range")))
     }
 
     fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
@@ -110,6 +114,15 @@ pub struct MiemieConfig {
     /// When non-empty, SOCKS5 and HTTP proxy inbound connections must authenticate.
     #[serde(default)]
     pub authentication: Vec<String>,
+    /// Clients that need not authenticate.
+    #[serde(default)]
+    pub skip_auth_prefixes: Vec<IpNet>,
+    /// Who may connect to the HTTP, SOCKS and mixed ports, unless
+    /// `lan-disallowed-ips` has it.
+    #[serde(default = "any_ip")]
+    pub lan_allowed_ips: Vec<IpNet>,
+    #[serde(default)]
+    pub lan_disallowed_ips: Vec<IpNet>,
 
     #[serde(default)]
     pub external_controller: Option<String>,
@@ -132,7 +145,7 @@ pub struct MiemieConfig {
     #[serde(default = "default_log_level")]
     pub log_level: String,
 
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub ipv6: bool,
     #[serde(default)]
     pub interface_name: Option<String>,
@@ -142,9 +155,10 @@ pub struct MiemieConfig {
     pub tcp_concurrent: bool,
     #[serde(default)]
     pub unified_delay: bool,
-    #[serde(default = "default_keep_alive_idle")]
+    /// Seconds; 0 means Go's default, as for `keep-alive-interval`.
+    #[serde(default)]
     pub keep_alive_idle: u64,
-    #[serde(default = "default_keep_alive_interval")]
+    #[serde(default)]
     pub keep_alive_interval: u64,
     #[serde(default)]
     pub disable_keep_alive: bool,
@@ -154,8 +168,8 @@ pub struct MiemieConfig {
     #[serde(default)]
     pub global_ua: Option<String>,
 
-    #[serde(default)]
-    pub find_process_mode: Option<String>,
+    #[serde(default = "default_find_process_mode")]
+    pub find_process_mode: String,
 
     #[serde(default)]
     pub dns: DnsConfig,
@@ -181,8 +195,9 @@ pub struct MiemieConfig {
     #[serde(default)]
     pub rule_providers: HashMap<String, RuleProviderConfig>,
 
+    /// Name → address, list of addresses, or another name.
     #[serde(default)]
-    pub hosts: HashMap<String, String>,
+    pub hosts: HashMap<String, serde_yaml::Value>,
 
     #[serde(default)]
     pub sniffer: Option<SnifferConfig>,
@@ -203,8 +218,9 @@ pub struct MiemieConfig {
     pub geodata_loader: Option<String>,
     #[serde(default)]
     pub geo_auto_update: bool,
-    #[serde(default)]
-    pub geo_update_interval: Option<u64>,
+    /// In hours.
+    #[serde(default = "default_geo_update_interval")]
+    pub geo_update_interval: i64,
 
     /// Accepted for mihomo config parity; parsed but never read.
     #[serde(default)]
@@ -266,10 +282,19 @@ pub struct SnifferConfig {
     pub override_destination: bool,
     #[serde(default)]
     pub sniff: HashMap<String, SniffProtocolConfig>,
+    /// The older way to name the protocols, and the ports for all of them.
+    #[serde(default)]
+    pub sniffing: Vec<String>,
+    #[serde(default)]
+    pub port_whitelist: Vec<String>,
     #[serde(default)]
     pub force_domain: Vec<String>,
     #[serde(default)]
     pub skip_domain: Vec<String>,
+    #[serde(default)]
+    pub skip_src_address: Vec<String>,
+    #[serde(default)]
+    pub skip_dst_address: Vec<String>,
     #[serde(default = "default_true")]
     pub force_dns_mapping: bool,
     #[serde(default = "default_true")]
@@ -284,8 +309,12 @@ impl Default for SnifferConfig {
             enable: false,
             override_destination: true,
             sniff: HashMap::new(),
+            sniffing: Vec::new(),
+            port_whitelist: Vec::new(),
             force_domain: Vec::new(),
             skip_domain: Vec::new(),
+            skip_src_address: Vec::new(),
+            skip_dst_address: Vec::new(),
             force_dns_mapping: true,
             parse_pure_ip: true,
             extra: HashMap::new(),
@@ -298,145 +327,9 @@ impl Default for SnifferConfig {
 #[serde(rename_all = "kebab-case")]
 pub struct SniffProtocolConfig {
     #[serde(default)]
-    pub ports: Vec<serde_yaml::Value>,
+    pub ports: Vec<String>,
     #[serde(default)]
     pub override_destination: Option<bool>,
-}
-
-impl SnifferConfig {
-    /// The named protocol owns its ports and override policy. QUIC is only
-    /// dispatched on UDP; HTTP and TLS are only dispatched on TCP.
-    pub fn protocol_override(&self, protocol: &str, dst_port: u16) -> Option<bool> {
-        if !self.enable {
-            return None;
-        }
-        for (name, pcfg) in &self.sniff {
-            if name.eq_ignore_ascii_case(protocol) {
-                let default_port = if protocol.eq_ignore_ascii_case("HTTP") {
-                    80
-                } else {
-                    443
-                };
-                if !(if pcfg.ports.is_empty() {
-                    dst_port == default_port
-                } else {
-                    port_matches(&pcfg.ports, dst_port)
-                }) {
-                    return None;
-                }
-                let ovr = pcfg
-                    .override_destination
-                    .unwrap_or(self.override_destination);
-                return Some(ovr);
-            }
-        }
-        None // An empty map registers no sniffers.
-    }
-
-    pub fn tcp_enabled(&self, dst_port: u16) -> bool {
-        self.protocol_override("HTTP", dst_port).is_some()
-            || self.protocol_override("TLS", dst_port).is_some()
-    }
-
-    fn validate(&self) -> Result<()> {
-        for (protocol, config) in &self.sniff {
-            if !["HTTP", "TLS", "QUIC"]
-                .iter()
-                .any(|p| protocol.eq_ignore_ascii_case(p))
-            {
-                anyhow::bail!("not find the sniffer[{protocol}]");
-            }
-            for port in &config.ports {
-                let valid = match port {
-                    serde_yaml::Value::Number(n) => {
-                        n.as_u64().is_some_and(|n| n <= u16::MAX as u64)
-                    }
-                    serde_yaml::Value::String(s) => match s.split_once('-') {
-                        Some((start, end)) => {
-                            match (start.trim().parse::<u16>(), end.trim().parse::<u16>()) {
-                                (Ok(start), Ok(end)) => start <= end,
-                                _ => false,
-                            }
-                        }
-                        None => s.trim().parse::<u16>().is_ok(),
-                    },
-                    _ => false,
-                };
-                if !valid {
-                    anyhow::bail!("invalid sniffer port: {port:?}");
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Check if a domain is in the force-domain list (suffix matching with `+.`).
-    pub fn is_force_domain(&self, domain: &str) -> bool {
-        domain_matches_list(domain, &self.force_domain)
-    }
-
-    /// Check if a domain is in the skip-domain list.
-    pub fn is_skip_domain(&self, domain: &str) -> bool {
-        domain_matches_list(domain, &self.skip_domain)
-    }
-}
-
-/// Check if a port matches a list of port specs (numbers or "start-end" ranges).
-fn port_matches(specs: &[serde_yaml::Value], port: u16) -> bool {
-    for spec in specs {
-        match spec {
-            serde_yaml::Value::Number(n) => {
-                if let Some(p) = n.as_u64() {
-                    if p == u64::from(port) {
-                        return true;
-                    }
-                }
-            }
-            serde_yaml::Value::String(s) => {
-                if let Some((start, end)) = s.split_once('-') {
-                    if let (Ok(s), Ok(e)) = (start.trim().parse::<u16>(), end.trim().parse::<u16>())
-                    {
-                        if port >= s && port <= e {
-                            return true;
-                        }
-                    }
-                } else if let Ok(p) = s.trim().parse::<u16>() {
-                    if p == port {
-                        return true;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-/// Check if a domain matches any entry in a list (exact, `+.` suffix, `*.` wildcard).
-/// Comparisons are ASCII case-insensitive and allocation-free (hot path — runs
-/// per connection).
-fn domain_matches_list(domain: &str, list: &[String]) -> bool {
-    for pattern in list {
-        if let Some(suffix) = pattern.strip_prefix("+.") {
-            if domain.eq_ignore_ascii_case(suffix) || has_domain_suffix(domain, suffix) {
-                return true;
-            }
-        } else if let Some(suffix) = pattern.strip_prefix("*.") {
-            if has_domain_suffix(domain, suffix) {
-                return true;
-            }
-        } else if domain.eq_ignore_ascii_case(pattern) {
-            return true;
-        }
-    }
-    false
-}
-
-/// True when `domain` ends with `.suffix` (ASCII case-insensitive).
-fn has_domain_suffix(domain: &str, suffix: &str) -> bool {
-    domain.len() > suffix.len()
-        && domain.as_bytes()[domain.len() - suffix.len() - 1] == b'.'
-        && domain[domain.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -489,6 +382,23 @@ pub struct GlobalTlsConfig {
 }
 
 impl MiemieConfig {
+    /// Take over from `other` where clients come in and who may.
+    ///
+    /// mihomo compat: executor.go updateListeners, which only touches this if
+    /// it is forced to.
+    pub fn keep_listeners(&mut self, other: &Self) {
+        self.port = other.port;
+        self.socks_port = other.socks_port;
+        self.redir_port = other.redir_port;
+        self.tproxy_port = other.tproxy_port;
+        self.mixed_port = other.mixed_port;
+        self.allow_lan = other.allow_lan;
+        self.bind_address = other.bind_address.clone();
+        self.skip_auth_prefixes = other.skip_auth_prefixes.clone();
+        self.lan_allowed_ips = other.lan_allowed_ips.clone();
+        self.lan_disallowed_ips = other.lan_disallowed_ips.clone();
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         // mihomo compat: main.go:159 + config/initial.go — a missing config
         // file is created with `mixed-port: 7890` instead of failing.
@@ -511,42 +421,70 @@ impl MiemieConfig {
 
     /// Parse a config from a YAML string.
     pub fn parse_str(yaml: &str) -> Result<Self> {
-        // mihomo compat: mihomo parses with gopkg.in/yaml.v3, which resolves
-        // merge keys (`<<: *anchor`) natively. serde_yaml does not unless we
-        // call `apply_merge` on the raw value first — without this, Chinese
-        // subscription/OpenClash templates that share group/provider defaults
-        // via `<<:` silently lose the merged fields.
-        let mut value: serde_yaml::Value = serde_yaml::from_str(yaml)
-            .map_err(|e| anyhow::anyhow!("failed to parse config: {e}"))?;
-        value
-            .apply_merge()
-            .map_err(|e| anyhow::anyhow!("failed to resolve YAML merge keys: {e}"))?;
-        let config: Self = serde_yaml::from_value(value)
-            .map_err(|e| anyhow::anyhow!("failed to parse config: {e}"))?;
+        let mut config: Self =
+            yaml::parse(yaml).map_err(|e| anyhow::anyhow!("failed to parse config: {e}"))?;
         config.validate_listeners()?;
-        if let Some(sniffer) = &config.sniffer {
-            sniffer.validate()?;
-        }
         // mihomo compat: tunnel/mode.go and log/level.go UnmarshalText — an
         // unknown mode or log-level fails the config load (case-insensitive).
-        let mode = config.mode.to_lowercase();
-        if !matches!(mode.as_str(), "" | "rule" | "global" | "direct") {
+        config.mode.make_ascii_lowercase();
+        if !matches!(config.mode.as_str(), "" | "rule" | "global" | "direct") {
             return Err(anyhow::anyhow!(
                 "unmarshal error: invalid mode: {}",
                 config.mode
             ));
         }
-        let level = config.log_level.to_lowercase();
-        if !matches!(
-            level.as_str(),
-            "" | "debug" | "info" | "warning" | "error" | "silent"
-        ) {
+        config.log_level.make_ascii_lowercase();
+        if !config.log_level.is_empty() && parse_level(&config.log_level).is_none() {
             return Err(anyhow::anyhow!(
                 "unmarshal error: invalid log-level: {}",
                 config.log_level
             ));
         }
+        // mihomo compat: component/process/find_process_mode.go, likewise.
+        config.find_process_mode.make_ascii_lowercase();
+        if !matches!(
+            config.find_process_mode.as_str(),
+            "always" | "strict" | "off"
+        ) {
+            return Err(anyhow::anyhow!(
+                "unmarshal error: invalid find process mode"
+            ));
+        }
+        // mihomo compat: constant/dns.go, likewise.
+        config.dns.enhanced_mode.make_ascii_lowercase();
+        config.dns.fake_ip_filter_mode.make_ascii_lowercase();
+        let mode = config.dns.enhanced_mode.as_str();
+        let filter_mode = config.dns.fake_ip_filter_mode.as_str();
+        if !matches!(mode, "normal" | "fake-ip" | "redir-host")
+            || !matches!(filter_mode, "blacklist" | "whitelist" | "rule")
+        {
+            return Err(anyhow::anyhow!(
+                "unmarshal error: invalid mode: dns {mode}, {filter_mode}"
+            ));
+        }
         Ok(config)
+    }
+
+    /// The options that would have the core do something, and do nothing here.
+    pub fn options_without_effect(&self) -> impl Iterator<Item = &'static str> + '_ {
+        let has_text = |option: &str| {
+            let text = self.extra.get(option).and_then(|value| value.as_str());
+            text.is_some_and(|text| !text.is_empty())
+        };
+        let iptables = self.iptables.as_ref();
+        [
+            ("tunnels", !self.tunnels.is_empty()),
+            ("iptables", iptables.is_some_and(|iptables| iptables.enable)),
+            (
+                "external-controller-tls",
+                self.external_controller_tls.as_deref() > Some(""),
+            ),
+            ("external-doh-server", has_text("external-doh-server")),
+            ("ss-config", has_text("ss-config")),
+            ("vmess-config", has_text("vmess-config")),
+        ]
+        .into_iter()
+        .filter_map(|(option, is_set)| is_set.then_some(option))
     }
 
     /// Validate the `listeners:` block.
@@ -571,24 +509,47 @@ impl MiemieConfig {
     }
 }
 
+fn default_geo_update_interval() -> i64 {
+    24
+}
+
 fn default_mode() -> String {
     "rule".to_string()
+}
+
+fn any_ip() -> Vec<IpNet> {
+    vec![Ipv4Net::default().into(), Ipv6Net::default().into()]
 }
 
 fn default_bind_address() -> String {
     "*".to_string()
 }
 
+fn default_find_process_mode() -> String {
+    "strict".to_string()
+}
+
 fn default_log_level() -> String {
     "info".to_string()
 }
 
-fn default_keep_alive_idle() -> u64 {
-    600
-}
-
-fn default_keep_alive_interval() -> u64 {
-    15
+/// The strings of an option that takes one or a list.
+///
+/// mihomo compat: common/utils/slice.go ToStringSlice, error text included.
+pub fn string_list(value: &serde_yaml::Value) -> Result<Vec<String>> {
+    use serde_yaml::Value;
+    let string = |item: &Value| match item {
+        Value::String(string) => string.clone(),
+        Value::Number(number) => number.to_string(),
+        other => format!("{other:?}"),
+    };
+    match value {
+        Value::String(_) => Ok(vec![string(value)]),
+        Value::Sequence(items) => Ok(items.iter().map(string).collect()),
+        _ => Err(anyhow::anyhow!(
+            "value format error, must be string or array"
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -765,8 +726,11 @@ another-unknown:
         assert_eq!(config.mode, "rule");
         assert_eq!(config.bind_address, "*");
         assert_eq!(config.log_level, "info");
-        assert_eq!(config.keep_alive_idle, 600);
-        assert_eq!(config.keep_alive_interval, 15);
+        // mihomo compat: config.go DefaultRawConfig has no keepalive settings
+        // (Go's defaults apply) and `IPv6: true`.
+        assert_eq!(config.keep_alive_idle, 0);
+        assert_eq!(config.keep_alive_interval, 0);
+        assert!(config.ipv6);
         assert!(!config.allow_lan);
         assert_eq!(config.port, 0);
         assert!(config.proxies.is_empty());
@@ -777,37 +741,6 @@ another-unknown:
         assert!(sniffer.force_dns_mapping);
         assert!(sniffer.parse_pure_ip);
         assert!(!sniffer.enable);
-        assert_eq!(sniffer.tcp_enabled(443), false);
-    }
-
-    #[test]
-    fn sniffer_protocols_own_their_ports_and_override_policy() {
-        let sniff: SnifferConfig = serde_yaml::from_str(
-            "enable: true\nsniff:\n  hTtP: {}\n  TLS: {ports: [443, 8443], override-destination: false}\n  QUIC: {ports: [443, '8000-8100']}\n",
-        ).unwrap();
-        assert_eq!(sniff.protocol_override("HTTP", 80), Some(true));
-        assert_eq!(sniff.protocol_override("HTTP", 443), None);
-        assert_eq!(sniff.protocol_override("TLS", 443), Some(false));
-        assert_eq!(sniff.protocol_override("TLS", 8443), Some(false));
-        assert_eq!(sniff.protocol_override("QUIC", 443), Some(true));
-        assert_eq!(sniff.protocol_override("QUIC", 8050), Some(true));
-        assert!(!sniff.tcp_enabled(8050));
-        assert!(sniff.tcp_enabled(8443));
-        let default_ports: SnifferConfig =
-            serde_yaml::from_str("enable: true\nsniff: {TLS: {}, QUIC: {}}\n").unwrap();
-        assert_eq!(default_ports.protocol_override("TLS", 443), Some(true));
-        assert_eq!(default_ports.protocol_override("QUIC", 443), Some(true));
-        assert_eq!(default_ports.protocol_override("QUIC", 80), None);
-    }
-
-    #[test]
-    fn sniffer_rejects_unknown_protocols_and_invalid_ports() {
-        let error = MiemieConfig::parse_str("sniffer: {sniff: {SMTP: {}}}\n").unwrap_err();
-        assert_eq!(error.to_string(), "not find the sniffer[SMTP]");
-        for port in ["65536", "-1", "'9000-8000'", "'invalid'"] {
-            let yaml = format!("sniffer: {{sniff: {{QUIC: {{ports: [{port}]}}}}}}\n");
-            assert!(MiemieConfig::parse_str(&yaml).is_err(), "{yaml}");
-        }
     }
 
     #[test]
@@ -825,21 +758,83 @@ another-unknown:
     }
 
     #[test]
-    fn domain_match_semantics() {
-        let list = vec![
-            "+.Example.COM".to_string(),
-            "Exact.Test".to_string(),
-            "*.Wild.Org".to_string(),
-        ];
-        // Case-insensitive across all three pattern forms.
-        assert!(domain_matches_list("www.EXAMPLE.com", &list));
-        assert!(domain_matches_list("example.com", &list)); // +. matches apex
-        assert!(domain_matches_list("exact.TEST", &list));
-        assert!(domain_matches_list("a.wild.org", &list));
-        // *. requires at least one extra label; suffix must sit on a dot boundary.
-        assert!(!domain_matches_list("wild.org", &list));
-        assert!(!domain_matches_list("notexample.com", &list));
-        assert!(!domain_matches_list("exact.test.other", &list));
+    fn fields_without_a_value_keep_their_defaults() {
+        let config = MiemieConfig::parse_str(
+            "log-level:\nipv6:\nallow-lan:\nbind-address:\nkeep-alive-interval:\nhosts:\n\
+             dns: {ipv6: , use-hosts: , enhanced-mode: , fallback-filter: {geoip: , domain: }}\n\
+             tun: {enable: , dns-hijack: }\nprofile: {store-selected: }\n\
+             sniffer: {enable: true, sniff: {TLS: }}\n",
+        )
+        .unwrap();
+        assert_eq!(config.log_level, "info");
+        assert_eq!(config.bind_address, "*");
+        assert!(config.ipv6 && config.dns.use_hosts);
+        // An entry without a value is still an entry: TLS with its usual ports.
+        assert!(config.sniffer.unwrap().sniff["TLS"].ports.is_empty());
+    }
+
+    /// Regression: each of these stopped the core from starting.
+    ///
+    /// mihomo compat: see [`yaml::decode`].
+    #[test]
+    fn scalars_need_not_be_quoted() {
+        let config = MiemieConfig::parse_str(
+            "secret: 123456\nallow-lan: yes\nproxies: [{name: 1, type: vless, server: a.example, port: '443', uuid: 7, udp: 1, reality-opts: {public-key: a, short-id: 12345678}, ws-opts: {headers: {Edge: 1}}}, {name: b, type: vmess, server: a.example, port: 443, alterId: '0', password: 5}]\nproxy-groups: [{name: 2024, type: url-test, proxies: [1, b], expected-status: 204, lazy: 0}]\nproxy-providers: {list: {type: http, url: 'http://a.example', size-limit: '100'}}\n",
+        )
+        .unwrap();
+        assert_eq!(config.secret.as_deref(), Some("123456"));
+        assert!(config.allow_lan);
+        let node = &config.proxies[0];
+        assert_eq!(
+            (node.name.as_str(), node.port, node.udp),
+            ("1", Some(443), Some(true))
+        );
+        let reality = node.reality_opts.as_ref().unwrap();
+        assert_eq!(reality.short_id.as_deref(), Some("12345678"));
+        assert_eq!(node.ws_opts.as_ref().unwrap().headers["Edge"], "1");
+        assert_eq!(config.proxies[1].alter_id, Some(0));
+        let group = &config.proxy_groups[0];
+        assert_eq!((group.name.as_str(), group.lazy), ("2024", Some(false)));
+        assert_eq!(group.proxies, ["1", "b"]);
+        assert_eq!(group.expected_status.as_deref(), Some("204"));
+        assert_eq!(config.proxy_providers["list"].size_limit, 100);
+    }
+
+    #[test]
+    fn mode_and_log_level_ignore_case() {
+        let config = MiemieConfig::parse_str("mode: Global\nlog-level: Silent\n").unwrap();
+        assert_eq!(
+            (config.mode.as_str(), config.log_level.as_str()),
+            ("global", "silent")
+        );
+        assert!(MiemieConfig::parse_str("mode: script\n").is_err());
+        assert!(MiemieConfig::parse_str("log-level: loud\n").is_err());
+
+        // Regression: these were taken for redir-host and for a blacklist.
+        let dns = "dns: {enhanced-mode: Fake-IP, fake-ip-filter-mode: Whitelist}\n";
+        let dns = MiemieConfig::parse_str(dns).unwrap().dns;
+        assert_eq!(
+            (dns.enhanced_mode.as_str(), dns.fake_ip_filter_mode.as_str()),
+            ("fake-ip", "whitelist")
+        );
+        assert!(MiemieConfig::parse_str("dns: {enhanced-mode: fakeip}\n").is_err());
+        assert!(MiemieConfig::parse_str("dns: {fake-ip-filter-mode: white}\n").is_err());
+    }
+
+    /// Regression: whoever set one of them was not told that it is for nothing.
+    #[test]
+    fn options_without_effect_are_known() {
+        let options = |yaml: &str| -> Vec<&str> {
+            let config = MiemieConfig::parse_str(yaml).unwrap();
+            config.options_without_effect().collect()
+        };
+        let none = "tunnels: []\niptables: {enable: false}\nexternal-controller-tls: ''\nss-config: ''\nmixed-port: 7890\n";
+        assert!(options(none).is_empty());
+        let some = "tunnels: ['tcp,127.0.0.1:1,a.example:1,DIRECT']\niptables: {enable: true}\nexternal-doh-server: /dns-query\n";
+        assert_eq!(
+            options(some),
+            ["tunnels", "iptables", "external-doh-server"]
+        );
     }
 
     #[test]

@@ -1,20 +1,10 @@
-use std::collections::HashMap;
 use std::sync::Arc;
-
-use crate::dns::DnsResolver;
-use crate::proxy::OutboundHandler;
 
 use super::proxy_state::ProxyStateStore;
 use super::{GroupBase, HealthCheckOpts, ProxyGroup};
 
-/// Fallback group: pick the first proxy that is alive.
-///
-/// Like UrlTest, it periodically health-checks all proxies through the actual
-/// proxy connections. Unlike UrlTest, it does **not** pick the lowest-latency
-/// proxy. Instead it walks the proxy list in order and returns the first one
-/// whose last health check succeeded.
+/// Fallback group: pick the first proxy that is alive, however slow it is.
 pub struct FallbackGroup {
-    /// mihomo compat: the embedded GroupBase (groupbase.go).
     base: GroupBase,
     /// mihomo compat: force-pinned selection via API (Set/ForceSet).
     force_selected: parking_lot::RwLock<Option<String>>,
@@ -31,25 +21,6 @@ impl FallbackGroup {
             base: GroupBase::new(name, proxies, hc, state_store),
             force_selected: parking_lot::RwLock::new(None),
         }
-    }
-
-    pub(crate) fn base(&self) -> &GroupBase {
-        &self.base
-    }
-
-    #[cfg(test)]
-    pub fn test_url(&self) -> &str {
-        self.base.test_url()
-    }
-
-    /// Run a health check against all proxies concurrently through their
-    /// actual proxy connections, matching mihomo's behavior.
-    pub async fn health_check(
-        &self,
-        proxies: &HashMap<String, Arc<dyn OutboundHandler>>,
-        dns: &Arc<DnsResolver>,
-    ) {
-        self.base.run_health_check("fallback", proxies, dns).await;
     }
 
     /// mihomo compat: fallback.go findAliveProxy — walk the list in config
@@ -83,8 +54,8 @@ impl FallbackGroup {
 }
 
 impl ProxyGroup for FallbackGroup {
-    fn name(&self) -> &str {
-        self.base.name()
+    fn base(&self) -> &GroupBase {
+        &self.base
     }
 
     fn group_type(&self) -> &str {
@@ -97,26 +68,15 @@ impl ProxyGroup for FallbackGroup {
         self.find_alive_proxy().unwrap_or_default()
     }
 
-    fn all(&self) -> Vec<String> {
-        self.base.all()
-    }
-
+    /// The pin of a dead member is gone with the next look at the group, so
+    /// it is worth finding out first whether it still is dead.
     fn select(&self, name: &str) -> bool {
         // mihomo compat: Fallback supports force-pinning via Set/ForceSet.
-        if self.base.contains(name) {
+        let is_member = self.base.contains(name);
+        if is_member {
             *self.force_selected.write() = Some(name.to_string());
-            // TODO: mihomo fallback.go Set() (fallback.go:124-146) fires a
-            // one-shot URLTest with a 5s timeout against just the newly
-            // pinned proxy when it is not alive. select() has no access to
-            // the proxies map / DNS resolver here, so we trigger the group's
-            // health-check loop instead, which re-probes all members.
-            if !self.base.alive(name) {
-                self.base.health_notify().notify_one();
-            }
-            true
-        } else {
-            false
         }
+        is_member
     }
 
     fn clear_selection(&self) {
@@ -129,26 +89,6 @@ impl ProxyGroup for FallbackGroup {
         self.force_selected.read().clone().unwrap_or_default()
     }
 
-    fn get_proxy(
-        &self,
-        proxies: &HashMap<String, Arc<dyn OutboundHandler>>,
-    ) -> Option<Arc<dyn OutboundHandler>> {
-        // mihomo compat: fallback.go findAliveProxy — shared with now().
-        if let Some(name) = self.find_alive_proxy() {
-            if let Some(handler) = proxies.get(&name) {
-                return Some(handler.clone());
-            }
-        }
-
-        // Fallback: first in list resolvable to a handler.
-        for name in self.base.proxy_names() {
-            if let Some(handler) = proxies.get(name) {
-                return Some(handler.clone());
-            }
-        }
-        None
-    }
-
     /// mihomo compat: GroupBase.onDialFailed() in groupbase.go
     fn on_dial_failed(&self, proxy_type: &str, err: &str) {
         self.base
@@ -158,15 +98,6 @@ impl ProxyGroup for FallbackGroup {
     /// mihomo compat: GroupBase.onDialSuccess() in groupbase.go
     fn on_dial_success(&self) {
         self.base.on_dial_success();
-    }
-
-    /// mihomo compat: GroupBase.Touch() in groupbase.go
-    fn touch(&self) {
-        self.base.touch();
-    }
-
-    fn as_any_arc(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
-        self
     }
 }
 
@@ -202,7 +133,7 @@ mod tests {
         assert_eq!(group.name(), "fb");
         assert_eq!(group.group_type(), "Fallback");
         assert_eq!(group.base().interval(), Duration::from_secs(600));
-        assert_eq!(group.test_url(), "http://test.example/204");
+        assert_eq!(group.base().test_url(), "http://test.example/204");
         assert_eq!(group.all(), vec!["a".to_string(), "b".to_string()]);
     }
 

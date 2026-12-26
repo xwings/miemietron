@@ -24,18 +24,12 @@ use tokio::io::{
 };
 use tokio::time::{sleep_until, Instant};
 
+use super::h2_transport::{handshake, DEFAULT_STREAM_WINDOW};
 use crate::config::proxy::XHttpOpts;
 
 const DEFAULT_MAX_POST_BYTES: usize = 1_000_000;
 const DEFAULT_POST_INTERVAL_MS: usize = 30;
 const STREAM_BUFFER_BYTES: usize = 256 * 1024;
-/// mihomo compat: metacubex/http http2 `transportDefaultStreamFlow`, the
-/// stream window Go's HTTP/2 transport announces in SETTINGS when
-/// `max-receive-buffer-per-stream` is 0.
-const H2_DEFAULT_STREAM_WINDOW: u32 = 4 << 20;
-/// mihomo compat: metacubex/http http2 `transportDefaultConnFlow`, which Go
-/// grants the connection on top of its initial 65,535-byte window.
-const H2_CONNECTION_WINDOW: u32 = (1 << 30) + 65_535;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -142,10 +136,6 @@ impl XHttpConfig {
     ) -> Result<Self> {
         let default = XHttpOpts::default();
         let opts = opts.unwrap_or(&default);
-
-        if opts.download_settings.is_some() {
-            bail!("VLESS XHTTP: download-settings is not implemented yet");
-        }
 
         let normalized_mode = opts.mode.as_deref().unwrap_or("auto");
         let mode = match normalized_mode {
@@ -283,7 +273,7 @@ impl XHttpConfig {
             None => 0,
         };
         let h2_stream_window = match u32::try_from(h2_stream_window) {
-            Ok(0) => H2_DEFAULT_STREAM_WINDOW,
+            Ok(0) => DEFAULT_STREAM_WINDOW,
             Ok(window) if window <= i32::MAX as u32 => window,
             _ => {
                 bail!("xhttp max-receive-buffer-per-stream must be between 0 and 2147483647 bytes")
@@ -525,22 +515,7 @@ pub async fn connect_h2<S>(stream: S, config: XHttpConfig) -> Result<DuplexStrea
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    // h2 charges each unread DATA frame under 256 bytes against a budget and
-    // closes the connection (ENHANCE_YOUR_CALM) once it runs out. Its default,
-    // half the connection window, would let tiny frames pin hundreds of MiB
-    // here; Go buffers at most the stream window, so that is the budget.
-    let (mut sender, connection) = h2::client::Builder::new()
-        .initial_window_size(config.h2_stream_window)
-        .initial_connection_window_size(H2_CONNECTION_WINDOW)
-        .data_frame_budget(config.h2_stream_window as usize)
-        .handshake(stream)
-        .await
-        .context("XHTTP HTTP/2 handshake failed")?;
-    tokio::spawn(async move {
-        if let Err(error) = connection.await {
-            tracing::debug!("XHTTP HTTP/2 connection ended: {error}");
-        }
-    });
+    let mut sender = handshake(stream, config.h2_stream_window).await?;
 
     let (client_stream, worker_stream) = tokio::io::duplex(STREAM_BUFFER_BYTES);
     let (worker_read, worker_write) = split(worker_stream);

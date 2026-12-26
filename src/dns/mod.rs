@@ -1,31 +1,35 @@
 pub mod cache;
+mod dialer;
+mod doh;
 pub mod fakeip;
+pub mod hosts;
+mod message;
 pub mod upstream;
 
 use anyhow::Result;
-use dashmap::DashMap;
-use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UdpSocket};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::sync::Mutex as TokioMutex;
+use tokio::time::timeout;
 use tracing::{debug, error, info};
 
+use crate::common::addr::{any_of, is_global_unicast};
+use crate::common::listen;
 use crate::config::DnsConfig;
-use cache::DnsCache;
-use fakeip::{FakeIpPool, FilterEntry};
-use upstream::Answer;
-
-const TYPE_A: u16 = 1;
-const TYPE_AAAA: u16 = 28;
-const TYPE_OPT: u16 = 41;
-const TYPE_SVCB: u16 = 64;
-const TYPE_HTTPS: u16 = 65;
-
-type DomainCheckerFn = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+use crate::conn::ConnectionManager;
+use crate::rules::filter::FilterEntry;
+use crate::rules::geodata::Lookups;
+use cache::Lru;
+use fakeip::FakeIpPool;
+use hosts::{Host, Hosts};
+use message::{Message, Query, HOSTS_TTL, TYPE_A, TYPE_AAAA, TYPE_CNAME, TYPE_HTTPS, TYPE_SVCB};
+use upstream::{Matchers, Upstream, Upstreams};
 
 /// Hands out the resolver of the running config.
 ///
@@ -36,116 +40,58 @@ type DomainCheckerFn = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 /// not the pool connections are looked up in any more.
 pub type ResolverProvider = Arc<dyn Fn() -> Arc<DnsResolver> + Send + Sync>;
 
-/// Entries the ip→host mapping holds (mihomo dns/enhancer.go NewEnhancer).
-const HOST_MAPPING_SIZE: usize = 4096;
-
-/// ip→host of the addresses answered to DNS clients.
+/// Entries the ip→host mapping holds.
 ///
-/// mihomo compat: dns/enhancer.go — `lru.New(lru.WithSize(4096))`, an LRU
-/// without an age limit: an entry lives until 4096 more recently used ones
-/// push it out, however short the TTL of its record was.
-#[derive(Clone, Default)]
-struct HostMapping {
-    /// Host and recency stamp per address.
-    entries: HashMap<IpAddr, (String, u64)>,
-    /// Addresses by recency stamp, least recently used first.
-    recency: BTreeMap<u64, IpAddr>,
-    stamp: u64,
-}
-
-impl HostMapping {
-    /// Map `ip` to `host` as the most recently used entry, evicting the least
-    /// recently used one beyond the size limit.
-    fn set(&mut self, ip: IpAddr, host: &str) {
-        self.stamp += 1;
-        if let Some((_, old)) = self.entries.insert(ip, (host.to_string(), self.stamp)) {
-            self.recency.remove(&old);
-        }
-        self.recency.insert(self.stamp, ip);
-        if self.entries.len() > HOST_MAPPING_SIZE {
-            if let Some((_, oldest)) = self.recency.pop_first() {
-                self.entries.remove(&oldest);
-            }
-        }
-    }
-
-    /// The host of `ip`; a hit becomes the most recently used entry.
-    fn get(&mut self, ip: &IpAddr) -> Option<String> {
-        let (host, stamp) = self.entries.get_mut(ip)?;
-        self.recency.remove(stamp);
-        self.stamp += 1;
-        *stamp = self.stamp;
-        self.recency.insert(self.stamp, *ip);
-        Some(host.clone())
-    }
-}
+/// mihomo compat: dns/enhancer.go NewEnhancer — `lru.New(lru.WithSize(4096))`,
+/// an LRU without an age limit: an entry lives until 4096 more recently used
+/// ones push it out, however short the TTL of its record was.
+const HOST_MAPPING_SIZE: usize = 4096;
 
 pub struct DnsResolver {
     config: DnsConfig,
-    cache: DnsCache,
-    fakeip: Option<FakeIpPool>,
-    hosts: std::collections::HashMap<String, IpAddr>,
+    upstreams: Upstreams,
+    /// The pools of fake-ip mode, one per address family that has a range;
+    /// none in the other modes.
+    fakeip: Vec<FakeIpPool>,
+    hosts: Arc<Hosts>,
+    /// The rule engine's view of names and addresses, for the filters and
+    /// policies that refer to it. Set after construction, once it is built.
+    matchers: Matchers,
     /// Geosite codes from fake-ip-filter (e.g. "geosite:cn" → "cn").
     fakeip_geosite_codes: Vec<String>,
-    /// Callback to check if a domain matches a geosite code.
-    /// Set after construction via `set_geosite_checker()`.
-    geosite_checker: Option<DomainCheckerFn>,
     /// Rule-provider names from fake-ip-filter (e.g. "rule-set:oc-cn-domain"
     /// → "oc-cn-domain"). mihomo config.go parseFakeIPRules.
     fakeip_ruleset_names: Vec<String>,
-    /// Callback to check if a domain matches a rule provider's domain rules.
-    /// Set after construction via `set_ruleset_checker()`.
-    ruleset_checker: Option<DomainCheckerFn>,
+    /// See [`DnsResolver::set_fake_ip_rules`].
+    fakeip_rules: Option<Box<dyn Fn(&str) -> bool + Send + Sync>>,
     /// Reverse IP→domain mapping for redir-host mode and traffic logging.
     /// Matches mihomo's dns/enhancer.go mapping LRU: it is populated ONLY from
-    /// answers this resolver served to a DNS client (`serve_ip`, i.e. mihomo's
+    /// answers this resolver served to a DNS client (`serve`, i.e. mihomo's
     /// withMapping/withHosts middleware) — never from the internal
     /// rule-matching resolutions in `resolve_real_ip`, which would map shared
     /// CDN addresses to the last domain that resolved to them.
-    ip_to_host: parking_lot::Mutex<HostMapping>,
-    /// Cache for proxy server hostname resolution (avoids DNS storm).
-    /// Key: domain, Value: (resolved IP, expiry instant).
-    /// TTL = 120 seconds — long enough to prevent storms, short enough to follow DNS changes.
-    proxy_dns_cache: DashMap<String, (IpAddr, Instant)>,
-    /// Per-domain singleflight for proxy server DNS to dedup concurrent queries.
-    /// Key: domain, Value: mutex guarding the in-flight resolution.
-    /// Entries are never removed — the key set is bounded by the proxy server
-    /// hostnames in the config, so this is not a leak.
-    proxy_dns_inflight: DashMap<String, Arc<TokioMutex<()>>>,
+    ip_to_host: parking_lot::Mutex<Lru<IpAddr, String>>,
+    /// See [`DnsResolver::set_ipv6`].
+    ipv6: AtomicBool,
 }
 
 impl DnsResolver {
     pub async fn new(config: &DnsConfig) -> Result<Self> {
-        Self::with_hosts(config, &std::collections::HashMap::new()).await
+        Self::with_hosts(config, &HashMap::new()).await
     }
 
     /// Create a new resolver with an explicit hosts map (from config.hosts).
     pub async fn with_hosts(
         config: &DnsConfig,
-        hosts_map: &std::collections::HashMap<String, String>,
+        hosts: &HashMap<String, serde_yaml::Value>,
     ) -> Result<Self> {
-        let cache = DnsCache::new(config.cache_max_size as usize);
+        let hosts = Arc::new(Hosts::new(hosts, config.use_system_hosts)?);
+        let upstreams = Upstreams::new(config, &hosts)?;
 
-        let fakeip = if config.enable && config.enhanced_mode == "fake-ip" {
-            Some(FakeIpPool::new(
-                &config.fake_ip_range,
-                &config.fake_ip_filter,
-                &config.fake_ip_filter_mode,
-            )?)
-        } else {
-            None
+        let fakeip = match config.enable && config.enhanced_mode == "fake-ip" {
+            true => fakeip::pools(config)?,
+            false => Vec::new(),
         };
-
-        // Parse hosts map: string → IpAddr, skip entries that don't parse
-        let hosts = hosts_map
-            .iter()
-            .filter_map(|(domain, ip_str)| {
-                ip_str
-                    .parse::<IpAddr>()
-                    .ok()
-                    .map(|ip| (domain.to_lowercase(), ip))
-            })
-            .collect();
 
         // Extract the geosite: and rule-set: entries from fake-ip-filter for
         // bypass checking (the pool compiles the domain patterns).
@@ -175,43 +121,79 @@ impl DnsResolver {
 
         Ok(Self {
             config: config.clone(),
-            cache,
+            upstreams,
             fakeip,
             hosts,
+            matchers: Matchers::default(),
             fakeip_geosite_codes,
-            geosite_checker: None,
             fakeip_ruleset_names,
-            ruleset_checker: None,
-            ip_to_host: parking_lot::Mutex::default(),
-            proxy_dns_cache: DashMap::new(),
-            proxy_dns_inflight: DashMap::new(),
+            fakeip_rules: None,
+            ip_to_host: parking_lot::Mutex::new(Lru::new(HOST_MAPPING_SIZE)),
+            ipv6: AtomicBool::default(),
         })
     }
 
-    /// Set a geosite checker function for fake-ip-filter geosite bypass.
-    /// Called after construction once the RuleEngine (with GeoSite.dat) is built.
+    /// Set a geosite checker function for `geosite:` entries of the fake-ip
+    /// and fallback filters and of nameserver policies. Called after
+    /// construction once the RuleEngine (with GeoSite.dat) is built.
     pub fn set_geosite_checker<F>(&mut self, checker: F)
     where
         F: Fn(&str, &str) -> bool + Send + Sync + 'static,
     {
-        self.geosite_checker = Some(Arc::new(checker));
+        self.matchers.geosite = Some(Arc::new(checker));
     }
 
-    /// Set a rule-set checker function for fake-ip-filter `rule-set:` bypass.
-    /// Called after construction once the RuleEngine (with its rule providers)
-    /// is built. The checker receives (domain, provider_name).
+    /// Set a rule-set checker function for `rule-set:` entries of the fake-ip
+    /// filter and of nameserver policies. Called after construction once the
+    /// RuleEngine (with its rule providers) is built. The checker receives
+    /// (domain, provider_name).
     pub fn set_ruleset_checker<F>(&mut self, checker: F)
     where
         F: Fn(&str, &str) -> bool + Send + Sync + 'static,
     {
-        self.ruleset_checker = Some(Arc::new(checker));
+        self.matchers.ruleset = Some(Arc::new(checker));
     }
 
-    /// Rule-provider names referenced by `rule-set:` fake-ip-filter entries.
-    /// Used at wiring time to report references to providers that never loaded
-    /// (mihomo fails the config load in that case — config.go:1604).
-    pub fn fakeip_ruleset_names(&self) -> &[String] {
-        &self.fakeip_ruleset_names
+    /// Set what decides about real addresses in place of the entries of the
+    /// fake-ip filter, which are rules in `fake-ip-filter-mode: rule`.
+    pub fn set_fake_ip_rules<F>(&mut self, keeps_real_ip: F)
+    where
+        F: Fn(&str) -> bool + Send + Sync + 'static,
+    {
+        self.fakeip_rules = Some(Box::new(keeps_real_ip));
+    }
+
+    /// Set the GeoIP checker of the fallback filter; it receives (address,
+    /// country code), "lan" being a code.
+    pub fn set_geoip_checker<F>(&mut self, checker: F)
+    where
+        F: Fn(&IpAddr, &str) -> bool + Send + Sync + 'static,
+    {
+        self.matchers.geoip = Some(Arc::new(checker));
+    }
+
+    /// Have `tunnel` carry the connections to nameservers that name a proxy or
+    /// are to be reached by the rules. Until then those cannot be asked.
+    pub fn connect_to(&self, tunnel: &Arc<ConnectionManager>) {
+        self.upstreams.connect_to(tunnel);
+    }
+
+    /// The rule providers that `rule-set:` entries of the fake-ip filter and
+    /// of nameserver policies refer to.
+    pub fn rule_sets(&self) -> impl Iterator<Item = &str> {
+        let filter = self.fakeip_ruleset_names.iter().map(String::as_str);
+        filter.chain(self.upstreams.rule_sets())
+    }
+
+    /// What the filters and policies look up in the geo databases.
+    pub fn geo_lookups(&self) -> Lookups {
+        let mut lookups = self.upstreams.geo_lookups();
+        if !self.fakeip.is_empty() {
+            lookups
+                .sites
+                .extend(self.fakeip_geosite_codes.iter().cloned());
+        }
+        lookups
     }
 
     /// Check if a domain should bypass FakeIP (get real IP instead).
@@ -222,32 +204,25 @@ impl DnsResolver {
     /// for whitelist mode). Blacklist: matched domains bypass; whitelist:
     /// only matched domains get fake IPs, everything else bypasses.
     fn should_bypass_fakeip(&self, domain: &str) -> bool {
-        let Some(ref pool) = self.fakeip else {
+        // They all have the same filter.
+        let Some(pool) = self.fakeip.first() else {
             return false;
         };
-
-        // Pattern-based filter (*.lan, +.qq.com, etc.)
-        let mut matched = pool.filter_matches(domain);
-
-        // geosite:-based filter entries (e.g. "geosite:cn")
-        if !matched && !self.fakeip_geosite_codes.is_empty() {
-            if let Some(ref checker) = self.geosite_checker {
-                matched = self
-                    .fakeip_geosite_codes
-                    .iter()
-                    .any(|code| checker(domain, code));
-            }
+        if let Some(keeps_real_ip) = &self.fakeip_rules {
+            return keeps_real_ip(domain);
         }
 
-        // rule-set:-based filter entries (e.g. "rule-set:oc-cn-domain")
-        if !matched && !self.fakeip_ruleset_names.is_empty() {
-            if let Some(ref checker) = self.ruleset_checker {
-                matched = self
-                    .fakeip_ruleset_names
-                    .iter()
-                    .any(|name| checker(domain, name));
-            }
-        }
+        // Pattern entries (*.lan, +.qq.com, etc.), then "geosite:cn", then
+        // "rule-set:oc-cn-domain".
+        let matched = pool.filter_matches(domain)
+            || self
+                .fakeip_geosite_codes
+                .iter()
+                .any(|code| self.matchers.in_geosite(domain, code))
+            || self
+                .fakeip_ruleset_names
+                .iter()
+                .any(|name| self.matchers.in_ruleset(domain, name));
 
         if pool.is_whitelist() {
             !matched
@@ -256,149 +231,101 @@ impl DnsResolver {
         }
     }
 
-    /// Answer an A (1) or AAAA (28) question the way the DNS server does. In
-    /// fake-ip mode an A question gets a fake IP; in redir-host mode, and for
-    /// the names the fake-ip filter skips, upstream DNS is queried.
+    /// Answer a question the way the DNS server does.
     ///
     /// mihomo compat: dns/middleware.go newHandler — withHosts, withFakeIP,
-    /// withMapping and withResolver, composed in that order. All real
-    /// addresses answered are recorded in the ip_to_host mapping for reverse
-    /// lookups (withMapping).
-    ///
-    /// The answer's TTL is the upstream record's TTL, counted down on a cache
-    /// hit (resolver.go ExchangeContext → updateMsgTTL); only fake-ip answers
-    /// get a synthetic TTL (`fake-ip-ttl`, default 1) and hosts entries get 10
-    /// (middleware.go withHosts). Advertising a fixed TTL for real answers
-    /// makes clients pin a CDN address far longer than the CDN intends, so
-    /// they keep dialing an edge that has since stopped serving the name
-    /// (connection reset / certificate for another host).
-    async fn serve_ip(&self, domain: &str, qtype: u16) -> Result<Answer> {
-        // Check hosts map first (highest priority, like /etc/hosts)
-        if let Some(ip) = self.host_ip(domain) {
-            // mihomo compat: withHosts() answers both address families from a
-            // hosts entry — with nothing for the family it has no address of —
-            // and also records into the mapping.
-            let ips: Vec<IpAddr> = Some(ip)
-                .filter(|ip| ip.is_ipv4() == (qtype == TYPE_A))
-                .into_iter()
-                .collect();
-            for ip in &ips {
-                self.record_ip_mapping(*ip, domain);
-            }
-            return Ok(Answer {
-                rcode: 0,
-                ips,
-                ttl: 10,
-            });
+    /// withMapping and withResolver, composed in that order. This is
+    /// withHosts: an entry answers both address families, with nothing for
+    /// the one it has no address of, and is recorded for reverse lookups; an
+    /// alias is answered with a CNAME record and what its target gets.
+    async fn serve(&self, query: &Query) -> Result<Message> {
+        let name = &query.domain;
+        if !self.config.use_hosts || !query.is_ip_request() {
+            return self.serve_unpinned(query).await;
         }
-
-        // FakeIP mode: assign a fake IP — unless the domain is in the bypass filter.
-        // Bypassed domains (e.g. *.lan, geosite:cn, NTP servers, music services)
-        // get resolved to real IPs via upstream DNS instead.
-        //
-        // mihomo compat: middleware.go newHandler composes withFakeIP BEFORE
-        // withResolver, so the fake-ip pool is consulted ahead of the resolver's
-        // answer cache and is the only authority for non-bypassed domains. The
-        // cache lookup must NOT run first: `resolve_real_ip` (the rule-matching
-        // path, tunnel.go match()) caches REAL IPs under the same domain key,
-        // and a cache-first order hands those real IPs back to DNS clients —
-        // fake-ip silently stops applying to every domain that ever matched an
-        // IP rule, and the client then caches a CDN address for the full TTL.
-        if let Some(ref pool) = self.fakeip {
-            if !self.should_bypass_fakeip(domain) {
-                // mihomo compat: FakeIP allocations are NOT cached in the DNS
-                // cache and NOT recorded in ip_to_host (withFakeIP answers
-                // before withMapping runs). They are already stored in the
-                // FakeIP pool, the single source of truth for its
-                // domain <-> IP mapping. An AAAA question has no pool to draw
-                // from (no fake-ip-range6: `fakePool6 == nil`) and gets an
-                // empty answer.
-                if qtype != TYPE_A {
-                    return Ok(Answer::empty());
+        if query.qtype == TYPE_CNAME {
+            return match self.hosts.alias(name) {
+                Some(target) => Message::alias(query, target, None),
+                None => self.serve_unpinned(query).await,
+            };
+        }
+        match self.hosts.search(name) {
+            Some(Host::Ips(mut ips)) => {
+                ips.retain(|ip| ip.is_ipv4() == (query.qtype == TYPE_A));
+                for ip in &ips {
+                    self.record_ip_mapping(*ip, name);
                 }
-                return Ok(Answer {
-                    rcode: 0,
-                    ips: vec![pool.allocate(domain)],
-                    ttl: FAKEIP_TTL,
-                });
+                Ok(Message::new(query, 0, &ips, HOSTS_TTL))
             }
+            Some(Host::Alias(target)) => {
+                let renamed = Query::new(&target, query.qtype)?;
+                let reply = self.serve_unpinned(&renamed).await?;
+                Message::alias(query, &target, Some(&reply))
+            }
+            None => self.serve_unpinned(query).await,
+        }
+    }
+
+    /// Answer a question `hosts` has nothing on: with a fake IP, or from the
+    /// nameservers in redir-host mode and for names the fake-ip filter skips
+    /// (*.lan, geosite:cn, NTP servers, ...).
+    ///
+    /// The TTL of a real answer is the nameserver's, counted down while it is
+    /// cached; only fake IPs get a synthetic one. A fixed TTL for real answers
+    /// would make clients pin a CDN address far longer than the CDN intends:
+    /// they would keep dialing an edge that has since stopped serving the name
+    /// (connection reset / certificate for another host).
+    async fn serve_unpinned(&self, query: &Query) -> Result<Message> {
+        let name = &query.domain;
+        // mihomo compat: middleware.go newHandler composes withFakeIP BEFORE
+        // withResolver, so the fake-ip pool is consulted ahead of the
+        // resolver's cache and is the only authority for names the filter
+        // does not skip. A cache-first order would hand out the real IPs
+        // rules had looked up, and fake-ip would silently stop applying to
+        // every domain that ever matched an IP rule.
+        let is_faked = matches!(query.qtype, TYPE_A | TYPE_AAAA | TYPE_SVCB | TYPE_HTTPS);
+        if !self.fakeip.is_empty() && is_faked && !self.should_bypass_fakeip(name) {
+            // A family without a range gets nothing, nor does an SVCB/HTTPS
+            // question, so that clients fall back to the addresses.
+            let pool = self.fakeip.iter().find(|pool| match query.qtype {
+                TYPE_A => !pool.is_ipv6(),
+                // mihomo compat: enhancer.go NewEnhancer.
+                TYPE_AAAA => pool.is_ipv6() && self.config.ipv6,
+                _ => false,
+            });
+            let ip = pool.map(|pool| pool.allocate(name));
+            let ttl = self.config.fake_ip_ttl.max(1);
+            return Ok(Message::new(query, 0, ip.as_slice(), ttl));
         }
 
         // mihomo compat: middleware.go withResolver — "return a empty AAAA msg
         // when ipv6 disabled".
-        if qtype == TYPE_AAAA && !self.config.ipv6 {
-            return Ok(Answer::empty());
+        if query.qtype == TYPE_AAAA && !self.config.ipv6 {
+            return Ok(Message::empty(query));
         }
 
-        // Filtered domain or redir-host mode: the resolver's answer.
-        let answer = self.exchange(domain, qtype).await?;
+        let reply = self.upstreams.main.exchange(query, &self.matchers).await?;
         // mihomo compat: withMapping() records every address answered to a
         // client, whether the resolver had the answer cached or not. In
         // fake-ip mode `fake-ip-disable-mapping` leaves it out (newHandler).
-        if !(self.fakeip.is_some() && self.config.fake_ip_disable_mapping) {
-            for ip in &answer.ips {
-                self.record_ip_mapping(*ip, domain);
+        let is_mapped = self.fakeip.is_empty() || !self.config.fake_ip_disable_mapping;
+        if query.is_ip_request() && is_mapped {
+            for ip in reply.ips() {
+                self.record_ip_mapping(ip, name);
             }
         }
-        Ok(answer)
+        Ok(reply)
     }
 
-    /// Put a question to the resolver itself — its answer cache and its
-    /// nameservers, past hosts and fake-ip — and return the raw reply.
+    /// Put a question to the resolver itself — its cache and its nameservers,
+    /// past hosts and fake-ip — and return the raw reply.
     ///
     /// mihomo compat: hub/route/dns.go queryDNS, which exchanges the message
     /// with `resolver.DefaultResolver`.
     pub async fn query(&self, domain: &str, qtype: u16) -> Result<Vec<u8>> {
-        match qtype {
-            TYPE_A | TYPE_AAAA => {
-                let answer = self.exchange(domain, qtype).await?;
-                let query = Query {
-                    id: 0,
-                    domain: domain.to_string(),
-                    qtype,
-                    edns0: None,
-                };
-                Ok(build_dns_response(&query, &answer, None))
-            }
-            _ => {
-                let query = upstream::build_dns_query(domain, qtype);
-                self.forward_raw_query(&query, true).await
-            }
-        }
-    }
-
-    /// The `hosts` entry for a name, if it has one.
-    fn host_ip(&self, domain: &str) -> Option<IpAddr> {
-        if self.hosts.is_empty() {
-            return None;
-        }
-        self.hosts.get(&domain.to_lowercase()).copied()
-    }
-
-    /// Answer an A/AAAA question from the resolver proper: the answer cache,
-    /// then the upstream nameservers, whose reply is cached — an NXDOMAIN or
-    /// empty one just like addresses.
-    ///
-    /// mihomo compat: dns/resolver.go ExchangeContext. A reply is cached for
-    /// the smallest TTL among its records (dns/util.go putMsgToCache), so a
-    /// negative answer lives as long as the SOA it came with.
-    async fn exchange(&self, domain: &str, qtype: u16) -> Result<Answer> {
-        let key: Cow<str> = match qtype {
-            TYPE_AAAA => format!("AAAA:{domain}").into(),
-            _ => domain.into(),
-        };
-        if let Some(answer) = self.cache.get(&key) {
-            return Ok(answer);
-        }
-
-        // mihomo compat: resolver.go — nameserver-policy is consulted before
-        // the main/fallback tiers for every query; a hit is used directly.
-        let answer = match self.policy_servers(&self.config.nameserver_policy, domain) {
-            Some(servers) => upstream::resolve_via(domain, &servers, qtype).await?,
-            None => upstream::resolve_qtype(domain, &self.config, qtype).await?,
-        };
-        self.cache.insert(key.into_owned(), &answer);
-        Ok(answer)
+        let query = Query::new(domain, qtype)?;
+        let reply = self.upstreams.main.exchange(&query, &self.matchers).await?;
+        Ok(reply.as_bytes().to_vec())
     }
 
     /// Resolve a domain to a REAL IP, never a FakeIP.
@@ -410,155 +337,18 @@ impl DnsResolver {
     /// this, `GEOIP,CN,DIRECT` can never match domain traffic under fake-ip and
     /// domestic connections leak through the proxy catch-all.
     ///
-    /// Mirrors `serve_ip()` minus the FakeIP-allocate branch: hosts → DNS cache
-    /// → upstream (with fallback + GeoIP anti-poison), caching the real result.
-    /// Used solely for rule matching; the dial path still uses the domain.
+    /// It goes through the Resolver's own cache and never reaches the
+    /// enhancer mapping — only the DNS *server* middleware (withMapping /
+    /// withHosts) populates ip→host. Recording here would map every CDN
+    /// address to whichever domain resolved to it last, and preHandleMetadata
+    /// would then rewrite an unrelated connection's host to that domain (wrong
+    /// SNI → wrong certificate).
     pub async fn resolve_real_ip(&self, domain: &str) -> Result<IpAddr> {
-        // IP literal — return as-is.
-        if let Ok(ip) = domain.parse::<IpAddr>() {
-            return Ok(ip);
-        }
-
-        // Hosts map first (highest priority, like /etc/hosts).
-        if let Some(ip) = self.host_ip(domain) {
-            return Ok(ip);
-        }
-
-        // The resolver's answer: DNS cache, then upstream for a real IP (full
-        // fallback + anti-poison pipeline).
-        //
-        // mihomo compat: this mirrors `resolver.ResolveIP` called from tunnel.go
-        // match(), which goes through the Resolver's own message cache and never
-        // reaches the enhancer mapping — only the DNS *server* middleware
-        // (withMapping / withHosts) populates ip→host. Recording here would map
-        // every CDN address to whichever domain resolved to it last, and
-        // preHandleMetadata would then rewrite an unrelated connection's host to
-        // that domain (wrong SNI → wrong certificate).
-        self.exchange(domain, TYPE_A).await?.first_ip(domain)
+        let ips = self.lookup(&self.upstreams.main, domain).await?;
+        any_of(&ips).ok_or_else(|| anyhow::anyhow!("couldn't find ip: {domain}"))
     }
 
-    /// Reverse-lookup: given an IP, return the original domain.
-    ///
-    /// mihomo compat: matches enhancer.go FindHostByIP() — checks FakeIP pool
-    /// first (authoritative for FakeIP range), then the general ip_to_host
-    /// mapping (for redir-host mode + real IP logging).
-    pub fn reverse_lookup(&self, ip: &IpAddr) -> Option<String> {
-        // Check FakeIP pool first (authoritative for FakeIP range)
-        if let Some(ref pool) = self.fakeip {
-            if let Some(domain) = pool.lookup_domain(ip) {
-                return Some(domain);
-            }
-        }
-        // Check the general IP→host mapping (for redir-host mode + logging)
-        self.ip_to_host.lock().get(ip)
-    }
-
-    /// mihomo compat: withMapping() in dns/middleware.go.
-    fn record_ip_mapping(&self, ip: IpAddr, domain: &str) {
-        // mihomo compat: withMapping skips answers that are not global unicast
-        // (`if !ip.IsGlobalUnicast() { continue }`) — an ad-blocking upstream
-        // that answers 0.0.0.0/127.0.0.1 must not claim the reverse mapping for
-        // those addresses and rewrite unrelated connections' hosts.
-        if !is_global_unicast(&ip) {
-            return;
-        }
-        self.ip_to_host.lock().set(ip, domain);
-    }
-
-    /// Manually insert an IP→domain mapping.
-    /// mihomo compat: sniffer's InsertHostByIP hook; not yet wired.
-    #[allow(dead_code)]
-    pub fn insert_host_by_ip(&self, ip: IpAddr, host: &str) {
-        self.record_ip_mapping(ip, host);
-    }
-
-    /// Query upstream DNS servers for a real IP.
-    /// Returns only the first address (the others and the TTL are discarded).
-    pub async fn query_upstream(&self, domain: &str) -> Result<IpAddr> {
-        upstream::resolve(domain, &self.config)
-            .await?
-            .first_ip(domain)
-    }
-
-    /// Whether fake-ip mode is active.
-    pub fn fakeip_enabled(&self) -> bool {
-        self.fakeip.is_some()
-    }
-
-    /// Forward a raw DNS query (non-A/AAAA types) to the first plain-UDP main
-    /// nameserver and return the raw response.
-    /// mihomo compat: middleware.go withResolver relays other query types to
-    /// the upstream unchanged.
-    ///
-    /// A truncated reply is asked again over TCP (dns/client.go) when the
-    /// client came over TCP itself (`tcp_client`). A UDP client gets the
-    /// truncated reply as it is: it could not take the full one either, and
-    /// its TC bit sends the client to TCP.
-    pub async fn forward_raw_query(&self, query: &[u8], tcp_client: bool) -> Result<Vec<u8>> {
-        let server = upstream::plain_udp_server(&self.config)
-            .ok_or_else(|| anyhow::anyhow!("no plain-UDP nameserver for passthrough"))?;
-        let response = upstream::exchange_udp(server, query).await?;
-        if tcp_client && upstream::is_truncated(&response) {
-            return upstream::exchange_tcp(server, query).await;
-        }
-        Ok(response)
-    }
-
-    /// Find the servers a nameserver policy assigns to a domain, in config
-    /// order.
-    /// mihomo compat: config.go parseNameServerPolicy — keys may be
-    /// comma-separated lists and support `geosite:`/`rule-set:` prefixes
-    /// (checked via the wired rule-engine checkers) plus domain patterns
-    /// (exact / `+.` / `*.`).
-    fn policy_servers(&self, policy: &serde_yaml::Mapping, domain: &str) -> Option<Vec<String>> {
-        if policy.is_empty() {
-            return None;
-        }
-        upstream::find_nameserver_policy(domain, policy, |pattern, domain| {
-            if let Some(code) = pattern.strip_prefix("geosite:") {
-                self.geosite_checker
-                    .as_ref()
-                    .is_some_and(|c| c(domain, code))
-            } else if let Some(name) = pattern.strip_prefix("rule-set:") {
-                self.ruleset_checker
-                    .as_ref()
-                    .is_some_and(|c| c(domain, name))
-            } else {
-                upstream::domain_pattern_match(pattern, domain)
-            }
-        })
-    }
-
-    /// Look up `domain` in the proxy-DNS cache. Returns `Some(Ok)` on a live
-    /// positive entry, `Some(Err)` on a live negative entry, `None` on a miss
-    /// (stale entries are removed). `label` distinguishes the debug logs.
-    fn proxy_dns_cache_lookup(&self, domain: &str, label: &str) -> Option<Result<IpAddr>> {
-        const PROXY_DNS_TTL_OK: Duration = Duration::from_secs(120);
-        const PROXY_DNS_TTL_FAIL: Duration = Duration::from_secs(10);
-
-        let entry = self.proxy_dns_cache.get(domain)?;
-        let (ip, created) = *entry;
-        let ttl = if ip.is_unspecified() {
-            PROXY_DNS_TTL_FAIL // negative cache entry
-        } else {
-            PROXY_DNS_TTL_OK
-        };
-        if created.elapsed() < ttl {
-            if ip.is_unspecified() {
-                return Some(Err(anyhow::anyhow!(
-                    "DNS resolution for proxy server '{domain}' failed (cached negative result)"
-                )));
-            }
-            debug!("DNS proxy-server cache hit{}: {} -> {}", label, domain, ip);
-            return Some(Ok(ip));
-        }
-        // Expired — remove stale entry
-        drop(entry);
-        self.proxy_dns_cache.remove(domain);
-        None
-    }
-
-    /// Resolve a proxy server hostname.
+    /// Resolve the host of a proxy server.
     ///
     /// mihomo compat: hub/executor/executor.go updateDNS — the resolver for
     /// proxy server hosts is the dedicated one only when
@@ -569,107 +359,117 @@ impl DnsResolver {
     /// like any other lookup. `default-nameserver` is never asked: it only
     /// bootstraps the hostnames of nameservers. Whatever the nameservers
     /// answer is used as is.
-    ///
-    /// Results are cached for 120s (success) or 10s (failure) and concurrent
-    /// queries for the same domain are deduplicated via per-domain mutex to
-    /// prevent DNS storms during health checks / retries.
-    pub async fn resolve_proxy_server(&self, domain: &str) -> Result<IpAddr> {
-        // If it's already an IP literal, just parse it
-        if let Ok(ip) = domain.parse::<IpAddr>() {
-            return Ok(ip);
-        }
-
-        // Check cache first
-        if let Some(result) = self.proxy_dns_cache_lookup(domain, "") {
-            return result;
-        }
-
-        // Singleflight: acquire per-domain mutex to dedup concurrent queries.
-        // Only one task actually queries upstream; others wait for the result.
-        let mutex = self
-            .proxy_dns_inflight
-            .entry(domain.to_string())
-            .or_insert_with(|| Arc::new(TokioMutex::new(())))
-            .clone();
-
-        let _guard = mutex.lock().await;
-
-        // Re-check cache after acquiring lock (another task may have populated it)
-        if let Some(result) = self.proxy_dns_cache_lookup(domain, " (after dedup)") {
-            return result;
-        }
-
-        // Actually resolve
-        let result = if self.config.proxy_server_nameserver.is_empty() {
-            self.resolve_real_ip(domain).await
-        } else {
-            self.resolve_via_proxy_nameservers(domain).await
-        };
-
-        match &result {
-            Ok(ip) => {
-                // Cache successful result (120s)
-                self.proxy_dns_cache
-                    .insert(domain.to_string(), (*ip, Instant::now()));
-            }
-            Err(_) => {
-                // Negative cache (10s) — prevents repeated failed queries
-                // Uses 0.0.0.0 as sentinel for "failed"
-                self.proxy_dns_cache.insert(
-                    domain.to_string(),
-                    (IpAddr::V4(Ipv4Addr::UNSPECIFIED), Instant::now()),
-                );
-            }
-        }
-
-        result
+    pub async fn resolve_proxy_server(&self, host: &str) -> Result<Vec<IpAddr>> {
+        let upstream = self.upstreams.proxy_server.as_ref();
+        self.lookup(upstream.unwrap_or(&self.upstreams.main), host)
+            .await
     }
 
-    /// Resolve through the dedicated proxy-server resolver: `hosts`, then the
-    /// `proxy-server-nameserver-policy` servers for the name or, without a
-    /// policy hit, `proxy-server-nameserver`.
-    async fn resolve_via_proxy_nameservers(&self, domain: &str) -> Result<IpAddr> {
-        // mihomo compat: component/resolver/resolver.go LookupIPWithResolver
-        // searches the hosts before it asks whichever resolver it was given.
-        if let Some(ip) = self.host_ip(domain) {
-            return Ok(ip);
+    /// Resolve a host DIRECT dials: through `direct-nameserver` when it is
+    /// configured, else like any other name.
+    ///
+    /// mihomo compat: adapter/outbound/direct.go — `DirectHostResolver`.
+    pub async fn resolve_direct(&self, host: &str) -> Result<Vec<IpAddr>> {
+        let upstream = self.upstreams.direct.as_ref();
+        self.lookup(upstream.unwrap_or(&self.upstreams.main), host)
+            .await
+    }
+
+    /// Whether DIRECT has nameservers of its own.
+    pub fn has_direct_nameserver(&self) -> bool {
+        self.upstreams.direct.is_some()
+    }
+
+    /// The addresses of a host, at least one: those it is pinned to, else the
+    /// nameservers' answer.
+    ///
+    /// mihomo compat: component/resolver/resolver.go LookupIPWithResolver.
+    async fn lookup(&self, upstream: &Arc<Upstream>, host: &str) -> Result<Vec<IpAddr>> {
+        if let Ok(ip) = host.parse() {
+            return Ok(vec![ip]);
         }
-        let servers = self
-            .policy_servers(&self.config.proxy_server_nameserver_policy, domain)
-            .unwrap_or_else(|| self.config.proxy_server_nameserver.clone());
-        upstream::resolve_via(domain, &servers, TYPE_A)
-            .await?
-            .first_ip(domain)
+        if let Some(ips) = self.hosts.ips(host) {
+            return Ok(ips);
+        }
+        // mihomo compat: dns/resolver.go LookupIP — 0 stands for the default.
+        let ipv6_timeout = self.ipv6().then(|| match self.config.ipv6_timeout {
+            0 => Duration::from_millis(100),
+            ms => Duration::from_millis(ms),
+        });
+        upstream.lookup(host, &self.matchers, ipv6_timeout).await
+    }
+
+    /// Whether names are looked up for IPv6 addresses.
+    pub fn ipv6(&self) -> bool {
+        self.ipv6.load(Ordering::Relaxed)
+    }
+
+    /// Set the general `ipv6`; that of `dns` is about what clients are told.
+    ///
+    /// mihomo compat: component/resolver/resolver.go `DisableIPv6`.
+    pub fn set_ipv6(&self, enabled: bool) {
+        self.ipv6.store(enabled, Ordering::Relaxed);
+    }
+
+    /// The `hosts` entries.
+    pub fn hosts(&self) -> &Hosts {
+        &self.hosts
+    }
+
+    /// Reverse-lookup: given an IP, return the original domain.
+    ///
+    /// mihomo compat: matches enhancer.go FindHostByIP() — checks FakeIP pool
+    /// first (authoritative for FakeIP range), then the general ip_to_host
+    /// mapping (for redir-host mode + real IP logging).
+    pub fn reverse_lookup(&self, ip: &IpAddr) -> Option<String> {
+        // Check FakeIP pool first (authoritative for FakeIP range)
+        let faked = self.fakeip.iter().find_map(|pool| pool.lookup_domain(ip));
+        // Check the general IP→host mapping (for redir-host mode + logging)
+        faked.or_else(|| self.ip_to_host.lock().get(ip).cloned())
+    }
+
+    /// mihomo compat: withMapping() in dns/middleware.go.
+    fn record_ip_mapping(&self, ip: IpAddr, domain: &str) {
+        // mihomo compat: enhancer.go NewEnhancer — there is no mapping to
+        // write to in this mode.
+        if self.config.enhanced_mode == "normal" {
+            return;
+        }
+        // mihomo compat: withMapping skips answers that are not global unicast
+        // (`if !ip.IsGlobalUnicast() { continue }`) — an ad-blocking upstream
+        // that answers 0.0.0.0/127.0.0.1 must not claim the reverse mapping for
+        // those addresses and rewrite unrelated connections' hosts.
+        if !is_global_unicast(&ip) {
+            return;
+        }
+        self.ip_to_host.lock().insert(ip, domain.to_string());
+    }
+
+    /// Manually insert an IP→domain mapping.
+    /// mihomo compat: sniffer's InsertHostByIP hook; not yet wired.
+    #[allow(dead_code)]
+    pub fn insert_host_by_ip(&self, ip: IpAddr, host: &str) {
+        self.record_ip_mapping(ip, host);
     }
 
     /// Check if an IP is a fake IP.
     /// mihomo compat: enhancer.go IsFakeIP — the gateway (the TUN device
     /// address) and the broadcast address of the range are NOT fake IPs.
     pub fn is_fake_ip(&self, ip: &IpAddr) -> bool {
-        if let Some(ref pool) = self.fakeip {
-            return pool.is_fake_ip(ip);
-        }
-        false
+        self.fakeip.iter().any(|pool| pool.is_fake_ip(ip))
     }
 
-    /// Flush the DNS cache and IP→domain mapping.
+    /// Forget the answers of the nameservers. Clients go on using the
+    /// addresses they were given, whose names stay known.
+    ///
+    /// mihomo compat: dns/resolver.go ClearCache.
     pub fn flush_cache(&self) {
-        self.cache.clear();
-        self.flush_mapping();
-    }
-
-    /// Flush the IP→domain reverse mapping.
-    /// mihomo compat: clearing the mapping alongside the cache ensures
-    /// stale reverse lookups don't persist after a cache flush.
-    fn flush_mapping(&self) {
-        *self.ip_to_host.lock() = HostMapping::default();
+        self.upstreams.clear_cache();
     }
 
     /// Flush the FakeIP pool.
     pub fn flush_fakeip(&self) {
-        if let Some(ref pool) = self.fakeip {
-            pool.clear();
-        }
+        self.fakeip.iter().for_each(FakeIpPool::clear);
     }
 
     /// Carry cached state over from the previous resolver on config reload.
@@ -680,28 +480,27 @@ impl DnsResolver {
     /// fake IPs stay valid across reloads instead of being reassigned to
     /// other domains from offset zero.
     pub fn patch_from(&self, old: &DnsResolver) {
-        if let (Some(new_pool), Some(old_pool)) = (self.fakeip.as_ref(), old.fakeip.as_ref()) {
-            new_pool.clone_from(old_pool);
+        for pool in &self.fakeip {
+            let same_family = |old: &&FakeIpPool| old.is_ipv6() == pool.is_ipv6();
+            if let Some(old) = old.fakeip.iter().find(same_family) {
+                pool.clone_from(old);
+            }
         }
         // LruCache.CloneTo overwrites the target mapping wholesale.
         let mapping = old.ip_to_host.lock().clone();
         *self.ip_to_host.lock() = mapping;
     }
 
-    /// Save FakeIP mappings to disk.
-    pub fn save_fakeip(&self, path: &std::path::Path) -> Result<()> {
-        if let Some(ref pool) = self.fakeip {
-            pool.save(path)?;
-        }
-        Ok(())
+    /// Save FakeIP mappings to files in the directory `dir`.
+    pub fn save_fakeip(&self, dir: &Path) -> Result<()> {
+        let mut pools = self.fakeip.iter();
+        pools.try_for_each(|pool| pool.save(&dir.join(pool.file_name())))
     }
 
-    /// Load FakeIP mappings from disk.
-    pub fn load_fakeip(&self, path: &std::path::Path) -> Result<()> {
-        if let Some(ref pool) = self.fakeip {
-            pool.load(path)?;
-        }
-        Ok(())
+    /// Load FakeIP mappings from files in the directory `dir`.
+    pub fn load_fakeip(&self, dir: &Path) -> Result<()> {
+        let mut pools = self.fakeip.iter();
+        pools.try_for_each(|pool| pool.load(&dir.join(pool.file_name())))
     }
 }
 
@@ -709,10 +508,6 @@ impl DnsResolver {
 /// `resolver.SafeDnsPacketSize`: "safe size which is 1232 from
 /// https://dnsflagday.net/2020/, so 2048 is enough").
 pub const SAFE_DNS_PACKET_SIZE: usize = 2048;
-
-/// The UDP payload size our own EDNS0 OPT record advertises (mihomo
-/// dns/service.go): the fragmentation-safe one of https://dnsflagday.net/2020/.
-const EDNS0_UDP_SIZE: u16 = 1232;
 
 /// Process a raw DNS query packet and produce a raw DNS response packet.
 ///
@@ -727,48 +522,15 @@ pub async fn process_dns_query(
     resolver: &DnsResolver,
     udp_size_limit: Option<usize>,
 ) -> Option<Vec<u8>> {
-    let query = parse_dns_query(data)?;
-    let domain = query.domain.as_str();
-
-    let answer = match query.qtype {
-        TYPE_A | TYPE_AAAA => resolver.serve_ip(domain, query.qtype).await,
-        // mihomo compat: middleware.go withFakeIP — SVCB/HTTPS queries get an
-        // empty answer under fake-ip so clients fall back to A/AAAA.
-        TYPE_SVCB | TYPE_HTTPS
-            if resolver.fakeip_enabled() && !resolver.should_bypass_fakeip(domain) =>
-        {
-            Ok(Answer::empty())
-        }
-        // mihomo compat: every other query type (TXT/SRV/MX/PTR/...) passes
-        // through to the upstream unchanged (middleware.go withResolver →
-        // raw exchange) instead of being answered with a bogus A record.
-        _ => {
-            let tcp_client = udp_size_limit.is_none();
-            return Some(match resolver.forward_raw_query(data, tcp_client).await {
-                Ok(mut response) => {
-                    if let Some((_, dnssec_ok)) = query.edns0 {
-                        if edns0(&response).is_none() {
-                            append_edns0(&mut response, dnssec_ok);
-                        }
-                    }
-                    response
-                }
-                Err(e) => {
-                    debug!(
-                        "DNS passthrough failed for {} (type {}): {}",
-                        domain, query.qtype, e
-                    );
-                    build_dns_servfail(&query)
-                }
-            });
-        }
-    };
-
-    Some(match answer {
-        Ok(answer) => build_dns_response(&query, &answer, udp_size_limit),
+    let query = Query::parse(data)?;
+    Some(match resolver.serve(&query).await {
+        Ok(reply) => reply.reply_to(&query, udp_size_limit),
         Err(e) => {
-            debug!("DNS resolve failed for {}: {}", domain, e);
-            build_dns_servfail(&query)
+            debug!(
+                "[DNS Server] Exchange {} (type {}) failed: {}",
+                query.domain, query.qtype, e
+            );
+            Message::servfail(&query)
         }
     })
 }
@@ -804,14 +566,16 @@ pub async fn recreate_server(config: &DnsConfig, resolver: Arc<DnsResolver>) {
 
 /// mihomo compat: dns/server.go ReCreateServer — an unchanged address keeps
 /// the sockets and only swaps the resolver in (`SetService`); anything else
-/// stops the listener and, given an address and a resolver, binds anew.
+/// stops the listener and, given an address and a resolver, binds anew. So does
+/// one that lacks a socket: the port may be free by now. mihomo would have to
+/// be restarted.
 async fn recreate_listener(
     server: &mut Option<Listener>,
     addr: &str,
     service: Option<Arc<DnsResolver>>,
 ) {
     if let (Some(running), Some(service)) = (server.as_ref(), service.as_ref()) {
-        if running.address == addr {
+        if running.address == addr && running.tasks.len() == 2 {
             *running.service.write() = service.clone();
             return;
         }
@@ -832,20 +596,21 @@ async fn recreate_listener(
     if addr.is_empty() {
         return;
     }
-    let addrs = match listen_addrs(addr) {
-        Ok(addrs) => addrs,
+    let bind_addr = match listen::address(addr) {
+        Ok(bind_addr) => bind_addr,
         Err(e) => {
             error!("Start DNS server error: {}", e);
             return;
         }
     };
-    if addrs.is_empty() {
+    // mihomo compat: ReCreateServer listens on nothing for port "0".
+    if bind_addr.port() == 0 {
         return;
     }
 
     let service: Service = Arc::new(parking_lot::RwLock::new(service));
     let mut tasks = Vec::new();
-    match UdpSocket::bind(addrs.as_slice()).await {
+    match listen::UdpServer::bind(bind_addr) {
         Ok(socket) => {
             if let Ok(local) = socket.local_addr() {
                 info!("DNS server(UDP) listening at: {}", local);
@@ -854,7 +619,7 @@ async fn recreate_listener(
         }
         Err(e) => error!("Start DNS server(UDP) error: {}", e),
     }
-    match TcpListener::bind(addrs.as_slice()).await {
+    match listen::tcp(bind_addr) {
         Ok(listener) => {
             if let Ok(local) = listener.local_addr() {
                 info!("DNS server(TCP) listening at: {}", local);
@@ -870,42 +635,17 @@ async fn recreate_listener(
     });
 }
 
-/// The socket addresses to bind for `dns.listen`, in order of preference;
-/// none for port 0.
-///
-/// mihomo compat: dns/server.go ReCreateServer listens on nothing for port
-/// "0", and Go's listener takes a host-less address (":1053") for every
-/// address of the system: the dual-stack wildcard, or the IPv4 one where IPv6
-/// is unavailable.
-fn listen_addrs(addr: &str) -> Result<Vec<SocketAddr>> {
-    let addrs = match addr.strip_prefix(':') {
-        Some(port) => {
-            let port: u16 = port
-                .parse()
-                .map_err(|e| anyhow::anyhow!("invalid dns.listen address {addr}: {e}"))?;
-            vec![
-                SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)),
-                SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
-            ]
-        }
-        None => vec![addr
-            .parse()
-            .map_err(|e| anyhow::anyhow!("invalid dns.listen address {addr}: {e}"))?],
-    };
-    Ok(addrs.into_iter().filter(|addr| addr.port() != 0).collect())
-}
-
 /// DNS-over-UDP server: answers each datagram in its own task.
-async fn run_dns_udp_server(socket: UdpSocket, service: Service) {
+async fn run_dns_udp_server(socket: listen::UdpServer, service: Service) {
     // Replies come back through a channel so that this task alone holds the
     // socket: stopping the listener releases the port at once, whatever
     // queries are still in flight.
-    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(Vec<u8>, SocketAddr)>(64);
+    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel(64);
     let mut buf = vec![0u8; 4096];
     loop {
         tokio::select! {
             received = socket.recv_from(&mut buf) => {
-                let (n, src) = match received {
+                let (n, exchange) = match received {
                     Ok(v) => v,
                     Err(e) => {
                         error!("DNS UDP recv error: {}", e);
@@ -922,7 +662,7 @@ async fn run_dns_udp_server(socket: UdpSocket, service: Service) {
                     // into the client's advertised buffer size, nothing less.
                     match process_dns_query(&data, &resolver, Some(usize::MAX)).await {
                         Some(response) => {
-                            let _ = reply_tx.send((response, src)).await;
+                            let _ = reply_tx.send((response, exchange)).await;
                         }
                         None => {
                             debug!("Failed to parse DNS query (UDP)");
@@ -930,333 +670,132 @@ async fn run_dns_udp_server(socket: UdpSocket, service: Service) {
                     }
                 });
             }
-            Some((response, src)) = reply_rx.recv() => {
-                let _ = socket.send_to(&response, src).await;
+            Some((response, exchange)) = reply_rx.recv() => {
+                let _ = socket.reply(&response, &exchange).await;
             }
         }
     }
 }
 
-/// DNS-over-TCP server: accepts connections and handles DNS queries with
-/// 2-byte length prefix framing (RFC 1035 section 4.2.2).
+/// DNS-over-TCP server: answers each connection in its own task.
 async fn run_dns_tcp_server(listener: TcpListener, service: Service) {
     loop {
-        let (stream, peer) = match listener.accept().await {
-            Ok(v) => v,
-            Err(e) => {
-                error!("DNS TCP accept error: {}", e);
-                tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-                continue;
-            }
-        };
-
+        let (stream, peer) = listen::accept(&listener).await;
         let service = service.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_dns_tcp_connection(stream, &service).await {
+            let resolver = || service.read().clone();
+            let served = serve_stream(stream, resolver, TCP_FIRST_QUERY, TCP_NEXT_QUERY);
+            if let Err(e) = served.await {
                 debug!("DNS TCP connection from {} error: {}", peer, e);
             }
         });
     }
 }
 
-/// Handle a single DNS-over-TCP connection.
+/// How long a client of the DNS server may take for its first query, and for
+/// each one after a reply.
 ///
-/// DNS over TCP uses a 2-byte big-endian length prefix before each message.
-/// A single TCP connection can carry multiple queries (pipelining).
-async fn handle_dns_tcp_connection(
-    mut stream: tokio::net::TcpStream,
-    service: &Service,
+/// mihomo compat: github.com/miekg/dns server.go `dnsTimeout` and
+/// `tcpIdleTimeout`.
+const TCP_FIRST_QUERY: Duration = Duration::from_secs(2);
+const TCP_NEXT_QUERY: Duration = Duration::from_secs(8);
+
+/// Answer the queries that come over a stream, each after its length in two
+/// bytes (RFC 1035 section 4.2.2), until the client closes it or takes longer
+/// than allowed for the `first` or the `next` one.
+///
+/// The connection may outlive a reload, so `resolver` gives the resolver of
+/// the moment.
+pub async fn serve_stream(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    resolver: impl Fn() -> Arc<DnsResolver>,
+    first: Duration,
+    next: Duration,
 ) -> Result<()> {
-    loop {
-        // Read the 2-byte length prefix
-        let mut len_buf = [0u8; 2];
-        match stream.read_exact(&mut len_buf).await {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                // Client closed the connection
-                return Ok(());
-            }
-            Err(e) => return Err(e.into()),
-        }
-
-        let msg_len = u16::from_be_bytes(len_buf) as usize;
-        if msg_len == 0 {
-            return Ok(()); // Invalid length, close connection
-        }
-
-        // Read the DNS message
-        let mut msg_buf = vec![0u8; msg_len];
-        stream.read_exact(&mut msg_buf).await?;
-
-        // Process the query — the connection may outlive a reload, so with
-        // the resolver of the moment.
-        let resolver = service.read().clone();
-        let response = match process_dns_query(&msg_buf, &resolver, None).await {
-            Some(response) => response,
-            None => {
-                debug!("Failed to parse DNS query (TCP)");
-                continue;
-            }
+    let mut patience = first;
+    while let Some(query) = timeout(patience, read_query(&mut stream)).await?? {
+        patience = next;
+        let Some(reply) = process_dns_query(&query, &resolver(), None).await else {
+            debug!("Failed to parse DNS query (TCP)");
+            continue;
         };
-
-        // Write 2-byte length prefix + response
-        let resp_len = (response.len() as u16).to_be_bytes();
-        stream.write_all(&resp_len).await?;
-        stream.write_all(&response).await?;
+        // In one piece: the second of two small writes would wait for the
+        // client to acknowledge the first.
+        let len = (reply.len() as u16).to_be_bytes();
+        let framed = [&len, reply.as_slice()].concat();
+        timeout(patience, stream.write_all(&framed)).await??;
     }
+    Ok(())
 }
 
-/// The parts of a client query its reply is built from.
-struct Query {
-    id: u16,
-    domain: String,
-    qtype: u16,
-    /// The client's EDNS0 OPT record, if it sent one: (UDP payload size, DO bit).
-    edns0: Option<(u16, bool)>,
-}
-
-/// Minimal DNS query parser (extracts question domain and type, and EDNS0).
-fn parse_dns_query(data: &[u8]) -> Option<Query> {
-    if data.len() < 12 {
-        return None;
-    }
-
-    let id = u16::from_be_bytes([data[0], data[1]]);
-
-    // Parse question section
-    let mut pos = 12;
-    let mut domain_parts = Vec::new();
-
-    loop {
-        if pos >= data.len() {
-            return None;
-        }
-        let len = data[pos] as usize;
-        if len == 0 {
-            pos += 1;
-            break;
-        }
-        if pos + 1 + len > data.len() {
-            return None;
-        }
-        domain_parts.push(String::from_utf8_lossy(&data[pos + 1..pos + 1 + len]).to_string());
-        pos += 1 + len;
-    }
-
-    if pos + 4 > data.len() {
-        return None;
-    }
-
-    let qtype = u16::from_be_bytes([data[pos], data[pos + 1]]);
-    let domain = domain_parts.join(".");
-
-    Some(Query {
-        id,
-        domain,
-        qtype,
-        edns0: edns0(data),
-    })
-}
-
-/// The EDNS0 OPT record of a DNS message, if it has one: (UDP payload size,
-/// DO bit).
-///
-/// mihomo compat: miekg/dns Msg.IsEdns0 — any OPT record in the additional
-/// section will do.
-fn edns0(message: &[u8]) -> Option<(u16, bool)> {
-    if message.len() < 12 {
-        return None;
-    }
-    let count = |at: usize| u16::from_be_bytes([message[at], message[at + 1]]) as usize;
-
-    let mut pos = 12;
-    for _ in 0..count(4) {
-        pos = upstream::skip_dns_name(message, pos).ok()? + 4;
-    }
-
-    let additional_from = count(6) + count(8);
-    let mut opt = None;
-    for index in 0..additional_from + count(10) {
-        let Ok(fixed) = upstream::skip_dns_name(message, pos) else {
-            break;
-        };
-        let Some(header) = message.get(fixed..fixed + 10) else {
-            break;
-        };
-        // An OPT record keeps the payload size in CLASS and the DO bit on top
-        // of the third TTL byte (RFC 6891).
-        if index >= additional_from && u16::from_be_bytes([header[0], header[1]]) == TYPE_OPT {
-            opt = Some((
-                u16::from_be_bytes([header[2], header[3]]),
-                header[6] & 0x80 != 0,
-            ));
-        }
-        pos = fixed + 10 + u16::from_be_bytes([header[8], header[9]]) as usize;
-    }
-    opt
-}
-
-/// Append our own EDNS0 OPT record to a reply.
-///
-/// mihomo compat: dns/service.go ServeMsg — "if the client asked with an OPT,
-/// reply with our own OPT": `r.SetEdns0(1232, reqOpt.Do())` on any reply that
-/// does not carry one. OPT is a per-hop pseudo-record (RFC 6891).
-fn append_edns0(reply: &mut Vec<u8>, dnssec_ok: bool) {
-    reply.push(0); // Root name
-    reply.extend_from_slice(&TYPE_OPT.to_be_bytes());
-    reply.extend_from_slice(&EDNS0_UDP_SIZE.to_be_bytes()); // CLASS: payload size
-    reply.extend_from_slice(&[0, 0, if dnssec_ok { 0x80 } else { 0 }, 0]); // TTL: flags
-    reply.extend_from_slice(&[0, 0]); // No options
-    let additional = u16::from_be_bytes([reply[10], reply[11]]) + 1;
-    reply[10..12].copy_from_slice(&additional.to_be_bytes());
-}
-
-/// mihomo compat: FakeIP responses use TTL=1.
-const FAKEIP_TTL: u32 = 1;
-
-/// mihomo compat: Go's `netip.Addr.IsGlobalUnicast` — everything except the
-/// unspecified address, the IPv4 broadcast address, loopback, multicast and
-/// link-local unicast. RFC1918 private addresses ARE global unicast in Go.
-fn is_global_unicast(ip: &IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            !v4.is_unspecified()
-                && !v4.is_broadcast()
-                && !v4.is_loopback()
-                && !v4.is_multicast()
-                && !v4.is_link_local()
-        }
-        IpAddr::V6(v6) => {
-            !v6.is_unspecified()
-                && !v6.is_loopback()
-                && !v6.is_multicast()
-                // fe80::/10 — `is_unicast_link_local` is still unstable
-                && (v6.segments()[0] & 0xffc0) != 0xfe80
-        }
-    }
-}
-
-/// Build the reply carrying an answer: its response code and one record per
-/// address of the question's type (none makes it a NODATA / NXDOMAIN reply),
-/// plus our EDNS0 OPT record when the client sent one.
-/// The question type must match the original query.
-/// mihomo compat: browsers send both A and AAAA queries; mismatched responses get discarded.
-fn build_dns_response(query: &Query, answer: &Answer, udp_size_limit: Option<usize>) -> Vec<u8> {
-    let mut ips: Vec<&IpAddr> = answer
-        .ips
-        .iter()
-        .filter(|ip| ip.is_ipv4() == (query.qtype == TYPE_A))
-        .collect();
-
-    // Header and question section — must echo back the ORIGINAL query type
-    let mut response = begin_dns_response(query, answer.rcode);
-
-    // mihomo compat: dns/server.go ServeDNS → miekg/dns Msg.Truncate — "fit
-    // the reply into the client's advertised buffer size, setting the TC bit
-    // if records must be dropped; 512 when no OPT present".
-    let size = match udp_size_limit {
-        Some(limit) => {
-            let advertised = query.edns0.map_or(512, |(size, _)| size as usize);
-            limit.min(advertised).max(512)
-        }
-        // What the 2-byte length prefix of a stream transport can frame.
-        None => u16::MAX as usize,
+/// The next query, or nothing at the end of the stream.
+async fn read_query(stream: &mut (impl AsyncRead + Unpin)) -> std::io::Result<Option<Vec<u8>>> {
+    let len = match stream.read_u16().await {
+        Ok(0) => return Ok(None),
+        Ok(len) => len,
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
     };
-    let opt_len = if query.edns0.is_some() { 11 } else { 0 };
-    let record_len = if query.qtype == TYPE_A { 16 } else { 28 };
-    let room = size.saturating_sub(response.len() + opt_len) / record_len;
-    if ips.len() > room {
-        ips.truncate(room);
-        response[2] |= 0x02; // TC
-    }
-
-    // Answer section
-    response[6..8].copy_from_slice(&(ips.len() as u16).to_be_bytes());
-    for ip in ips {
-        response.extend_from_slice(&[0xc0, 0x0c]); // Name pointer to question
-        match ip {
-            IpAddr::V4(ipv4) => {
-                response.extend_from_slice(&[0x00, 0x01]); // Type A
-                response.extend_from_slice(&[0x00, 0x01]); // Class IN
-                response.extend_from_slice(&answer.ttl.to_be_bytes());
-                response.extend_from_slice(&[0x00, 0x04]);
-                response.extend_from_slice(&ipv4.octets());
-            }
-            IpAddr::V6(ipv6) => {
-                response.extend_from_slice(&[0x00, 0x1c]); // Type AAAA
-                response.extend_from_slice(&[0x00, 0x01]); // Class IN
-                response.extend_from_slice(&answer.ttl.to_be_bytes());
-                response.extend_from_slice(&[0x00, 0x10]);
-                response.extend_from_slice(&ipv6.octets());
-            }
-        }
-    }
-
-    if let Some((_, dnssec_ok)) = query.edns0 {
-        append_edns0(&mut response, dnssec_ok);
-    }
-
-    response
-}
-
-/// Start a reply: the header, with no records yet, and the echoed question.
-fn begin_dns_response(query: &Query, rcode: u8) -> Vec<u8> {
-    let mut response = Vec::with_capacity(128);
-    response.extend_from_slice(&query.id.to_be_bytes());
-    response.extend_from_slice(&[0x81, 0x80 | rcode]); // Flags: response, recursion desired+available
-    response.extend_from_slice(&[0x00, 0x01]); // Questions: 1
-    response.extend_from_slice(&[0x00; 6]); // Answers, authority, additional: 0
-    append_dns_question(&mut response, &query.domain, query.qtype);
-    response
-}
-
-/// Append the question section for `domain`/`qtype` (class IN).
-fn append_dns_question(response: &mut Vec<u8>, domain: &str, qtype: u16) {
-    for part in domain.split('.') {
-        response.push(part.len() as u8);
-        response.extend_from_slice(part.as_bytes());
-    }
-    response.push(0);
-    response.extend_from_slice(&qtype.to_be_bytes());
-    response.extend_from_slice(&[0x00, 0x01]); // Class IN
-}
-
-/// Build a DNS SERVFAIL response.
-/// mihomo compat: server.go — the reply echoes the question section (some
-/// stub resolvers discard question-less replies and retry until timeout).
-fn build_dns_servfail(query: &Query) -> Vec<u8> {
-    begin_dns_response(query, 2)
+    let mut query = vec![0; len.into()];
+    stream.read_exact(&mut query).await?;
+    Ok(Some(query))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::upstream::test_support::{nameserver, reply, truncating_nameserver};
+    use super::message::skip_name;
+    use super::upstream::test_support::{
+        counting_nameserver, nameserver, reply, truncating_nameserver,
+    };
     use super::*;
-    use std::net::Ipv4Addr;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::common::listen::test_support::free_addr;
+    use futures_util::FutureExt;
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::sync::atomic::AtomicUsize;
+    use tokio::net::UdpSocket;
+
+    /// A nameserver every lookup fails with.
+    const NO_NAMESERVER: &str = "dhcp://eth0";
+
+    /// Helper: redir-host mode with one nameserver.
+    fn redir_host(nameserver: &str) -> DnsConfig {
+        DnsConfig {
+            enable: true,
+            nameserver: vec![nameserver.to_string()],
+            ..Default::default()
+        }
+    }
+
+    /// Helper: fake-ip mode over 198.18.0.0/16 with an empty filter.
+    fn fake_ip(nameserver: &str) -> DnsConfig {
+        DnsConfig {
+            enhanced_mode: "fake-ip".to_string(),
+            fake_ip_range: "198.18.0.0/16".to_string(),
+            fake_ip_filter: Vec::new(),
+            ..redir_host(nameserver)
+        }
+    }
+
+    /// Helper: the resolver of a config, with the YAML `hosts`.
+    fn resolver(config: DnsConfig, hosts: &str) -> DnsResolver {
+        DnsResolver::with_hosts(&config, &serde_yaml::from_str(hosts).unwrap())
+            .now_or_never()
+            .expect("building a resolver waits for nothing")
+            .unwrap()
+    }
 
     /// Helper: create a minimal DnsResolver for testing (no FakeIP, no upstream).
     fn test_resolver() -> DnsResolver {
-        DnsResolver {
-            config: DnsConfig::default(),
-            cache: DnsCache::new(100),
-            fakeip: None,
-            hosts: std::collections::HashMap::new(),
-            fakeip_geosite_codes: Vec::new(),
-            geosite_checker: None,
-            fakeip_ruleset_names: Vec::new(),
-            ruleset_checker: None,
-            ip_to_host: parking_lot::Mutex::default(),
-            proxy_dns_cache: DashMap::new(),
-            proxy_dns_inflight: DashMap::new(),
-        }
+        resolver(redir_host(NO_NAMESERVER), "{}")
     }
 
     /// Helper: fake-ip resolver over the given range with an empty filter.
     fn fakeip_resolver_over(range: &str) -> DnsResolver {
-        let mut r = test_resolver();
-        r.fakeip = Some(FakeIpPool::new(range, &[], "blacklist").unwrap());
-        r
+        let config = DnsConfig {
+            fake_ip_range: range.to_string(),
+            ..fake_ip(NO_NAMESERVER)
+        };
+        resolver(config, "{}")
     }
 
     /// Helper: fake-ip resolver over 198.18.0.0/16 with an empty filter.
@@ -1264,25 +803,40 @@ mod tests {
         fakeip_resolver_over("198.18.0.0/16")
     }
 
+    /// Helper: what the DNS server has for a question.
+    async fn serve(resolver: &DnsResolver, domain: &str, qtype: u16) -> Message {
+        let query = Query::new(domain, qtype).unwrap();
+        resolver.serve(&query).await.unwrap()
+    }
+
     /// Helper: a client query, with an EDNS0 OPT record of the given
     /// (UDP payload size, DO bit) if any.
     fn client_query(domain: &str, qtype: u16, edns0: Option<(u16, bool)>) -> Vec<u8> {
-        let mut query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0];
-        query.push(edns0.is_some() as u8);
-        append_dns_question(&mut query, domain, qtype);
+        let mut query = Query::new(domain, qtype).unwrap().with_id(0x1234);
         if let Some((size, dnssec_ok)) = edns0 {
-            query.push(0);
-            query.extend_from_slice(&TYPE_OPT.to_be_bytes());
+            query[11] = 1;
+            query.extend_from_slice(&[0, 0, 41]); // Root name, OPT
             query.extend_from_slice(&size.to_be_bytes());
             query.extend_from_slice(&[0, 0, if dnssec_ok { 0x80 } else { 0 }, 0, 0, 0]);
         }
         query
     }
 
+    /// Helper: the (UDP payload size, DO bit) of the OPT record that ends a
+    /// reply, if it has one.
+    fn edns0(reply: &[u8]) -> Option<(u16, bool)> {
+        if reply[10..12] == [0, 0] {
+            return None;
+        }
+        let opt = &reply[reply.len() - 11..];
+        assert_eq!(&opt[..3], [0, 0, 41]);
+        Some((u16::from_be_bytes([opt[3], opt[4]]), opt[7] & 0x80 != 0))
+    }
+
     /// Helper: the response code and the answer addresses of a reply built by
     /// `process_dns_query`.
     fn decode(reply: &[u8]) -> (u8, Vec<IpAddr>) {
-        let mut pos = upstream::skip_dns_name(reply, 12).unwrap() + 4;
+        let mut pos = skip_name(reply, 12).unwrap() + 4;
         let mut ips = Vec::new();
         for _ in 0..u16::from_be_bytes([reply[6], reply[7]]) {
             let rdlen = u16::from_be_bytes([reply[pos + 10], reply[pos + 11]]) as usize;
@@ -1296,20 +850,9 @@ mod tests {
         (reply[3] & 0x0f, ips)
     }
 
-    /// Helper: a loopback address whose UDP and TCP port are both free.
-    async fn free_addr() -> SocketAddr {
-        loop {
-            let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = tcp.local_addr().unwrap();
-            if UdpSocket::bind(addr).await.is_ok() {
-                return addr;
-            }
-        }
-    }
-
     /// Helper: ask the listener at `server` over UDP for the A record of `domain`.
     async fn ask_udp(server: SocketAddr, domain: &str) -> IpAddr {
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = UdpSocket::bind((server.ip(), 0)).await.unwrap();
         let query = client_query(domain, TYPE_A, None);
         socket.send_to(&query, server).await.unwrap();
         let mut buf = [0u8; 512];
@@ -1335,6 +878,144 @@ mod tests {
         decode(&reply).1[0]
     }
 
+    /// mihomo compat: middleware.go withFakeIP, enhancer.go — a pool per
+    /// address family, and nothing for a family without one.
+    #[tokio::test]
+    async fn each_address_family_has_fake_ips_of_its_own() {
+        let config = |range: &str, range6: Option<&str>| DnsConfig {
+            fake_ip_range: range.to_string(),
+            fake_ip_range6: range6.map(str::to_string),
+            fake_ip_filter: vec!["real.example".to_string()],
+            ipv6: true,
+            ..fake_ip(NO_NAMESERVER)
+        };
+        let ip = |ip: &str| ip.parse::<IpAddr>().unwrap();
+        let both = config("198.18.0.1/16", Some("fd00::1/64"));
+        let r = resolver(both.clone(), "{}");
+        for (qtype, expected) in [
+            (TYPE_A, vec![ip("198.18.0.4")]),
+            (TYPE_AAAA, vec![ip("fd00::4")]),
+            (TYPE_HTTPS, vec![]),
+        ] {
+            assert_eq!(serve(&r, "a.example", qtype).await.ips(), expected);
+        }
+        let query = Query::new("real.example", TYPE_AAAA).unwrap();
+        assert!(r.serve(&query).await.is_err(), "asks the nameserver");
+        // With `ipv6: false` clients hear of no IPv6 addresses, fake ones
+        // included.
+        let without_ipv6 = DnsConfig {
+            ipv6: false,
+            ..both.clone()
+        };
+        let reply = serve(&resolver(without_ipv6, "{}"), "a.example", TYPE_AAAA).await;
+        assert!(reply.ips().is_empty());
+
+        // Both survive a reload and a restart.
+        let reloaded = resolver(both.clone(), "{}");
+        reloaded.patch_from(&r);
+        let dir = tempfile::tempdir().unwrap();
+        r.save_fakeip(dir.path()).unwrap();
+        let restarted = resolver(both, "{}");
+        restarted.load_fakeip(dir.path()).unwrap();
+        for r in [r, reloaded, restarted] {
+            for address in [ip("198.18.0.4"), ip("fd00::4")] {
+                assert!(r.is_fake_ip(&address));
+                assert_eq!(r.reverse_lookup(&address).as_deref(), Some("a.example"));
+            }
+            r.flush_fakeip();
+            assert_eq!(r.reverse_lookup(&ip("fd00::4")), None);
+        }
+
+        let only_6 = resolver(config("", Some("fd00::1/64")), "{}");
+        assert!(serve(&only_6, "a.example", TYPE_A).await.ips().is_empty());
+        for (range, range6) in [("", None), ("fd00::/64", None), ("", Some("198.18.0.0/16"))] {
+            let config = config(range, range6);
+            assert!(
+                DnsResolver::new(&config).await.is_err(),
+                "{range} {range6:?}"
+            );
+        }
+    }
+
+    /// Regression: `fake-ip-filter-mode: rule` was ignored, so that every name
+    /// got a fake IP.
+    #[test]
+    fn rules_may_say_which_names_keep_their_addresses() {
+        let mut r = fakeip_test_resolver();
+        assert!(!r.should_bypass_fakeip("nas.lan"));
+        r.set_fake_ip_rules(|domain| domain == "nas.lan");
+        assert!(r.should_bypass_fakeip("nas.lan"));
+        assert!(!r.should_bypass_fakeip("a.example"));
+    }
+
+    /// Regression: only IPv4 addresses were asked for, so a host that has none
+    /// could not be reached at all, and one with both not by IPv6.
+    ///
+    /// mihomo compat: dns/resolver.go LookupIP, resolver.go `DisableIPv6`.
+    #[tokio::test]
+    async fn a_host_without_ipv4_addresses_is_reached_by_ipv6() {
+        let (v4, v6) = ([203, 0, 113, 9], "2001:db8::9".parse::<Ipv6Addr>().unwrap());
+        let server = nameserver(move |q| {
+            let query = Query::parse(q).unwrap();
+            match (query.domain.as_ref(), query.qtype) {
+                ("slow.example", TYPE_AAAA) => Vec::new(),
+                (_, TYPE_AAAA) => reply(q, 0, &[(TYPE_AAAA, 60, v6.octets().to_vec())], &[]),
+                ("six.example", _) => reply(q, 0, &[], &[]),
+                ("refused.example", _) => reply(q, 5, &[], &[]),
+                _ => reply(q, 0, &[(TYPE_A, 60, v4.to_vec())], &[]),
+            }
+        })
+        .await;
+        let r = resolver(redir_host(&server), "{}");
+        let error = r.resolve_direct("six.example").await.unwrap_err();
+        assert_eq!(error.to_string(), "couldn't find ip: six.example");
+
+        r.set_ipv6(true);
+        for (host, ips) in [
+            ("six.example", vec![IpAddr::from(v6)]),
+            ("refused.example", vec![v6.into()]),
+            ("both.example", vec![v4.into(), v6.into()]),
+            // IPv6 addresses that take their time are done without.
+            ("slow.example", vec![v4.into()]),
+        ] {
+            let started = std::time::Instant::now();
+            assert_eq!(r.resolve_direct(host).await.unwrap(), ips, "{host}");
+            assert!(started.elapsed() < upstream::DNS_TIMEOUT, "{host}");
+        }
+        assert_eq!(r.resolve_real_ip("six.example").await.unwrap(), v6);
+        // Where one address is enough it is the IPv4 one.
+        assert_eq!(
+            r.resolve_real_ip("both.example").await.unwrap(),
+            IpAddr::from(v4)
+        );
+    }
+
+    /// Regression: a client that stopped asking kept its connection for good.
+    ///
+    /// mihomo compat: github.com/miekg/dns server.go serveTCPConn.
+    #[tokio::test]
+    async fn an_idle_dns_connection_ends() {
+        let r = Arc::new(resolver(
+            redir_host(NO_NAMESERVER),
+            "{nas.lan: 192.168.1.2}",
+        ));
+        let (mut client, server) = tokio::io::duplex(1024);
+        let (first, next) = (Duration::from_secs(5), Duration::from_millis(50));
+        let served = tokio::spawn(serve_stream(server, move || r.clone(), first, next));
+
+        let query = client_query("nas.lan", TYPE_A, None);
+        for _ in 0..2 {
+            client.write_u16(query.len() as u16).await.unwrap();
+            client.write_all(&query).await.unwrap();
+            let mut reply = vec![0; client.read_u16().await.unwrap().into()];
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(decode(&reply).1, [IpAddr::from([192, 168, 1, 2])]);
+        }
+        // The next one takes too long.
+        let ended = timeout(Duration::from_secs(5), served).await;
+        assert!(ended.expect("ends by itself").unwrap().is_err());
+    }
+
     /// Regression: the listener kept answering from the resolver it was
     /// started with, so after a config reload new names got fake IPs from the
     /// OLD pool while connections looked them up in the NEW one — a miss, and
@@ -1349,7 +1030,7 @@ mod tests {
         let reloaded = Arc::new(fakeip_resolver_over("10.10.0.0/16"));
         let mut server = None;
 
-        let addr = free_addr().await;
+        let addr = free_addr();
         recreate_listener(&mut server, &addr.to_string(), Some(boot.clone())).await;
         assert!(boot.is_fake_ip(&ask_udp(addr, "before.example.com").await));
         // A TCP connection opened before the reload...
@@ -1369,7 +1050,7 @@ mod tests {
 
         // Reload with a changed `dns.listen`: the old port is released, the
         // new one answers.
-        let moved = free_addr().await;
+        let moved = free_addr();
         recreate_listener(&mut server, &moved.to_string(), Some(reloaded.clone())).await;
         assert!(reloaded.is_fake_ip(&ask_udp(moved, "moved.example.com").await));
         drop(UdpSocket::bind(addr).await.expect("old UDP port released"));
@@ -1379,77 +1060,92 @@ mod tests {
                 .expect("old TCP port released"),
         );
 
-        // A host-less address listens on every address of the system.
-        recreate_listener(
-            &mut server,
-            &format!(":{}", addr.port()),
-            Some(reloaded.clone()),
-        )
-        .await;
-        assert!(reloaded.is_fake_ip(&ask_udp(addr, "hostless.example.com").await));
+        // A host-less address listens on every address of the system, and so
+        // does the IPv4 wildcard.
+        for host in ["", "0.0.0.0"] {
+            let any = format!("{host}:{}", addr.port());
+            recreate_listener(&mut server, &any, Some(reloaded.clone())).await;
+            for ip in ["127.0.0.1", "::1"] {
+                let at = SocketAddr::new(ip.parse().unwrap(), addr.port());
+                assert!(reloaded.is_fake_ip(&ask_udp(at, "any.example.com").await));
+            }
+        }
 
-        // DNS disabled: the listener stops.
-        recreate_listener(&mut server, "", None).await;
-        assert!(server.is_none());
+        // Port 0, or DNS disabled: the listener stops.
+        for (none, service) in [(":0", Some(reloaded.clone())), ("", None)] {
+            recreate_listener(&mut server, none, service).await;
+            assert!(server.is_none());
+        }
         drop(UdpSocket::bind(addr).await.expect("UDP port released"));
     }
 
-    /// mihomo compat: dns/server.go ReCreateServer / Go's net.Listen — a
-    /// host-less `dns.listen` (":1053") means every address, dual-stack first;
-    /// port 0 means no listener; anything else must be `ip:port`.
-    #[test]
-    fn listen_addresses() {
-        let addrs = |addr| {
-            listen_addrs(addr)
-                .unwrap()
-                .iter()
-                .map(|a| a.to_string())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(addrs(":1053"), ["[::]:1053", "0.0.0.0:1053"]);
-        assert_eq!(addrs("0.0.0.0:7874"), ["0.0.0.0:7874"]);
-        assert_eq!(addrs("[::1]:53"), ["[::1]:53"]);
-        assert!(addrs("127.0.0.1:0").is_empty());
-        assert!(addrs(":0").is_empty());
-        assert!(listen_addrs("1053").is_err());
-        assert!(listen_addrs(":dns").is_err());
+    /// Regression: a port that was taken at the start was never tried again,
+    /// however often the config was reloaded.
+    #[tokio::test]
+    async fn a_listener_that_did_not_get_its_port_tries_again() {
+        let resolver = Arc::new(fakeip_resolver_over("198.18.0.0/16"));
+        for (udp, tcp) in [(true, true), (true, false), (false, true)] {
+            let addr = free_addr();
+            let mut others = (None, None);
+            if udp {
+                others.0 = Some(UdpSocket::bind(addr).await.unwrap());
+            }
+            if tcp {
+                others.1 = Some(TcpListener::bind(addr).await.unwrap());
+            }
+            let mut server = None;
+            let addr = addr.to_string();
+            recreate_listener(&mut server, &addr, Some(resolver.clone())).await;
+            drop(others);
+            recreate_listener(&mut server, &addr, Some(resolver.clone())).await;
+
+            let addr = addr.parse().unwrap();
+            assert!(resolver.is_fake_ip(&ask_udp(addr, "udp.example.com").await));
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            assert!(resolver.is_fake_ip(&ask_tcp(&mut stream, "tcp.example.com").await));
+        }
     }
 
     /// Regression: `resolve_real_ip` caches real IPs under the plain domain key
-    /// for rule matching. `serve_ip()` (the DNS-server path) must still answer
+    /// for rule matching. `serve()` (the DNS-server path) must still answer
     /// with a fake IP — mihomo composes withFakeIP ahead of the resolver cache,
     /// so a real IP can never be served for a non-bypassed domain. Serving one
     /// makes the client cache a CDN address for the full TTL and pins later
     /// connections to a stale edge (wrong certificate).
     #[tokio::test]
     async fn fakeip_answer_is_not_shadowed_by_real_ip_cache() {
-        let r = fakeip_test_resolver();
-        let first = r.serve_ip("cdn.example.com", TYPE_A).await.unwrap().ips;
+        let (server, asked) = counting_nameserver([104, 16, 1, 1]).await;
+        let r = resolver(fake_ip(&server), "{}");
+        let first = serve(&r, "cdn.example.com", TYPE_A).await.ips();
         assert!(r.is_fake_ip(&first[0]));
 
-        // What resolve_real_ip() does after an on-demand GEOIP/IP-CIDR lookup.
-        let real = IpAddr::V4(Ipv4Addr::new(104, 16, 1, 1));
-        r.cache.insert(
-            "cdn.example.com".to_string(),
-            &Answer {
-                rcode: 0,
-                ips: vec![real],
-                ttl: 300,
-            },
-        );
+        // An on-demand GEOIP/IP-CIDR lookup.
+        let real = r.resolve_real_ip("cdn.example.com").await.unwrap();
+        assert_eq!(real, IpAddr::V4(Ipv4Addr::new(104, 16, 1, 1)));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
 
-        let second = r.serve_ip("cdn.example.com", TYPE_A).await.unwrap().ips;
-        assert_eq!(second, first, "serve_ip() returned the real IP {second:?}");
+        let second = serve(&r, "cdn.example.com", TYPE_A).await.ips();
+        assert_eq!(second, first, "serve() returned the real IP {second:?}");
     }
 
     /// mihomo compat: fake-ip answers advertise TTL 1 so a client re-queries
-    /// instead of pinning a mapping the pool may have recycled.
+    /// instead of pinning a mapping the pool may have recycled; `fake-ip-ttl`
+    /// changes it, but not to nothing.
     #[tokio::test]
     async fn fakeip_answer_advertises_ttl_one() {
         let r = fakeip_test_resolver();
-        let answer = r.serve_ip("cdn.example.com", TYPE_A).await.unwrap();
-        assert!(r.is_fake_ip(&answer.ips[0]));
-        assert_eq!(answer.ttl, FAKEIP_TTL);
+        let answer = serve(&r, "cdn.example.com", TYPE_A).await;
+        assert!(r.is_fake_ip(&answer.ips()[0]));
+        assert_eq!(answer.ttl(), 1);
+
+        for (configured, expected) in [(30, 30), (0, 1)] {
+            let config = DnsConfig {
+                fake_ip_ttl: configured,
+                ..fake_ip(NO_NAMESERVER)
+            };
+            let answer = serve(&resolver(config, "{}"), "cdn.example.com", TYPE_A).await;
+            assert_eq!(answer.ttl(), expected);
+        }
     }
 
     /// Regression: a real answer served from cache advertises the REMAINING TTL,
@@ -1457,24 +1153,21 @@ mod tests {
     /// point the edge stops serving the name.
     #[tokio::test]
     async fn cached_real_answer_advertises_remaining_ttl() {
-        let r = test_resolver(); // redir-host mode (no fake-ip pool)
-        let real = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
-        r.cache.insert(
-            "direct.example.com".to_string(),
-            &Answer {
-                rcode: 0,
-                ips: vec![real],
-                ttl: 30,
-            },
-        );
-
-        let answer = r.serve_ip("direct.example.com", TYPE_A).await.unwrap();
-        assert_eq!(answer.ips, [real]);
-        assert!(
-            (1..=30).contains(&answer.ttl),
-            "expected a counted-down TTL, got {}",
-            answer.ttl
-        );
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counter = asked.clone();
+        let server = nameserver(move |q| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            reply(q, 0, &[(TYPE_A, 30, vec![203, 0, 113, 7])], &[])
+        })
+        .await;
+        let r = resolver(redir_host(&server), "{}");
+        for expected in [30..31, 1..30] {
+            let answer = serve(&r, "direct.example.com", TYPE_A).await;
+            assert_eq!(answer.ips(), [IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))]);
+            let ttl = answer.ttl();
+            assert!(expected.contains(&ttl), "{ttl} is not in {expected:?}");
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
     /// Regression: an NXDOMAIN or empty upstream answer reached the client as
@@ -1494,8 +1187,7 @@ mod tests {
             reply(q, rcode, &[], &[(6, 600, vec![0; 22])])
         })
         .await;
-        let mut r = test_resolver();
-        r.config.nameserver = vec![server];
+        let r = resolver(redir_host(&server), "{}");
 
         let missing = client_query("missing.example.com", TYPE_A, None);
         let nxdomain = process_dns_query(&missing, &r, None).await.unwrap();
@@ -1531,8 +1223,7 @@ mod tests {
             reply(q, 0, &answers, &[])
         })
         .await;
-        let mut r = test_resolver();
-        r.config.nameserver = vec![server];
+        let r = resolver(redir_host(&server), "{}");
         let ips: Vec<IpAddr> = vec![
             "203.0.113.1".parse().unwrap(),
             "203.0.113.2".parse().unwrap(),
@@ -1542,7 +1233,7 @@ mod tests {
         let fresh = process_dns_query(&query, &r, None).await.unwrap();
         assert_eq!(decode(&fresh), (0, ips.clone()));
 
-        r.flush_mapping();
+        r.ip_to_host.lock().clear();
         let cached = process_dns_query(&query, &r, None).await.unwrap();
         assert_eq!(decode(&cached), (0, ips.clone()));
         assert_eq!(asked.load(Ordering::SeqCst), 1);
@@ -1565,25 +1256,41 @@ mod tests {
             (true, false, true),
             (false, true, true),
         ] {
-            let mut r = test_resolver();
-            if fake_ip {
-                let filter = ["+.example.com".to_string()];
-                r.fakeip = Some(FakeIpPool::new("198.18.0.0/16", &filter, "blacklist").unwrap());
-            }
-            r.config.nameserver = vec![server.clone()];
-            r.config.fake_ip_disable_mapping = disable_mapping;
-            r.hosts.insert("nas.example.com".to_string(), hosted);
+            let mode = if fake_ip { "fake-ip" } else { "redir-host" };
+            let config = DnsConfig {
+                enhanced_mode: mode.to_string(),
+                fake_ip_filter: vec!["+.example.com".to_string()],
+                fake_ip_disable_mapping: disable_mapping,
+                ..redir_host(&server)
+            };
+            let r = resolver(config, "{nas.example.com: 203.0.113.8}");
 
-            let answer = r.serve_ip("cdn.example.com", TYPE_A).await.unwrap();
-            assert_eq!(answer.ips, vec![real]);
+            let answer = serve(&r, "cdn.example.com", TYPE_A).await;
+            assert_eq!(answer.ips(), vec![real]);
             let expected = mapped.then(|| "cdn.example.com".to_string());
             assert_eq!(r.reverse_lookup(&real), expected, "fake-ip {fake_ip}");
 
-            r.serve_ip("nas.example.com", TYPE_A).await.unwrap();
+            serve(&r, "nas.example.com", TYPE_A).await;
             assert_eq!(
                 r.reverse_lookup(&hosted).as_deref(),
                 Some("nas.example.com")
             );
+        }
+    }
+
+    /// mihomo compat: dns/enhancer.go NewEnhancer — `enhanced-mode: normal`
+    /// maps no address back to a name.
+    #[tokio::test]
+    async fn normal_mode_records_no_mapping() {
+        let (server, _) = counting_nameserver([203, 0, 113, 7]).await;
+        let config = DnsConfig {
+            enhanced_mode: "normal".to_string(),
+            ..redir_host(&server)
+        };
+        let r = resolver(config, "{nas.example.com: 203.0.113.8}");
+        for host in ["cdn.example.com", "nas.example.com"] {
+            let ips = serve(&r, host, TYPE_A).await.ips();
+            assert_eq!(r.reverse_lookup(&ips[0]), None, "{host}");
         }
     }
 
@@ -1593,17 +1300,15 @@ mod tests {
     /// TUN hijack never sends more than 2048 bytes (resolver.RelayDnsPacket).
     #[tokio::test]
     async fn udp_reply_is_truncated_to_what_the_client_takes() {
-        let r = test_resolver();
-        r.cache.insert(
-            "many.example.com".to_string(),
-            &Answer {
-                rcode: 0,
-                ips: (0..130)
-                    .map(|i| Ipv4Addr::new(203, 0, 113, i).into())
-                    .collect(),
-                ttl: 60,
-            },
-        );
+        // Over TCP: not every loopback carries a datagram of this size.
+        let server = truncating_nameserver(|q| {
+            let answers: Vec<_> = (0..130)
+                .map(|i| (TYPE_A, 60, vec![203, 0, 113, i]))
+                .collect();
+            reply(q, 0, &answers, &[])
+        })
+        .await;
+        let r = resolver(redir_host(&server), "{}");
         // (records, TC bit, length) of the reply to a client advertising
         // `edns0`, sent over a transport with the given size limit.
         let ask = |edns0, limit| {
@@ -1630,24 +1335,18 @@ mod tests {
     }
 
     /// mihomo compat: dns/client.go — the query of a truncated UDP reply is
-    /// sent again over TCP. A relayed query type gets that for a client on
-    /// TCP; a client on UDP is handed the truncated reply and comes back over
-    /// TCP by itself.
+    /// sent again over TCP, whatever its type and whichever way the client
+    /// asked, so a client on UDP is spared the round trips of doing it itself.
     #[tokio::test]
-    async fn relayed_truncated_reply_is_retried_over_tcp_for_tcp_clients() {
+    async fn relayed_truncated_reply_is_retried_over_tcp() {
         let server =
             truncating_nameserver(|q| reply(q, 0, &[(16, 60, vec![2, b'h', b'i'])], &[])).await;
-        let mut r = test_resolver();
-        r.config.nameserver = vec![server];
         let query = client_query("txt.example.com", 16, None);
-
-        let tcp = process_dns_query(&query, &r, None).await.unwrap();
-        assert_eq!((tcp[2] & 0x02, &tcp[6..8]), (0, &[0, 1][..]));
-
-        let udp = process_dns_query(&query, &r, Some(usize::MAX))
-            .await
-            .unwrap();
-        assert_eq!((udp[2] & 0x02, &udp[6..8]), (0x02, &[0, 0][..]));
+        for limit in [None, Some(usize::MAX)] {
+            let r = resolver(redir_host(&server), "{}");
+            let reply = process_dns_query(&query, &r, limit).await.unwrap();
+            assert_eq!((reply[2] & 0x02, &reply[6..8]), (0, &[0, 1][..]));
+        }
     }
 
     /// mihomo compat: dns/service.go ServeMsg — a client that asked with an
@@ -1677,8 +1376,8 @@ mod tests {
         let https = process_dns_query(&query, &r, None).await.unwrap();
         assert_eq!(edns0(&https), Some((1232, false)));
 
-        // A relayed reply (other query types) gets it unless the upstream's
-        // reply has an OPT record of its own.
+        // So does a relayed reply (other query types). The nameserver's own
+        // OPT record is between it and us (RFC 6891 section 6.1.1).
         let server = nameserver(|q| {
             let mut answer = reply(q, 0, &[(16, 60, vec![2, b'h', b'i'])], &[]);
             if q[13] == b'o' {
@@ -1688,24 +1387,22 @@ mod tests {
             answer
         })
         .await;
-        let mut relay = test_resolver();
-        relay.config.nameserver = vec![server];
-        let query = client_query("txt.example.com", 16, Some((4096, false)));
+        let relay = resolver(redir_host(&server), "{}");
+        for host in ["txt.example.com", "opt.example.com"] {
+            let query = client_query(host, 16, Some((4096, false)));
+            let relayed = process_dns_query(&query, &relay, None).await.unwrap();
+            assert_eq!(
+                (edns0(&relayed), &relayed[10..12]),
+                (Some((1232, false)), &[0, 1][..]),
+                "{host}"
+            );
+        }
+        let query = client_query("opt.example.com", 16, None);
         let relayed = process_dns_query(&query, &relay, None).await.unwrap();
-        assert_eq!(
-            (edns0(&relayed), &relayed[10..12]),
-            (Some((1232, false)), &[0, 1][..])
-        );
-        let query = client_query("opt.example.com", 16, Some((4096, false)));
-        let relayed = process_dns_query(&query, &relay, None).await.unwrap();
-        assert_eq!(
-            (edns0(&relayed), &relayed[10..12]),
-            (Some((4096, false)), &[0, 1][..])
-        );
+        assert_eq!(edns0(&relayed), None);
 
         // No nameserver that can answer: SERVFAIL, without OPT.
-        let mut failing = test_resolver();
-        failing.config.nameserver = vec!["dhcp://eth0".to_string()];
+        let failing = test_resolver();
         let query = client_query(name, TYPE_A, Some((4096, true)));
         let servfail = process_dns_query(&query, &failing, None).await.unwrap();
         assert_eq!((servfail[3] & 0x0f, edns0(&servfail)), (2, None));
@@ -1725,17 +1422,16 @@ mod tests {
             reply(q, 0, &[if asked_txt { txt } else { a }], &[])
         })
         .await;
-        let mut r = fakeip_test_resolver();
-        r.config.nameserver = vec![server];
+        let r = resolver(fake_ip(&server), "{}");
 
         let a = r.query("www.example.com", TYPE_A).await.unwrap();
         assert_eq!(decode(&a), (0, vec!["203.0.113.7".parse().unwrap()]));
         // The pool is untouched: its first address is still to be handed out.
-        let first = r.serve_ip("first.example.com", TYPE_A).await.unwrap();
-        assert_eq!(first.ips, [IpAddr::V4(Ipv4Addr::new(198, 18, 0, 4))]);
+        let first = serve(&r, "first.example.com", TYPE_A).await;
+        assert_eq!(first.ips(), [IpAddr::V4(Ipv4Addr::new(198, 18, 0, 4))]);
 
         let txt = r.query("www.example.com", 16).await.unwrap();
-        let record = upstream::skip_dns_name(&txt, 12).unwrap() + 4;
+        let record = skip_name(&txt, 12).unwrap() + 4;
         assert_eq!(
             (&txt[6..8], &txt[record + 2..record + 4]),
             (&[0, 1][..], &[0, 16][..])
@@ -1747,10 +1443,12 @@ mod tests {
     /// does AAAA while there is no IPv6 fake-ip pool, `ipv6: true` or not.
     #[tokio::test]
     async fn fake_ip_answers_svcb_https_and_aaaa_empty() {
-        let mut r = fakeip_test_resolver();
-        r.config.ipv6 = true;
         // Whatever reached the resolver would come back as SERVFAIL.
-        r.config.nameserver = vec!["dhcp://eth0".to_string()];
+        let config = DnsConfig {
+            ipv6: true,
+            ..fake_ip(NO_NAMESERVER)
+        };
+        let r = resolver(config, "{}");
 
         for qtype in [TYPE_SVCB, TYPE_HTTPS, TYPE_AAAA] {
             let query = client_query("www.example.com", qtype, None);
@@ -1765,17 +1463,16 @@ mod tests {
     #[tokio::test]
     async fn fake_ip_filter_geosite_and_rule_set_entries() {
         let config = DnsConfig {
-            enable: true,
             fake_ip_filter: vec![
                 "GEOSITE:cn,private".to_string(),
                 "Rule-Set:lan,direct".to_string(),
                 "+.lan".to_string(),
             ],
-            ..Default::default()
+            ..fake_ip(NO_NAMESERVER)
         };
         let mut r = DnsResolver::new(&config).await.unwrap();
         assert_eq!(r.fakeip_geosite_codes, ["cn", "private"]);
-        assert_eq!(r.fakeip_ruleset_names(), ["lan", "direct"]);
+        assert_eq!(r.fakeip_ruleset_names, ["lan", "direct"]);
 
         r.set_geosite_checker(|domain, code| code == "private" && domain == "printer.corp");
         r.set_ruleset_checker(|domain, name| name == "direct" && domain == "bank.example");
@@ -1783,6 +1480,44 @@ mod tests {
         assert!(r.should_bypass_fakeip("bank.example"));
         assert!(r.should_bypass_fakeip("router.lan"));
         assert!(!r.should_bypass_fakeip("www.example.com"));
+    }
+
+    /// Everything DNS looks up in the geo databases, if it does.
+    #[tokio::test]
+    async fn dns_tells_what_it_looks_up() {
+        let yaml = |more: &str| {
+            format!(
+                "{{enable: true, enhanced-mode: fake-ip, nameserver: ['{NO_NAMESERVER}'], proxy-server-nameserver: ['{NO_NAMESERVER}'], nameserver-policy: {{'geosite:CN,private': '{NO_NAMESERVER}', '+.x': '{NO_NAMESERVER}'}}, proxy-server-nameserver-policy: {{'geosite:proxy': '{NO_NAMESERVER}'}}, fake-ip-filter: ['geosite:fake', '+.lan'], fallback-filter: {{geoip-code: US, geosite: [GFW]}}{more}}}"
+            )
+        };
+        let fallback = format!(", fallback: ['{NO_NAMESERVER}']");
+        for (more, countries, sites) in [
+            ("", &[][..], &["cn", "fake", "private", "proxy"][..]),
+            (
+                &fallback,
+                &["us"],
+                &["cn", "fake", "gfw", "private", "proxy"],
+            ),
+        ] {
+            let config = serde_yaml::from_str(&yaml(more)).unwrap();
+            let lookups = DnsResolver::new(&config).await.unwrap().geo_lookups();
+            assert!(lookups.countries.iter().eq(countries), "{lookups:?}");
+            assert!(lookups.sites.iter().eq(sites), "{lookups:?}");
+        }
+        for (yaml, sites) in [
+            (
+                yaml(", enable: false").replacen("enable: true, ", "", 1),
+                &[][..],
+            ),
+            (
+                yaml("").replace("fake-ip,", "redir-host,"),
+                &["cn", "private", "proxy"],
+            ),
+        ] {
+            let config = serde_yaml::from_str(&yaml).unwrap();
+            let lookups = DnsResolver::new(&config).await.unwrap().geo_lookups();
+            assert!(lookups.sites.iter().eq(sites), "{lookups:?}");
+        }
     }
 
     /// Regression: proxy server hostnames were resolved through
@@ -1799,18 +1534,18 @@ mod tests {
     async fn proxy_server_resolves_through_nameserver() {
         let main = nameserver(|q| reply(q, 0, &[(TYPE_A, 60, vec![198, 18, 5, 5])], &[])).await;
         let bootstrap = nameserver(|q| reply(q, 0, &[(TYPE_A, 60, vec![192, 0, 2, 1])], &[])).await;
-        let mut r = fakeip_test_resolver();
-        r.config.nameserver = vec![main];
-        r.config.default_nameserver = vec![bootstrap];
-        let pinned = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99));
-        r.hosts.insert("pinned.example.com".to_string(), pinned);
+        let config = DnsConfig {
+            default_nameserver: vec![bootstrap],
+            ..fake_ip(&main)
+        };
+        let r = resolver(config, "{pinned.example.com: 192.0.2.99}");
 
-        let ip = r.resolve_proxy_server("node.example.com").await.unwrap();
-        assert_eq!(ip, IpAddr::V4(Ipv4Addr::new(198, 18, 5, 5)));
-        assert!(r.is_fake_ip(&ip), "the answer is inside fake-ip-range");
+        let ips = r.resolve_proxy_server("node.example.com").await.unwrap();
+        assert_eq!(ips, [IpAddr::V4(Ipv4Addr::new(198, 18, 5, 5))]);
+        assert!(r.is_fake_ip(&ips[0]), "the answer is inside fake-ip-range");
         assert_eq!(
             r.resolve_proxy_server("pinned.example.com").await.unwrap(),
-            pinned
+            [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99))]
         );
     }
 
@@ -1824,23 +1559,26 @@ mod tests {
         let proxy = nameserver(|q| reply(q, 0, &[(TYPE_A, 60, vec![198, 18, 5, 5])], &[])).await;
         let policy = nameserver(|q| reply(q, 0, &[(TYPE_A, 60, vec![203, 0, 113, 7])], &[])).await;
         let failing = nameserver(|q| reply(q, 2, &[], &[])).await;
-        let mut r = fakeip_test_resolver();
-        r.config.nameserver = vec![other.clone()];
-        r.config.default_nameserver = vec![other];
-        r.config.proxy_server_nameserver = vec![proxy];
-        r.config.proxy_server_nameserver_policy =
-            serde_yaml::from_str(&format!("'+.policy.example': '{policy}'")).unwrap();
-
+        let config = |nameserver| DnsConfig {
+            default_nameserver: vec![other.clone()],
+            proxy_server_nameserver: vec![nameserver],
+            proxy_server_nameserver_policy: serde_yaml::from_str(&format!(
+                "'+.policy.example': '{policy}'"
+            ))
+            .unwrap(),
+            ..fake_ip(&other)
+        };
+        let r = resolver(config(proxy), "{}");
         assert_eq!(
             r.resolve_proxy_server("node.example.com").await.unwrap(),
-            IpAddr::V4(Ipv4Addr::new(198, 18, 5, 5))
+            [IpAddr::V4(Ipv4Addr::new(198, 18, 5, 5))]
         );
         assert_eq!(
             r.resolve_proxy_server("node.policy.example").await.unwrap(),
-            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))
+            [IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))]
         );
 
-        r.config.proxy_server_nameserver = vec![failing];
+        let r = resolver(config(failing), "{}");
         let err = r
             .resolve_proxy_server("other.example.com")
             .await
@@ -1851,6 +1589,87 @@ mod tests {
         );
     }
 
+    /// Regression: `direct-nameserver` was ignored, DIRECT connections asked
+    /// `nameserver`.
+    ///
+    /// mihomo compat: hub/executor/executor.go updateDNS, `DirectHostResolver`.
+    #[tokio::test]
+    async fn direct_nameserver_resolves_what_direct_dials() {
+        let (main, _) = counting_nameserver([192, 0, 2, 1]).await;
+        let (direct, _) = counting_nameserver([192, 0, 2, 2]).await;
+        let (policy, _) = counting_nameserver([192, 0, 2, 3]).await;
+        let config = |direct_nameserver: &[&String], follow_policy| DnsConfig {
+            nameserver_policy: serde_yaml::from_str(&format!("+.policy.example: '{policy}'"))
+                .unwrap(),
+            direct_nameserver: direct_nameserver.iter().map(|s| s.to_string()).collect(),
+            direct_nameserver_follow_policy: follow_policy,
+            ..redir_host(&main)
+        };
+        for (config, dedicated, plain, by_policy) in [
+            (config(&[], false), false, 1, 3),
+            (config(&[&direct], false), true, 2, 2),
+            (config(&[&direct], true), true, 2, 3),
+        ] {
+            let r = resolver(config, "{}");
+            assert_eq!(r.has_direct_nameserver(), dedicated);
+            for (host, last) in [("www.example.com", plain), ("a.policy.example", by_policy)] {
+                let ips = r.resolve_direct(host).await.unwrap();
+                assert_eq!(ips, [IpAddr::V4(Ipv4Addr::new(192, 0, 2, last))], "{host}");
+            }
+        }
+    }
+
+    /// Regression: a `hosts` entry could be one address only. A list failed
+    /// the config load, and an alias was ignored.
+    ///
+    /// mihomo compat: dns/middleware.go withHosts.
+    #[tokio::test]
+    async fn hosts_entries_answer_ahead_of_everything_else() {
+        let hosts = "{nas.lan: [192.168.1.2, 'fd00::2', 192.168.1.3], alias.example: real.example}";
+        let r = resolver(fake_ip(NO_NAMESERVER), hosts);
+        let ips =
+            |ips: &[&str]| -> Vec<IpAddr> { ips.iter().map(|ip| ip.parse().unwrap()).collect() };
+
+        // An entry answers both families, with what it has.
+        let a = serve(&r, "NAS.lan", TYPE_A).await;
+        assert_eq!(a.ips(), ips(&["192.168.1.2", "192.168.1.3"]));
+        assert_eq!(a.ttl(), HOSTS_TTL);
+        let aaaa = serve(&r, "nas.lan", TYPE_AAAA).await;
+        assert_eq!(aaaa.ips(), ips(&["fd00::2"]));
+        assert_eq!(
+            r.reverse_lookup(&ips(&["192.168.1.3"])[0]).as_deref(),
+            Some("NAS.lan")
+        );
+
+        // An alias gets what its target gets: here, the target's fake IP.
+        let alias = serve(&r, "alias.example", TYPE_A).await;
+        let fake = alias.ips()[0];
+        assert!(r.is_fake_ip(&fake));
+        assert_eq!(r.reverse_lookup(&fake).as_deref(), Some("real.example"));
+        let cname = serve(&r, "alias.example", TYPE_CNAME).await;
+        assert!(cname.as_bytes().ends_with(b"\x04real\x07example\0"));
+    }
+
+    /// mihomo compat: `use-hosts: false` takes the entries out of the DNS
+    /// server (dns/middleware.go newHandler), not out of the core's own
+    /// lookups (component/resolver/resolver.go LookupIPWithResolver).
+    #[tokio::test]
+    async fn use_hosts_only_concerns_the_dns_server() {
+        let (server, _) = counting_nameserver([203, 0, 113, 7]).await;
+        for (use_hosts, served) in [(true, "192.168.1.2"), (false, "203.0.113.7")] {
+            let config = DnsConfig {
+                use_hosts,
+                ..redir_host(&server)
+            };
+            let r = resolver(config, "{nas.lan: 192.168.1.2}");
+            let served: IpAddr = served.parse().unwrap();
+            assert_eq!(serve(&r, "nas.lan", TYPE_A).await.ips(), [served]);
+            let pinned: IpAddr = "192.168.1.2".parse().unwrap();
+            assert_eq!(r.resolve_real_ip("nas.lan").await.unwrap(), pinned);
+            assert_eq!(r.resolve_direct("nas.lan").await.unwrap(), [pinned]);
+        }
+    }
+
     /// Regression: the rule-matching resolution path must not claim the reverse
     /// mapping. mihomo's enhancer mapping is written only by the DNS server
     /// middleware; recording internal resolutions makes a shared CDN address
@@ -1858,10 +1677,14 @@ mod tests {
     /// the connection's host to it.
     #[tokio::test]
     async fn resolve_real_ip_does_not_record_reverse_mapping() {
-        let r = fakeip_test_resolver();
-        // An IP literal short-circuits before any upstream query.
-        let ip = r.resolve_real_ip("104.16.1.1").await.unwrap();
-        assert_eq!(r.reverse_lookup(&ip), None);
+        let (server, asked) = counting_nameserver([104, 16, 1, 1]).await;
+        let r = resolver(fake_ip(&server), "{}");
+        for host in ["cdn.example.com", "104.16.1.1"] {
+            let ip = r.resolve_real_ip(host).await.unwrap();
+            assert_eq!(ip, IpAddr::V4(Ipv4Addr::new(104, 16, 1, 1)));
+            assert_eq!(r.reverse_lookup(&ip), None);
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -1948,37 +1771,23 @@ mod tests {
         assert_eq!(resolver.reverse_lookup(&ip(1)), None);
         assert_eq!(resolver.reverse_lookup(&ip(0)), host(0));
         assert_eq!(resolver.reverse_lookup(&ip(2)), host(2));
-        assert_eq!(resolver.ip_to_host.lock().entries.len(), HOST_MAPPING_SIZE);
+        assert_eq!(resolver.ip_to_host.lock().len(), HOST_MAPPING_SIZE);
     }
 
+    /// Regression: flushing the cache made us forget which names the addresses
+    /// belong to that clients are using.
+    ///
+    /// mihomo compat: dns/resolver.go ClearCache.
     #[test]
-    fn flush_mapping_clears_all_entries() {
+    fn flushing_the_cache_keeps_the_names_of_addresses() {
         let resolver = test_resolver();
-
-        resolver.record_ip_mapping(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), "one.example.com");
-        resolver.record_ip_mapping(IpAddr::V4(Ipv4Addr::new(2, 2, 2, 2)), "two.example.com");
-
-        assert_eq!(resolver.ip_to_host.lock().entries.len(), 2);
-
-        resolver.flush_mapping();
-
-        assert_eq!(resolver.ip_to_host.lock().entries.len(), 0);
-        assert_eq!(
-            resolver.reverse_lookup(&IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))),
-            None
-        );
-    }
-
-    #[test]
-    fn flush_cache_also_flushes_mapping() {
-        let resolver = test_resolver();
-
-        resolver.record_ip_mapping(IpAddr::V4(Ipv4Addr::new(3, 3, 3, 3)), "three.example.com");
-        assert_eq!(resolver.ip_to_host.lock().entries.len(), 1);
-
+        let ip = IpAddr::from([3, 3, 3, 3]);
+        resolver.record_ip_mapping(ip, "three.example.com");
         resolver.flush_cache();
-
-        assert_eq!(resolver.ip_to_host.lock().entries.len(), 0);
+        assert_eq!(
+            resolver.reverse_lookup(&ip).as_deref(),
+            Some("three.example.com")
+        );
     }
 
     #[test]

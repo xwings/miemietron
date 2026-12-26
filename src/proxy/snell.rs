@@ -19,29 +19,37 @@
 //!   1 byte command. CommandTunnel(0) => ok. CommandError(2) => 1-byte code,
 //!   1-byte message length, message. Anything else => "command not support".
 //!
-//! v4/v5 (newV4Conn) and the `reuse` v2 session pool are NOT ported — see the
-//! parity notes in the accompanying report.
+//! Datagrams (v3) follow the header `[Version=1][CommandUDP=6][0]` and the same
+//! reply, each in a chunk of its own, see [`SnellPackets`].
+//!
+//! v4/v5 (newV4Conn) and the `reuse` v2 session pool are NOT ported: such nodes
+//! are refused when the config is loaded.
 
 use std::io;
+use std::net::IpAddr;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use aes_gcm::aead::generic_array::GenericArray;
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::Aes128Gcm;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
+use bytes::BytesMut;
 use chacha20poly1305::ChaCha20Poly1305;
 use pin_project_lite::pin_project;
+use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::{debug, info};
 
-use super::{OutboundHandler, ProxyStream};
+use super::datagrams::{split_address, Decoded, Framing, StreamPacketConn};
+use super::{dial_server, OutboundHandler, OutboundPacketConn, ProxyStream, Unsupported};
 use crate::common::addr::Address;
 use crate::config::proxy::ProxyConfig;
 use crate::dns::DnsResolver;
 use crate::proxy::shadowsocks::plugin::ObfsStream;
-use crate::transport::tcp::{self, ConnectOpts};
+use crate::transport::tcp::ConnectOpts;
 
 // Snell protocol constants (mihomo transport/snell/snell.go).
 const SNELL_VERSION1: u8 = 1;
@@ -56,6 +64,8 @@ const HEADER_VERSION: u8 = 1;
 
 const COMMAND_CONNECT: u8 = 1;
 const COMMAND_CONNECT_V2: u8 = 5;
+const COMMAND_UDP: u8 = 6;
+const COMMAND_UDP_FORWARD: u8 = 1;
 
 const COMMAND_TUNNEL: u8 = 0;
 const COMMAND_ERROR: u8 = 2;
@@ -672,11 +682,67 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncWrite for SnellStream<T> {
     }
 }
 
-/// Parsed obfs-opts (mihomo `simpleObfsOption`).
-#[derive(Clone, Debug)]
+/// Datagrams over a [`SnellStream`], one in each chunk after its address. A
+/// read gives what is left of one chunk at most.
+///
+/// mihomo compat: transport/snell/snell.go WritePacket, ReadPacket.
+struct SnellPackets;
+
+impl Framing for SnellPackets {
+    fn encode(&mut self, data: &[u8], target: &Address) -> Result<Vec<u8>> {
+        let mut datagram = vec![COMMAND_UDP_FORWARD];
+        match target {
+            Address::Domain(host, _) => {
+                datagram.push(u8::try_from(host.len())?);
+                datagram.extend_from_slice(host.as_bytes());
+            }
+            Address::Ip(target) => match target.ip() {
+                IpAddr::V4(ip) => {
+                    datagram.extend_from_slice(&[0, 4]);
+                    datagram.extend_from_slice(&ip.octets());
+                }
+                IpAddr::V6(ip) => {
+                    datagram.extend_from_slice(&[0, 6]);
+                    datagram.extend_from_slice(&ip.octets());
+                }
+            },
+        }
+        datagram.extend_from_slice(&target.port().to_be_bytes());
+        datagram.extend_from_slice(data);
+        if datagram.len() > MAX_PAYLOAD_SIZE {
+            bail!("snell UDP payload too large");
+        }
+        Ok(datagram)
+    }
+
+    fn decode(unread: &mut BytesMut) -> Result<Decoded> {
+        if unread.is_empty() {
+            return Ok(Decoded::Incomplete(MAX_PAYLOAD_SIZE));
+        }
+        let mut datagram = unread.split();
+        let from = split_address(&mut datagram, [4, 6])?;
+        Ok(Decoded::Datagram(Some(from), datagram))
+    }
+}
+
+/// `obfs-opts`.
+///
+/// mihomo compat: adapter/outbound/shadowsocks.go `simpleObfsOption`, with the
+/// host NewSnell puts there.
+#[derive(Deserialize)]
+#[serde(default)]
 struct ObfsOption {
     mode: String,
     host: String,
+}
+
+impl Default for ObfsOption {
+    fn default() -> Self {
+        Self {
+            mode: String::new(),
+            host: "bing.com".to_string(),
+        }
+    }
 }
 
 pub struct SnellOutbound {
@@ -701,44 +767,22 @@ impl SnellOutbound {
             .ok_or_else(|| anyhow!("snell missing server"))?
             .clone();
         let port = config.port.ok_or_else(|| anyhow!("snell missing port"))?;
-        let psk = config
-            .password
-            .as_ref()
-            .ok_or_else(|| anyhow!("snell missing psk"))?
-            .as_bytes()
-            .to_vec();
+        let psk: String = config
+            .option("psk")?
+            .ok_or_else(|| anyhow!("snell missing psk"))?;
         let addr = format!("{server}:{port}");
 
-        // obfs-opts: { mode, host } (mihomo compat: NOT flat obfs/obfs-host).
-        // Default host "bing.com" (mihomo `simpleObfsOption{Host: "bing.com"}`).
-        let obfs = match config.extra.get("obfs-opts") {
-            Some(serde_yaml::Value::Mapping(map)) => {
-                let get = |k: &str| -> Option<String> {
-                    map.get(serde_yaml::Value::String(k.to_string()))
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string())
-                };
-                let mode = get("mode").unwrap_or_default();
-                let host = get("host").unwrap_or_else(|| "bing.com".to_string());
-                match mode.as_str() {
-                    "" => None,
-                    "tls" | "http" => Some(ObfsOption { mode, host }),
-                    other => {
-                        return Err(anyhow!("snell {addr} obfs mode error: {other}"));
-                    }
-                }
+        // mihomo compat: `obfs-opts`, NOT flat obfs/obfs-host.
+        let obfs = config.option::<ObfsOption>("obfs-opts")?;
+        let obfs = obfs.filter(|obfs| !obfs.mode.is_empty());
+        if let Some(ObfsOption { mode, .. }) = &obfs {
+            if mode != "tls" && mode != "http" {
+                return Err(anyhow!("snell {addr} obfs mode error: {mode}"));
             }
-            Some(_) => return Err(anyhow!("snell {addr} obfs-opts must be a map")),
-            None => None,
-        };
+        }
 
         // Version handling (mihomo `NewSnell`).
-        let mut version = config
-            .extra
-            .get("version")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u8)
-            .unwrap_or(0);
+        let mut version = config.option("version")?.unwrap_or(0);
         if version == 0 {
             version = DEFAULT_SNELL_VERSION;
         }
@@ -747,11 +791,7 @@ impl SnellOutbound {
             version = SNELL_VERSION4;
         }
 
-        let reuse_cfg = config
-            .extra
-            .get("reuse")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let reuse_cfg = config.option("reuse")?.unwrap_or(false);
         let reuse = version == SNELL_VERSION2 || (version == SNELL_VERSION4 && reuse_cfg);
 
         let udp = config.udp.unwrap_or(false);
@@ -765,9 +805,9 @@ impl SnellOutbound {
             SNELL_VERSION3 => {}
             SNELL_VERSION4 => {
                 // mihomo compat: v4/v5 use newV4Conn framing, which is not ported here.
-                return Err(anyhow!(
+                bail!(Unsupported(format!(
                     "snell {addr}: version {version} (v4/v5) not supported yet"
-                ));
+                )));
             }
             other => return Err(anyhow!("snell version error: {other}")),
         }
@@ -776,9 +816,9 @@ impl SnellOutbound {
             // mihomo compat: reuse uses a v2 session pool (transport/snell/pool.go),
             // not ported. Only v2 (always reuse) and v4-with-reuse trigger this;
             // v4 is already rejected above, so this only guards v2.
-            return Err(anyhow!(
+            bail!(Unsupported(format!(
                 "snell {addr}: session reuse (version 2 / reuse:true) not supported yet"
-            ));
+            )));
         }
 
         let cipher = SnellCipher::for_version(version);
@@ -797,7 +837,7 @@ impl SnellOutbound {
             name: config.name.clone(),
             server,
             port,
-            psk,
+            psk: psk.into_bytes(),
             version,
             reuse,
             udp,
@@ -819,8 +859,7 @@ impl OutboundHandler for SnellOutbound {
     }
 
     fn supports_udp(&self) -> bool {
-        // v1/v2 reject UDP at load; v3 would support it but UDP relay is not
-        // wired here (see parity notes). Report the config value for honesty.
+        // Only a node of version 3 may be told to.
         self.udp
     }
 
@@ -829,51 +868,165 @@ impl OutboundHandler for SnellOutbound {
         target: &Address,
         dns: &DnsResolver,
     ) -> Result<Box<dyn ProxyStream>> {
-        let ip = dns.resolve_proxy_server(&self.server).await?;
-        let addr = std::net::SocketAddr::new(ip, self.port);
-        let stream = tcp::connect(addr, &self.connect_opts).await?;
-        debug!(
-            "Snell v{} connected to {}:{}",
-            self.version, self.server, self.port
-        );
-
         // mihomo compat: the request header carries the destination as
         // `metadata.String()` (domain when present, else IP literal).
         let host = target.host();
         let port = target.port();
         let header = build_header(&host, port, self.version, self.reuse);
+        Ok(Box::new(self.connect(header, dns).await?))
+    }
 
-        // Apply obfs (simple-obfs) *before* the AEAD layer, matching
-        // mihomo `snellStreamConn`.
-        match &self.obfs {
-            Some(o) if o.mode == "tls" => {
-                self.wrap_snell(ObfsStream::new_tls(stream, o.host.clone()), header)
-                    .await
-            }
-            Some(o) if o.mode == "http" => {
-                self.wrap_snell(ObfsStream::new_http(stream, o.host.clone()), header)
-                    .await
-            }
-            _ => self.wrap_snell(stream, header).await,
+    async fn connect_datagram(
+        &self,
+        target: &Address,
+        dns: Arc<DnsResolver>,
+    ) -> Result<Box<dyn OutboundPacketConn>> {
+        if !self.udp {
+            bail!("Snell: UDP is disabled");
         }
+        let header = vec![HEADER_VERSION, COMMAND_UDP, 0];
+        let stream = self.connect(header, &dns).await?;
+        let first = target.clone();
+        Ok(Box::new(StreamPacketConn::new(stream, SnellPackets, first)))
     }
 }
 
 impl SnellOutbound {
-    /// Wrap a transport stream in the Snell AEAD layer and flush the handshake.
-    async fn wrap_snell<S>(&self, stream: S, header: Vec<u8>) -> Result<Box<dyn ProxyStream>>
-    where
-        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    {
-        let mut ss = SnellStream::new(stream, self.cipher, self.psk.clone(), header);
-        ss.flush_handshake().await?;
-        Ok(Box::new(ss))
+    /// Connect to the server and send it `header`.
+    async fn connect(
+        &self,
+        header: Vec<u8>,
+        dns: &DnsResolver,
+    ) -> Result<SnellStream<Box<dyn ProxyStream>>> {
+        let stream = dial_server(&self.server, self.port, dns, &self.connect_opts).await?;
+        debug!(
+            "Snell v{} connected to {}:{}",
+            self.version, self.server, self.port
+        );
+
+        // Apply obfs (simple-obfs) *before* the AEAD layer, matching
+        // mihomo `snellStreamConn`.
+        let stream: Box<dyn ProxyStream> = match &self.obfs {
+            Some(o) if o.mode == "tls" => Box::new(ObfsStream::new_tls(stream, &o.host)),
+            Some(o) if o.mode == "http" => {
+                Box::new(ObfsStream::new_http(stream, &o.host, self.port))
+            }
+            _ => Box::new(stream),
+        };
+        let mut stream = SnellStream::new(stream, self.cipher, self.psk.clone(), header);
+        stream.flush_handshake().await?;
+        Ok(stream)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression: the key was looked for under `password`, so that no config
+    /// that mihomo takes could be loaded.
+    #[test]
+    fn options_have_the_names_mihomo_gives_them() {
+        let config = |options: &str| -> ProxyConfig {
+            let node = format!("{{name: s, type: snell, server: 192.0.2.1, port: 44046{options}}}");
+            crate::config::yaml::parse(&node).unwrap()
+        };
+        let node = config(", psk: 123456, version: '3', udp: true, obfs-opts: {mode: http}");
+        let node = SnellOutbound::from_config(&node).unwrap();
+        assert_eq!((node.psk.as_slice(), node.version), (&b"123456"[..], 3));
+        let obfs = node.obfs.unwrap();
+        assert_eq!(
+            (obfs.mode.as_str(), obfs.host.as_str()),
+            ("http", "bing.com")
+        );
+
+        let node = SnellOutbound::from_config(&config(", psk: key")).unwrap();
+        assert!(node.obfs.is_none() && node.version == 1);
+        for wrong in [
+            "",
+            ", psk: key, obfs-opts: {mode: ws}",
+            ", psk: key, version: x",
+        ] {
+            assert!(SnellOutbound::from_config(&config(wrong)).is_err());
+        }
+    }
+
+    /// Regression: datagrams were lost, whatever `udp` said.
+    ///
+    /// mihomo compat: transport/snell/snell.go.
+    #[tokio::test]
+    async fn each_datagram_is_a_chunk() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut salt = [0; SALT_SIZE];
+            stream.read_exact(&mut salt).await.unwrap();
+            let cipher = CachedCipher::new(SnellCipher::Aes128Gcm, &snell_kdf(b"key", &salt, 16));
+            let mut nonce = NonceCounter::new();
+            let mut chunks = Vec::new();
+            for _ in 0..3 {
+                let mut length = vec![0; 2 + TAG_LEN];
+                stream.read_exact(&mut length).await.unwrap();
+                cipher
+                    .decrypt_in_place(nonce.current(), &mut length)
+                    .unwrap();
+                nonce.increment();
+                let length = u16::from_be_bytes([length[0], length[1]]);
+                let mut chunk = vec![0; usize::from(length) + TAG_LEN];
+                stream.read_exact(&mut chunk).await.unwrap();
+                cipher
+                    .decrypt_in_place(nonce.current(), &mut chunk)
+                    .unwrap();
+                nonce.increment();
+                chunks.push(chunk);
+            }
+
+            let mut nonce = NonceCounter::new();
+            let mut answers = salt.to_vec();
+            for chunk in [
+                &[COMMAND_TUNNEL][..],
+                b"\x04\x08\x08\x08\x08\0\x35first",
+                b"\x06\x20\x01\x0d\xb8\0\0\0\0\0\0\0\0\0\0\0\x07\0\x35",
+            ] {
+                answers.extend(build_initial_buffer(&[], &cipher, &mut nonce, chunk));
+            }
+            stream.write_all(&answers).await.unwrap();
+            (chunks, stream)
+        });
+
+        let node = format!(
+            "{{name: s, type: snell, server: 127.0.0.1, port: {port}, psk: key, version: 3, udp: true}}"
+        );
+        let node = SnellOutbound::from_config(&crate::config::yaml::parse(&node).unwrap()).unwrap();
+        let first = Address::ip("1.2.3.4:443".parse().unwrap());
+        let dns = Arc::new(DnsResolver::new(&Default::default()).await.unwrap());
+        let packets = node.connect_datagram(&first, dns).await.unwrap();
+        packets.send_to(b"hello", &first).await.unwrap();
+        let other = Address::ip("[2001:db8::7]:53".parse().unwrap());
+        packets.send_to(b"", &other).await.unwrap();
+        let mut buf = [0; 64];
+        for answer in [("8.8.8.8:53", &b"first"[..]), ("[2001:db8::7]:53", b"")] {
+            let (len, from) = packets.recv_from(&mut buf).await.unwrap();
+            assert_eq!((from.to_string().as_str(), &buf[..len]), answer);
+        }
+        let (chunks, _stream) = server.await.unwrap();
+        let expected = [
+            &b"\x01\x06\0"[..],
+            b"\x01\0\x04\x01\x02\x03\x04\x01\xbbhello",
+            b"\x01\0\x06\x20\x01\x0d\xb8\0\0\0\0\0\0\0\0\0\0\0\x07\0\x35",
+        ];
+        assert_eq!(chunks, expected);
+
+        let named = Address::domain("a.example", 53);
+        let datagram = SnellPackets.encode(b"x", &named).unwrap();
+        assert_eq!(datagram, b"\x01\x09a.example\0\x35x");
+        let (most, target) = (MAX_PAYLOAD_SIZE - 9, first);
+        assert!(SnellPackets.encode(&vec![0; most], &target).is_ok());
+        assert!(SnellPackets.encode(&vec![0; most + 1], &target).is_err());
+    }
 
     #[test]
     fn argon2id_kdf_matches_reference() {

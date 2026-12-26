@@ -1,32 +1,67 @@
-use anyhow::Result;
+use anyhow::{bail, Context as _, Result};
 use dashmap::DashMap;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::WebPkiServerVerifier;
 use rustls::crypto::ring::default_provider;
+use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error, RootCertStore, SignatureScheme};
+use sha2::{Digest, Sha256};
 use std::sync::{Arc, LazyLock};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::client::TlsStream;
 use tracing::debug;
 
 use super::fingerprint::{self, TlsFingerprint};
+use crate::config::proxy::ProxyConfig;
 
 /// Configuration for a TLS connection.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TlsOptions {
+    /// Server Name Indication hostname.
     pub sni: String,
+    /// Accept any server certificate (insecure).
     pub skip_cert_verify: bool,
+    /// The one certificate to accept, see [`server_pin`].
+    pub pin: Option<[u8; 32]>,
+    /// ALPN protocols (e.g. `["h2", "http/1.1"]`).
     pub alpn: Vec<String>,
+    /// Browser fingerprint name (e.g. `"chrome"`).
     pub fingerprint: Option<String>,
 }
 
 impl TlsOptions {
-    /// Return a copy with the ALPN list replaced. Used by WebSocket transports
-    /// to force `http/1.1` regardless of the config's `alpn` (mihomo compat:
-    /// a WS upgrade can't run over an h2/h3-negotiated TLS connection).
-    pub fn with_alpn(mut self, alpn: Vec<String>) -> Self {
-        self.alpn = alpn;
-        self
+    /// The name of a node's server and which certificates it may have.
+    pub fn for_node(config: &ProxyConfig) -> Result<Self> {
+        let names = [&config.sni, &config.servername, &config.server];
+        let name = names.into_iter().flatten().find(|name| !name.is_empty());
+        Ok(Self {
+            sni: name.cloned().unwrap_or_default(),
+            skip_cert_verify: config.skip_cert_verify.unwrap_or(false),
+            pin: server_pin(config.fingerprint.as_deref())?,
+            ..Self::default()
+        })
+    }
+}
+
+/// The SHA-256 of a certificate that the `fingerprint` of a node names.
+///
+/// A browser's name stands for what `client-fingerprint` is for, and pins
+/// nothing. mihomo refuses it.
+///
+/// mihomo compat: component/ca/fingerprint.go `NewFingerprintVerifier`.
+pub fn server_pin(fingerprint: Option<&str>) -> Result<Option<[u8; 32]>> {
+    let fingerprint = fingerprint.unwrap_or_default().replace(':', "");
+    match fingerprint.trim() {
+        "" | "chrome" | "firefox" | "safari" | "ios" | "android" | "edge" | "360" | "qq"
+        | "random" | "randomized" => Ok(None),
+        digits => match hex::decode(digits)
+            .context("fingerprint string decode error")?
+            .try_into()
+        {
+            Ok(pin) => Ok(Some(pin)),
+            Err(_) => bail!("fingerprint string length error,need sha256 fingerprint"),
+        },
     }
 }
 
@@ -36,13 +71,7 @@ pub async fn wrap_tls<S>(stream: S, opts: &TlsOptions) -> Result<TlsStream<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let connector = TlsConnector::new(
-        opts.sni.clone(),
-        opts.skip_cert_verify,
-        opts.alpn.clone(),
-        opts.fingerprint.clone(),
-    )?;
-    connector.connect(stream).await
+    TlsConnector::new(opts)?.connect(stream).await
 }
 
 /// Everything a `ClientConfig` depends on. The SNI is deliberately absent — it
@@ -50,6 +79,7 @@ where
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct TlsConfigKey {
     skip_cert_verify: bool,
+    pin: Option<[u8; 32]>,
     fingerprint: TlsFingerprint,
     /// The *effective* ALPN, after the `default_alpn_for` fallback, so two
     /// callers that arrive at the same list from different inputs share an entry.
@@ -79,23 +109,14 @@ pub struct TlsConnector {
 }
 
 impl TlsConnector {
-    /// Create a new TLS connector.
-    ///
-    /// * `sni` -- Server Name Indication hostname.
-    /// * `skip_cert_verify` -- Accept any server certificate (insecure).
-    /// * `alpn` -- ALPN protocol strings (e.g. `["h2", "http/1.1"]`).
-    /// * `fingerprint_str` -- Browser fingerprint name (e.g. `"chrome"`).
-    pub fn new(
-        sni: String,
-        skip_cert_verify: bool,
-        alpn: Vec<String>,
-        fingerprint_str: Option<String>,
-    ) -> Result<Self> {
+    pub fn new(options: &TlsOptions) -> Result<Self> {
+        let sni = &options.sni;
+        let skip_cert_verify = options.skip_cert_verify;
         let server_name: ServerName<'static> = ServerName::try_from(sni.clone())
             .map_err(|e| anyhow::anyhow!("invalid SNI '{sni}': {e}"))?
             .to_owned();
 
-        let fp = TlsFingerprint::from_str_opt(fingerprint_str.as_deref());
+        let fp = TlsFingerprint::from_str_opt(options.fingerprint.as_deref());
 
         // Logged per connection, not per cache miss, so the operator-facing
         // output is unchanged by the caching below.
@@ -110,14 +131,15 @@ impl TlsConnector {
 
         // Use browser-matching ALPN if the configured fingerprint provides
         // defaults and the caller didn't specify any.
-        let effective_alpn = if alpn.is_empty() {
+        let effective_alpn = if options.alpn.is_empty() {
             fingerprint::default_alpn_for(fp)
         } else {
-            alpn
+            options.alpn.clone()
         };
 
         let key = TlsConfigKey {
             skip_cert_verify,
+            pin: options.pin,
             fingerprint: fp,
             alpn: effective_alpn,
         };
@@ -161,7 +183,20 @@ impl TlsConnector {
 fn build_client_config(key: &TlsConfigKey) -> Result<ClientConfig> {
     let provider = Arc::new(fingerprint::make_crypto_provider(key.fingerprint));
 
-    let mut config = if key.skip_cert_verify {
+    // mihomo compat: component/ca/config.go GetTLSConfig — a pin is looked at
+    // whatever `skip-cert-verify` says.
+    let mut config = if let Some(pin) = key.pin {
+        let verifier = PinVerifier {
+            pin,
+            provider: provider.clone(),
+        };
+        ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| anyhow::anyhow!("TLS protocol version error: {e}"))?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth()
+    } else if key.skip_cert_verify {
         ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| anyhow::anyhow!("TLS protocol version error: {e}"))?
@@ -198,6 +233,72 @@ impl rustls::time_provider::TimeProvider for NtpTime {
             .duration_since(std::time::UNIX_EPOCH)
             .ok()
             .map(UnixTime::since_unix_epoch)
+    }
+}
+
+/// Accepts a server that has the pinned certificate, or one that a pinned
+/// authority issued, and nobody else.
+#[derive(Debug)]
+struct PinVerifier {
+    pin: [u8; 32],
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for PinVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        let is_pinned = |cert: &CertificateDer<'_>| Sha256::digest(cert)[..] == self.pin;
+        if is_pinned(end_entity) {
+            return Ok(ServerCertVerified::assertion());
+        }
+        let Some(at) = intermediates.iter().position(is_pinned) else {
+            return Err(Error::General(
+                "certificate fingerprints do not match".to_string(),
+            ));
+        };
+        let mut roots = RootCertStore::empty();
+        roots.add(intermediates[at].clone().into_owned())?;
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), self.provider.clone())
+            .build()
+            .map_err(|e| Error::General(e.to_string()))?
+            .verify_server_cert(
+                end_entity,
+                &intermediates[..at],
+                server_name,
+                ocsp_response,
+                now,
+            )
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        let algorithms = &self.provider.signature_verification_algorithms;
+        verify_tls12_signature(message, cert, dss, algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        let algorithms = &self.provider.signature_verification_algorithms;
+        verify_tls13_signature(message, cert, dss, algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        let algorithms = &self.provider.signature_verification_algorithms;
+        algorithms.supported_schemes()
     }
 }
 
@@ -258,8 +359,101 @@ impl ServerCertVerifier for NoVerifier {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use std::sync::Arc;
+
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+
+    /// A self-signed certificate for `dns.test`, and its P-256 key.
+    const CERTIFICATE: &str = "MIIBmDCCAT6gAwIBAgIUdQGho/2OmyDBlaUyhRKJeXN6sAwwCgYIKoZIzj0EAwIwEzERMA8GA1UEAwwIZG5zLnRlc3QwIBcNMjYxMjI1MDk0MTQ0WhgPMjEyNjEyMDEwOTQxNDRaMBMxETAPBgNVBAMMCGRucy50ZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEXy7p+cYnCZmoMa5r/a7wJub80tFmAVlJJ1mqqfKERDSxbtTx8ZzjefND4G0EGPZQ1Kh/3sGBS9ifYkTjNamPZaNuMGwwHQYDVR0OBBYEFLc4pVs8qx9DCRImoR7XsCIHw9vDMB8GA1UdIwQYMBaAFLc4pVs8qx9DCRImoR7XsCIHw9vDMA8GA1UdEwEB/wQFMAMBAf8wGQYDVR0RBBIwEIIIZG5zLnRlc3SHBH8AAAEwCgYIKoZIzj0EAwIDSAAwRQIhAJ3j+nbWTQ9mBlcvWWB4A7q432a4eBAHYmzJcwIqc5rwAiATBCBzu+NZpP533X39581nvfN+K6/gUZLep5IQXCI9mA==";
+    const PRIVATE_KEY: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgTnnxws0v2pHIZYRrSK0YlL+4CCZFyAlL9NJSKJSKdLehRANCAARfLun5xicJmagxrmv9rvAm5vzS0WYBWUknWaqp8oRENLFu1PHxnON580PgbQQY9lDUqH/ewYFL2J9iROM1qY9l";
+
+    /// The SHA-256 of that certificate.
+    pub(crate) fn certificate_hash() -> [u8; 32] {
+        use sha2::Digest;
+        sha2::Sha256::digest(STANDARD.decode(CERTIFICATE).unwrap()).into()
+    }
+
+    /// The server side of TLS, which speaks one of the protocols `alpn` names.
+    pub(crate) fn acceptor(alpn: &[&str]) -> tokio_rustls::TlsAcceptor {
+        let der = |text| STANDARD.decode(text).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![der(CERTIFICATE).into()],
+                PrivatePkcs8KeyDer::from(der(PRIVATE_KEY)).into(),
+            )
+            .unwrap();
+        config.alpn_protocols = alpn.iter().map(|name| name.as_bytes().to_vec()).collect();
+        Arc::new(config).into()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// mihomo compat: component/ca/fingerprint.go.
+    #[test]
+    fn a_fingerprint_is_the_hash_of_a_certificate() {
+        let digits = "00112233445566778899AABBCCDDEEFF00112233445566778899aabbccddeeff";
+        let pin = <[u8; 32]>::try_from(hex::decode(digits).unwrap()).unwrap();
+        let pairs: Vec<_> = digits.as_bytes().chunks(2).collect();
+        let with_colons = String::from_utf8(pairs.join(&b':')).unwrap();
+        for fingerprint in [digits, &with_colons, &format!(" {digits} ")] {
+            assert_eq!(server_pin(Some(fingerprint)).unwrap(), Some(pin));
+        }
+        for nothing in [None, Some(""), Some("chrome")] {
+            assert_eq!(server_pin(nothing).unwrap(), None);
+        }
+        for wrong in [&digits[2..], "not a hash"] {
+            assert!(server_pin(Some(wrong)).is_err());
+        }
+        // It is that of the server; the browser to imitate is another option.
+        let node =
+            format!("{{name: a, type: http, server: a.test, port: 1, fingerprint: {digits}}}");
+        let node: ProxyConfig = serde_yaml::from_str(&node).unwrap();
+        let options = TlsOptions::for_node(&node).unwrap();
+        assert_eq!((options.pin, options.fingerprint), (Some(pin), None));
+    }
+
+    /// Regression: `fingerprint` was taken for the browser to imitate, and any
+    /// certificate was as good as the pinned one.
+    ///
+    /// mihomo compat: component/ca/config.go — a pin overrules the authorities
+    /// and `skip-cert-verify`.
+    #[tokio::test]
+    async fn only_the_pinned_certificate_will_do() {
+        let known = test_support::certificate_hash();
+        for (pin, skip_cert_verify, is_accepted) in [
+            (None, false, false),
+            (None, true, true),
+            (Some(known), false, true),
+            (Some(known), true, true),
+            (Some([7; 32]), false, false),
+            (Some([7; 32]), true, false),
+        ] {
+            for fingerprint in [None, Some("chrome".to_string())] {
+                let (client, server) = tokio::io::duplex(16 * 1024);
+                tokio::spawn(test_support::acceptor(&[]).accept(server));
+                let options = TlsOptions {
+                    // The pin takes the place of the name as well.
+                    sni: "example.com".to_string(),
+                    skip_cert_verify,
+                    pin,
+                    fingerprint,
+                    ..Default::default()
+                };
+                let stream = wrap_tls(client, &options).await;
+                assert_eq!(stream.is_ok(), is_accepted, "{options:?}");
+            }
+        }
+    }
 
     #[test]
     fn tls_options_construction() {
@@ -268,6 +462,7 @@ mod tests {
             skip_cert_verify: false,
             alpn: vec!["h2".to_string(), "http/1.1".to_string()],
             fingerprint: Some("chrome".to_string()),
+            ..Default::default()
         };
         assert_eq!(opts.sni, "example.com");
         assert!(!opts.skip_cert_verify);
@@ -281,7 +476,7 @@ mod tests {
             sni: "test.com".to_string(),
             skip_cert_verify: true,
             alpn: vec!["h2".to_string()],
-            fingerprint: None,
+            ..Default::default()
         };
         let cloned = opts.clone();
         assert_eq!(cloned.sni, opts.sni);
@@ -294,9 +489,7 @@ mod tests {
     fn tls_options_debug() {
         let opts = TlsOptions {
             sni: "debug.com".to_string(),
-            skip_cert_verify: false,
-            alpn: vec![],
-            fingerprint: None,
+            ..Default::default()
         };
         let debug_str = format!("{opts:?}");
         assert!(debug_str.contains("debug.com"));
@@ -324,31 +517,31 @@ mod tests {
         assert!(!schemes.is_empty());
     }
 
+    fn connector(sni: &str, skip: bool, alpn: &[&str], fp: Option<&str>) -> Result<TlsConnector> {
+        TlsConnector::new(&TlsOptions {
+            sni: sni.to_string(),
+            skip_cert_verify: skip,
+            pin: None,
+            alpn: alpn.iter().map(|name| name.to_string()).collect(),
+            fingerprint: fp.map(str::to_string),
+        })
+    }
+
     #[test]
     fn tls_connector_rejects_invalid_sni() {
-        let result = TlsConnector::new("".to_string(), false, vec![], None);
+        let result = connector("", false, &[], None);
         assert!(result.is_err());
     }
 
     #[test]
     fn tls_connector_accepts_valid_sni() {
-        let result = TlsConnector::new(
-            "example.com".to_string(),
-            false,
-            vec!["h2".to_string()],
-            None,
-        );
+        let result = connector("example.com", false, &["h2"], None);
         assert!(result.is_ok());
     }
 
     #[test]
     fn tls_connector_skip_cert_verify() {
-        let result = TlsConnector::new(
-            "self-signed.example.com".to_string(),
-            true,
-            vec![],
-            Some("chrome".to_string()),
-        );
+        let result = connector("self-signed.example.com", true, &[], Some("chrome"));
         assert!(result.is_ok());
     }
 
@@ -357,6 +550,7 @@ mod tests {
     fn cached(skip: bool, alpn: &[&str], fp: Option<&str>) -> Arc<ClientConfig> {
         let key = TlsConfigKey {
             skip_cert_verify: skip,
+            pin: None,
             fingerprint: TlsFingerprint::from_str_opt(fp),
             alpn: alpn.iter().map(|s| s.to_string()).collect(),
         };
@@ -407,24 +601,14 @@ mod tests {
     /// with a caller that spelled that list out.
     #[test]
     fn effective_alpn_is_what_gets_keyed() {
-        let implicit = TlsConnector::new(
-            "example.com".to_string(),
-            false,
-            vec![],
-            Some("chrome".to_string()),
-        )
-        .unwrap();
-        let explicit = TlsConnector::new(
-            "other.example.com".to_string(),
-            false,
-            vec!["h2".to_string(), "http/1.1".to_string()],
-            Some("chrome".to_string()),
-        )
-        .unwrap();
+        let implicit = connector("example.com", false, &[], Some("chrome")).unwrap();
+        let alpn = ["h2", "http/1.1"];
+        let explicit = connector("other.example.com", false, &alpn, Some("chrome")).unwrap();
         // Both resolved to the same key, so both hold the same Arc. Compare via
         // the cache rather than the private connector field.
         let key = TlsConfigKey {
             skip_cert_verify: false,
+            pin: None,
             fingerprint: TlsFingerprint::Chrome,
             alpn: vec!["h2".to_string(), "http/1.1".to_string()],
         };
@@ -444,10 +628,10 @@ mod tests {
     /// cipher-suite order per connection.
     #[test]
     fn random_fingerprint_bypasses_the_cache() {
-        let sni = "random.example.com".to_string();
-        TlsConnector::new(sni.clone(), false, vec![], Some("random".to_string())).unwrap();
+        connector("random.example.com", false, &[], Some("random")).unwrap();
         let key = TlsConfigKey {
             skip_cert_verify: false,
+            pin: None,
             fingerprint: TlsFingerprint::Random,
             alpn: Vec::new(),
         };

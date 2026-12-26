@@ -34,7 +34,7 @@ pub async fn setup_routes(config: &TunConfig) -> Result<()> {
     Ok(())
 }
 
-pub async fn cleanup_routes(config: &TunConfig) -> Result<()> {
+pub async fn cleanup_routes(config: &TunConfig) {
     let table = config.ip_route2_table_index.to_string();
     let mark = "0x162";
 
@@ -43,30 +43,6 @@ pub async fn cleanup_routes(config: &TunConfig) -> Result<()> {
     let _ = run_ip(&["rule", "del", "fwmark", mark, "lookup", "main"]).await;
 
     info!("Routes cleaned up");
-    Ok(())
-}
-
-pub async fn detect_default_interface() -> Option<String> {
-    let output = tokio::process::Command::new("ip")
-        .args(["route", "get", "1.1.1.1"])
-        .output()
-        .await
-        .ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    // Output looks like: "1.1.1.1 via 192.168.1.1 dev eth0 src 192.168.1.100 uid 0"
-    // Extract the word after "dev"
-    let mut tokens = stdout.split_whitespace();
-    while let Some(token) = tokens.next() {
-        if token == "dev" {
-            return tokens.next().map(|s| s.to_string());
-        }
-    }
-    None
 }
 
 async fn run_ip(args: &[&str]) -> Result<()> {

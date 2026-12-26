@@ -1,6 +1,6 @@
 //! VMess AEAD request header encoding (alterId = 0).
 //!
-//! 1:1 port of mihomo `transport/vmess/{user,aead,header,conn}.go`.
+//! mihomo compat: github.com/metacubex/sing-vmess client.go, protocol.go, kdf.go.
 //!
 //! The VMess AEAD header format replaces the legacy AES-128-CFB header with
 //! an authenticated construction. Wire format (from `sealVMessAEADHeader`):
@@ -17,10 +17,10 @@
 //! [Request Body IV: 16 bytes random]
 //! [Request Body Key: 16 bytes random]
 //! [Response Auth V: 1 byte random]
-//! [Option: 1 byte = OptionChunkStream (0x01)]  -- mihomo compat: conn.go only sets ChunkStream
+//! [Option: 1 byte, see `options`]
 //! [Padding<<4 | Security: 1 byte]
 //! [Reserved: 1 byte = 0]
-//! [Command: 1 byte, 1 = TCP, 2 = UDP]
+//! [Command: 1 byte, 1 = TCP, 2 = UDP, 3 = mux, which has no port and address]
 //! [Port: 2 bytes big-endian]
 //! [Address type: 1 = IPv4, 2 = Domain, 3 = IPv6]
 //! [Address: variable]
@@ -40,12 +40,16 @@ use std::time::UNIX_EPOCH;
 type HmacSha256 = hmac::Hmac<Sha256>;
 
 use crate::common::addr::Address;
+use crate::proxy::Unsupported;
 
 /// VMess protocol version embedded in the header.
 const VMESS_HEADER_VERSION: u8 = 1;
 
 /// VMess command types.
 pub const CMD_TCP: u8 = 0x01;
+pub const CMD_UDP: u8 = 0x02;
+/// A mux stream, here with a single session of datagrams.
+pub const CMD_MUX: u8 = 0x03;
 
 /// Address types. The encoder lives in `common::addr`; these are kept for the
 /// wire-format tests below.
@@ -54,13 +58,23 @@ const ATYP_IPV4: u8 = 0x01;
 #[cfg(test)]
 const ATYP_DOMAIN: u8 = 0x02;
 
-/// Option flags (vmess.go).
+/// What the chunks of both directions look like, see `super::crypto`.
+pub const OPT_CHUNK_STREAM: u8 = 0x01;
+pub const OPT_CHUNK_MASKING: u8 = 0x04;
+pub const OPT_GLOBAL_PADDING: u8 = 0x08;
+pub const OPT_AUTHENTICATED_LENGTH: u8 = 0x10;
+
+/// The options of a request. `extra` are those a config may ask for.
 ///
-/// mihomo compat: `conn.go sendRequest` writes only `OptionChunkStream`.
-/// It never sets ChunkMasking or GlobalPadding, so the wire framing is the
-/// plain length-prefixed AEAD chunk stream (`aead.go`) with no Shake-based
-/// size obfuscation or padding. We advertise exactly what we frame.
-const OPT_CHUNK_STREAM: u8 = 0x01;
+/// mihomo compat: client.go dialRaw.
+fn options(cmd: u8, security: VmessSecurity, extra: u8) -> u8 {
+    match security {
+        // Datagrams have to be told apart, encrypted or not.
+        VmessSecurity::None if cmd == CMD_UDP => OPT_CHUNK_STREAM,
+        VmessSecurity::None => 0,
+        _ => OPT_CHUNK_STREAM | OPT_CHUNK_MASKING | extra,
+    }
+}
 
 /// cmdKey magic suffix (user.go newID).
 /// mihomo compat: cmdKey = MD5(uuid.Bytes() || this-magic-string).
@@ -96,12 +110,6 @@ pub struct RespHeaderKeys {
 
 /// Derive the AEAD response-header keys from the response body key/IV.
 pub fn resp_header_keys(resp_body_key: &[u8; 16], resp_body_iv: &[u8; 16]) -> RespHeaderKeys {
-    fn key16(key: &[u8; 16], salt: &[u8]) -> [u8; 16] {
-        let out = kdf(key, &[salt]);
-        let mut a = [0u8; 16];
-        a.copy_from_slice(&out[..16]);
-        a
-    }
     fn nonce12(key: &[u8; 16], salt: &[u8]) -> [u8; 12] {
         let out = kdf(key, &[salt]);
         let mut a = [0u8; 12];
@@ -109,9 +117,9 @@ pub fn resp_header_keys(resp_body_key: &[u8; 16], resp_body_iv: &[u8; 16]) -> Re
         a
     }
     RespHeaderKeys {
-        len_key: key16(resp_body_key, KDF_SALT_RESP_HEADER_LEN_KEY),
+        len_key: kdf_16(resp_body_key, KDF_SALT_RESP_HEADER_LEN_KEY),
         len_iv: nonce12(resp_body_iv, KDF_SALT_RESP_HEADER_LEN_IV),
-        payload_key: key16(resp_body_key, KDF_SALT_RESP_HEADER_KEY),
+        payload_key: kdf_16(resp_body_key, KDF_SALT_RESP_HEADER_KEY),
         payload_iv: nonce12(resp_body_iv, KDF_SALT_RESP_HEADER_IV),
     }
 }
@@ -139,17 +147,21 @@ pub enum VmessSecurity {
 impl VmessSecurity {
     /// Parse from config string.
     ///
-    /// mihomo compat: `vmess.go NewClient` maps "auto" to CHACHA20POLY1305 on
-    /// most arches but AES128GCM on amd64/arm64/s390x. Our targets are
-    /// x86_64 and aarch64, so "auto" is always AES-128-GCM.
-    pub fn from_str(s: &str) -> Self {
-        match s {
-            "aes-128-gcm" => VmessSecurity::Aes128Gcm,
+    /// mihomo compat: client.go NewClient. "auto" is CHACHA20POLY1305 on most
+    /// arches but AES128GCM on amd64/arm64/s390x. Our targets are x86_64 and
+    /// aarch64, so it is always AES-128-GCM. The legacy `aes-128-cfb` is not
+    /// implemented.
+    pub fn from_config(cipher: &str) -> anyhow::Result<Self> {
+        Ok(match cipher.to_lowercase().as_str() {
+            "auto" | "aes-128-gcm" => VmessSecurity::Aes128Gcm,
             "chacha20-poly1305" => VmessSecurity::Chacha20Poly1305,
             "none" | "zero" => VmessSecurity::None,
-            // "auto" or anything else => AES-128-GCM (amd64/arm64 targets).
-            _ => VmessSecurity::Aes128Gcm,
-        }
+            "aes-128-cfb" => {
+                let reason = format!("vmess: unsupported security type: {cipher}");
+                anyhow::bail!(Unsupported(reason))
+            }
+            _ => anyhow::bail!("vmess: unsupported security type: {cipher}"),
+        })
     }
 }
 
@@ -165,6 +177,8 @@ pub struct VmessHeaderResult {
     pub response_auth: u8,
     /// Security method.
     pub security: VmessSecurity,
+    /// `OPT_*`.
+    pub options: u8,
 }
 
 /// mihomo's nested-HMAC KDF (header.go `kdf` + `hMacCreator`).
@@ -234,6 +248,13 @@ fn nested_hmac(keys: &[&[u8]], message: &[u8]) -> [u8; 32] {
     outer_msg.extend_from_slice(&opad);
     outer_msg.extend_from_slice(&inner);
     nested_hmac(inner_keys, &outer_msg)
+}
+
+/// The first 16 bytes of [`kdf`] with a single path element.
+pub fn kdf_16(key: &[u8; 16], salt: &[u8]) -> [u8; 16] {
+    let mut out = [0; 16];
+    out.copy_from_slice(&kdf(key, &[salt])[..16]);
+    out
 }
 
 /// Compute the VMess cmdKey: `MD5(uuid || magic-suffix)` (user.go newID).
@@ -374,12 +395,14 @@ fn seal_vmess_aead_header(cmd_key: &[u8; 16], data: &[u8], time: i64) -> Vec<u8>
 }
 
 /// Encode a VMess AEAD request header (alterId=0). Ports `conn.go sendRequest`
-/// (AEAD branch) + `sealVMessAEADHeader`.
+/// (AEAD branch) + `sealVMessAEADHeader`. A mux stream has no `target`.
+/// `extra_options` are `OPT_GLOBAL_PADDING` and `OPT_AUTHENTICATED_LENGTH`.
 pub fn encode_request_header(
     uuid: &[u8; 16],
     cmd: u8,
     security: VmessSecurity,
-    target: &Address,
+    extra_options: u8,
+    target: Option<&Address>,
 ) -> VmessHeaderResult {
     let mut rng = rand::thread_rng();
 
@@ -400,7 +423,8 @@ pub fn encode_request_header(
     let padding_len: u8 = (rng.gen::<u8>()) % 16;
     let security_byte = (padding_len << 4) | (security as u8);
 
-    let addr_bytes = encode_address(target);
+    let addr_bytes = target.map(encode_address).unwrap_or_default();
+    let options = options(cmd, security, extra_options);
 
     // Plaintext header (conn.go sendRequest, buf before AEAD sealing).
     let mut header_plaintext = Vec::with_capacity(
@@ -410,7 +434,7 @@ pub fn encode_request_header(
     header_plaintext.extend_from_slice(&body_iv);
     header_plaintext.extend_from_slice(&body_key);
     header_plaintext.push(response_auth);
-    header_plaintext.push(OPT_CHUNK_STREAM);
+    header_plaintext.push(options);
     header_plaintext.push(security_byte);
     header_plaintext.push(0x00); // reserved
     header_plaintext.push(cmd);
@@ -432,35 +456,75 @@ pub fn encode_request_header(
         body_iv,
         response_auth,
         security,
+        options,
     }
 }
 
-// mihomo compat: UUID parsing is identical across VMess/VLESS; reuse the VLESS
-// copy rather than duplicating it.
-pub use crate::proxy::vless::header::parse_uuid;
+#[cfg(test)]
+pub mod test_support {
+    use super::*;
+    use crate::common::addr::decode_vmess;
+
+    /// What a server learns from the request that `sent` begins with: the
+    /// request itself, its command and its destination.
+    ///
+    /// mihomo compat: github.com/metacubex/sing-vmess service.go NewConnection.
+    pub fn open_request(uuid: &[u8; 16], sent: &[u8]) -> (VmessHeaderResult, u8, Option<Address>) {
+        let command_key = cmd_key(uuid);
+        let (auth_id, rest) = sent.split_at(16);
+        let (length, rest) = rest.split_at(2 + 16);
+        let (nonce, rest) = rest.split_at(8);
+        let open = |key_salt, iv_salt, sealed| {
+            let key = kdf(&command_key, &[key_salt, auth_id, nonce]);
+            let iv = kdf(&command_key, &[iv_salt, auth_id, nonce]);
+            let payload = aes_gcm::aead::Payload {
+                msg: sealed,
+                aad: auth_id,
+            };
+            let cipher = Aes128Gcm::new_from_slice(&key[..16]).unwrap();
+            cipher.decrypt(Nonce::from_slice(&iv[..12]), payload)
+        };
+        let length = open(
+            KDF_SALT_HEADER_PAYLOAD_LEN_KEY,
+            KDF_SALT_HEADER_PAYLOAD_LEN_IV,
+            length,
+        );
+        let length = usize::from(u16::from_be_bytes(length.unwrap().try_into().unwrap())) + 16;
+        let header = open(
+            KDF_SALT_HEADER_PAYLOAD_KEY,
+            KDF_SALT_HEADER_PAYLOAD_IV,
+            &rest[..length],
+        );
+        let header = header.unwrap();
+        let (header, checksum) = header.split_at(header.len() - 4);
+        assert_eq!(checksum, fnv1a32(header).to_be_bytes());
+        let (header, padding) = header.split_at(header.len() - usize::from(header[35] >> 4));
+        assert!(padding.len() < 16);
+        assert_eq!((header[0], header[36]), (VMESS_HEADER_VERSION, 0));
+        let request = VmessHeaderResult {
+            header_bytes: sent[..16 + 18 + 8 + length].to_vec(),
+            body_iv: header[1..17].try_into().unwrap(),
+            body_key: header[17..33].try_into().unwrap(),
+            response_auth: header[33],
+            options: header[34],
+            security: match header[35] & 15 {
+                3 => VmessSecurity::Aes128Gcm,
+                4 => VmessSecurity::Chacha20Poly1305,
+                security => {
+                    assert_eq!(security, 5);
+                    VmessSecurity::None
+                }
+            },
+        };
+        (request, header[37], decode_vmess(&header[38..]))
+    }
+}
 
 #[cfg(test)]
 mod tests {
+    use super::test_support::open_request;
     use super::*;
     use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-
-    #[test]
-    fn parse_uuid_valid() {
-        let uuid = parse_uuid("12345678-1234-1234-1234-123456789abc").unwrap();
-        assert_eq!(
-            uuid,
-            [
-                0x12, 0x34, 0x56, 0x78, 0x12, 0x34, 0x12, 0x34, 0x12, 0x34, 0x12, 0x34, 0x56, 0x78,
-                0x9a, 0xbc
-            ]
-        );
-    }
-
-    #[test]
-    fn parse_uuid_invalid() {
-        assert!(parse_uuid("1234").is_err());
-        assert!(parse_uuid("GGGGGGGG-GGGG-GGGG-GGGG-GGGGGGGGGGGG").is_err());
-    }
 
     #[test]
     fn fnv1a32_empty() {
@@ -663,36 +727,28 @@ mod tests {
     }
 
     #[test]
-    fn encode_request_header_layout() {
-        let uuid = parse_uuid("11111111-2222-3333-4444-555555555555").unwrap();
-        let target = Address::Domain("example.com".to_string(), 443);
-        let result = encode_request_header(&uuid, CMD_TCP, VmessSecurity::Aes128Gcm, &target);
-
-        // Wire = authID(16) + encLen(2+16) + connNonce(8) + encPayload(N+16).
-        // Plaintext for "example.com" (11 bytes):
-        //   1+16+16+1+1+1+1+1 + (2+1+1+11) + padding + 4 = 57 + padding
-        // and `padding_len` is `rng % 16`, so the wire length is pinned to
-        // 16+18+8+(57+16) = 115 at padding 0 and 130 at padding 15. Both ends
-        // are asserted: a loose lower bound alone was flaky whenever the RNG
-        // handed back a padding length of 0.
-        assert!(
-            (115..=130).contains(&result.header_bytes.len()),
-            "unexpected wire length {}",
-            result.header_bytes.len()
-        );
-        assert_ne!(result.body_key, [0u8; 16]);
-        assert_ne!(result.body_iv, [0u8; 16]);
-    }
-
-    #[test]
-    fn encode_request_header_ipv4() {
-        let uuid = [0xAA; 16];
-        let sock = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 4), 80));
-        let target = Address::Ip(sock);
-        let result =
-            encode_request_header(&uuid, CMD_TCP, VmessSecurity::Chacha20Poly1305, &target);
-        assert!(!result.header_bytes.is_empty());
-        assert_eq!(result.security, VmessSecurity::Chacha20Poly1305);
+    fn a_server_understands_the_request() {
+        let uuid = [0x11; 16];
+        let destinations = [
+            Address::domain("example.com", 443),
+            Address::ip("1.2.3.4:80".parse().unwrap()),
+            Address::ip("[2001:db8::7]:53".parse().unwrap()),
+        ];
+        let requests = destinations.map(|to| (CMD_TCP, Some(to)));
+        // A mux stream has no destination. The length of the padding is random.
+        for (cmd, target) in requests
+            .into_iter()
+            .chain((0..200).map(|_| (CMD_MUX, None)))
+        {
+            let security = VmessSecurity::Chacha20Poly1305;
+            let sent = encode_request_header(&uuid, cmd, security, 0, target.as_ref());
+            let (read, read_cmd, destination) = open_request(&uuid, &sent.header_bytes);
+            assert_eq!(read.header_bytes, sent.header_bytes);
+            assert_eq!((read.body_key, read.body_iv), (sent.body_key, sent.body_iv));
+            assert_eq!(read.response_auth, sent.response_auth);
+            assert_eq!((read.security, read.options), (security, 5));
+            assert_eq!((read_cmd, destination), (cmd, target));
+        }
     }
 
     #[test]
@@ -716,16 +772,29 @@ mod tests {
     }
 
     #[test]
-    fn security_from_str() {
-        assert_eq!(VmessSecurity::from_str("auto"), VmessSecurity::Aes128Gcm);
-        assert_eq!(
-            VmessSecurity::from_str("aes-128-gcm"),
-            VmessSecurity::Aes128Gcm
-        );
-        assert_eq!(
-            VmessSecurity::from_str("chacha20-poly1305"),
-            VmessSecurity::Chacha20Poly1305
-        );
-        assert_eq!(VmessSecurity::from_str("none"), VmessSecurity::None);
+    fn security_from_config() {
+        for (cipher, security) in [
+            ("auto", VmessSecurity::Aes128Gcm),
+            ("AES-128-GCM", VmessSecurity::Aes128Gcm),
+            ("chacha20-poly1305", VmessSecurity::Chacha20Poly1305),
+            ("none", VmessSecurity::None),
+            ("zero", VmessSecurity::None),
+        ] {
+            assert_eq!(VmessSecurity::from_config(cipher).unwrap(), security);
+        }
+        for unknown in ["aes-128-cfb", "something-random", ""] {
+            assert!(VmessSecurity::from_config(unknown).is_err());
+        }
+    }
+
+    /// mihomo compat: github.com/metacubex/sing-vmess client.go dialRaw.
+    #[test]
+    fn the_options_go_with_the_cipher_and_the_command() {
+        let extra = OPT_GLOBAL_PADDING | OPT_AUTHENTICATED_LENGTH;
+        for (cmd, unencrypted) in [(CMD_TCP, 0), (CMD_UDP, 1), (CMD_MUX, 0)] {
+            assert_eq!(options(cmd, VmessSecurity::None, extra), unencrypted);
+            assert_eq!(options(cmd, VmessSecurity::Aes128Gcm, 0), 5);
+            assert_eq!(options(cmd, VmessSecurity::Chacha20Poly1305, extra), 0x1d);
+        }
     }
 }
