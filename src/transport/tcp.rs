@@ -7,17 +7,25 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
 use tokio::net::{TcpStream, UdpSocket};
 
+#[cfg(unix)]
 use super::egress::Finder;
 use crate::common::addr::is_global_unicast;
 use crate::config::MiemieConfig;
 
 /// Go's `net.KeepAliveConfig` defaults, for a setting of 0 in the config.
 const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(15);
+#[cfg(unix)]
 const KEEP_ALIVE_PROBES: u32 = 9;
+
+/// What a connect says that has only begun.
+#[cfg(unix)]
+const IN_PROGRESS: i32 = libc::EINPROGRESS;
+#[cfg(windows)]
+const IN_PROGRESS: i32 = windows_sys::Win32::Networking::WinSock::WSAEWOULDBLOCK;
 
 /// The settings of the running config that apply to every socket.
 ///
@@ -58,7 +66,8 @@ static SETTINGS: RwLock<Settings> = RwLock::new(Settings {
 /// `auto-detect-interface`. Sockets without a configured interface are bound to
 /// the one it finds, so that the proxy's own traffic bypasses the TUN; this is
 /// how mihomo avoids routing loops, NOT via a firewall mark on our sockets.
-static FINDER: Mutex<Option<Finder>> = Mutex::new(None);
+#[cfg(unix)]
+static FINDER: parking_lot::Mutex<Option<Finder>> = parking_lot::Mutex::new(None);
 
 /// Take the socket settings over from a config.
 pub fn configure(config: &MiemieConfig) {
@@ -76,7 +85,8 @@ impl Settings {
             routing_mark: config.routing_mark.filter(|mark| *mark != 0),
             tcp_concurrent: config.tcp_concurrent,
             keep_alive: KeepAlive {
-                enabled: !config.disable_keep_alive,
+                // mihomo compat: component/keepalive — never on Android.
+                enabled: !config.disable_keep_alive && !cfg!(target_os = "android"),
                 idle: seconds(config.keep_alive_idle),
                 interval: seconds(config.keep_alive_interval),
             },
@@ -106,6 +116,7 @@ pub fn set_tcp_concurrent(enabled: bool) {
 
 /// From now on find out which interface leads to a destination, other than the
 /// TUN called `name`. Without one there is nothing to stay clear of.
+#[cfg(unix)]
 pub fn bypass_tun(name: Option<&str>) {
     *FINDER.lock() = name.map(Finder::new);
 }
@@ -115,7 +126,10 @@ pub fn bypass_tun(name: Option<&str>) {
 ///
 /// mihomo compat: dialer.go dialContext — `DefaultInterface`, then the finder.
 pub fn default_interface() -> Option<String> {
-    configured_interface().or_else(|| FINDER.lock().as_mut()?.default_interface())
+    let interface = configured_interface();
+    #[cfg(unix)]
+    let interface = interface.or_else(|| FINDER.lock().as_mut()?.default_interface());
+    interface
 }
 
 /// Options for an outbound socket, set per proxy.
@@ -138,7 +152,7 @@ impl ConnectOpts {
 
     /// Give a socket for traffic with `remote` its firewall mark and its
     /// interface: the proxy's own setting, else the default one.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn set_egress(&self, socket: &Socket, remote: IpAddr) -> io::Result<()> {
         if let Some(mark) = self.routing_mark.or(SETTINGS.read().routing_mark) {
             socket.set_mark(mark)?;
@@ -154,9 +168,20 @@ impl ConnectOpts {
         Ok(())
     }
 
-    #[cfg(not(target_os = "linux"))]
-    fn set_egress(&self, _socket: &Socket, _remote: IpAddr) -> io::Result<()> {
-        Ok(())
+    /// mihomo compat: component/dialer/mark_nonlinux.go — a socket has no mark
+    /// here, which the log says once.
+    #[cfg(windows)]
+    fn set_egress(&self, socket: &Socket, remote: IpAddr) -> io::Result<()> {
+        static TOLD: std::sync::Once = std::sync::Once::new();
+        if self.routing_mark.or(SETTINGS.read().routing_mark).is_some() {
+            TOLD.call_once(|| {
+                tracing::warn!("Routing mark on socket is not supported on current platform");
+            });
+        }
+        match self.interface.clone().or_else(configured_interface) {
+            Some(name) => crate::common::windows::bind_to_adapter(socket, &name, remote),
+            None => Ok(()),
+        }
     }
 }
 
@@ -188,9 +213,6 @@ fn bound_udp_socket(is_ipv6: bool, remote: IpAddr, opts: &ConnectOpts) -> io::Re
         true => (Domain::IPV6, IpAddr::from(Ipv6Addr::UNSPECIFIED)),
     };
     let socket = packet_socket(domain, remote, Type::DGRAM, Protocol::UDP, opts)?;
-    if is_ipv6 {
-        socket.set_only_v6(false)?;
-    }
     socket.bind(&SocketAddr::new(unspecified, 0).into())?;
     UdpSocket::from_std(socket.into())
 }
@@ -199,6 +221,7 @@ fn bound_udp_socket(is_ipv6: bool, remote: IpAddr, opts: &ConnectOpts) -> io::Re
 /// the kind that unprivileged processes may open.
 ///
 /// mihomo compat: dialer.go ICMPControl.
+#[cfg(unix)]
 pub fn icmp_socket(remote: IpAddr, kind: Type) -> io::Result<UdpSocket> {
     let (domain, protocol) = match remote {
         IpAddr::V4(_) => (Domain::IPV4, Protocol::ICMPV4),
@@ -217,6 +240,12 @@ fn packet_socket(
     opts: &ConnectOpts,
 ) -> io::Result<Socket> {
     let socket = Socket::new(domain, kind, Some(protocol))?;
+    #[cfg(windows)]
+    crate::common::windows::ignore_undelivered(&socket);
+    if domain == Domain::IPV6 && protocol == Protocol::UDP {
+        // Before the interface, which Windows takes for IPv6 alone otherwise.
+        socket.set_only_v6(false)?;
+    }
     if !remote.is_loopback() {
         opts.set_egress(&socket, remote)?;
     }
@@ -284,7 +313,7 @@ pub async fn connect(addr: SocketAddr, opts: &ConnectOpts) -> Result<TcpStream> 
 
         // Set TCP Fast Open
         if opts.tfo {
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             {
                 use std::os::unix::io::AsRawFd;
                 // TCP_FASTOPEN_CONNECT = 30
@@ -309,7 +338,7 @@ pub async fn connect(addr: SocketAddr, opts: &ConnectOpts) -> Result<TcpStream> 
 
         match socket.connect(&addr.into()) {
             Ok(()) => {}
-            Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
+            Err(e) if e.raw_os_error() == Some(IN_PROGRESS) => {}
             Err(e) => return Err(e),
         }
         let stream = TcpStream::from_std(socket.into())?;
@@ -340,12 +369,12 @@ fn set_keep_alive(socket: &Socket, keep_alive: KeepAlive) -> io::Result<()> {
     if !keep_alive.enabled {
         return socket.set_keepalive(false);
     }
-    socket.set_tcp_keepalive(
-        &TcpKeepalive::new()
-            .with_time(keep_alive.idle)
-            .with_interval(keep_alive.interval)
-            .with_retries(KEEP_ALIVE_PROBES),
-    )
+    let probes = TcpKeepalive::new()
+        .with_time(keep_alive.idle)
+        .with_interval(keep_alive.interval);
+    #[cfg(unix)]
+    let probes = probes.with_retries(KEEP_ALIVE_PROBES);
+    socket.set_tcp_keepalive(&probes)
 }
 
 #[cfg(test)]
@@ -420,7 +449,6 @@ mod tests {
     ///
     /// mihomo compat: component/dialer/bind_linux.go bindControl, dialer.go
     /// listenConfig.
-    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn loopback_peers_are_not_reached_through_the_interface() {
         // Binding to it fails: there is no such device.
@@ -436,6 +464,23 @@ mod tests {
         let elsewhere: SocketAddr = "192.0.2.1:9".parse().unwrap();
         connect(elsewhere, &opts).await.unwrap_err();
         udp_socket(elsewhere.ip(), &opts).unwrap_err();
+
+        // Through that of loopback, nobody else can be reached.
+        #[cfg(windows)]
+        {
+            let opts = ConnectOpts {
+                interface: Some("Loopback Pseudo-Interface 1".to_string()),
+                ..Default::default()
+            };
+            connect(elsewhere, &opts).await.unwrap_err();
+            let ipv4 = udp_socket(elsewhere.ip(), &opts).unwrap();
+            ipv4.send_to(b"x", elsewhere).await.unwrap_err();
+            let (both, is_ipv6) = dual_stack_udp_socket(elsewhere.ip(), &opts).unwrap();
+            assert!(is_ipv6);
+            for remote in ["[::ffff:192.0.2.1]:9", "[2001:db8::1]:9"] {
+                both.send_to(b"x", remote).await.unwrap_err();
+            }
+        }
     }
 
     /// mihomo compat: dialer.go parallelDialContext, dualStackDialContext and

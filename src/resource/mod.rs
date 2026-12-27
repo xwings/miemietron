@@ -310,8 +310,10 @@ pub fn safe_dirs(home_dir: &Path) -> Vec<PathBuf> {
     with_listed(home_dir, &std::env::var("SAFE_PATHS").unwrap_or_default())
 }
 
+/// `listed` as the PATH of the system is.
 fn with_listed(home_dir: &Path, listed: &str) -> Vec<PathBuf> {
-    let listed = listed.split(':').map(str::trim);
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    let listed = listed.split(separator).map(str::trim);
     let listed = listed.filter(|dir| !dir.is_empty()).map(PathBuf::from);
     std::iter::once(home_dir.to_path_buf())
         .chain(listed)
@@ -377,13 +379,14 @@ mod tests {
     #[tokio::test]
     async fn files_are_replaced_in_one_step_where_they_are() {
         let dir = tempfile::tempdir().unwrap();
-        let [real, link, other] =
-            ["memory/file", "link", "other"].map(|name| dir.path().join(name));
+        let real = dir.path().join("memory/file");
         std::fs::create_dir(dir.path().join("memory")).unwrap();
-        std::os::unix::fs::symlink("memory/file", &link).unwrap();
-        std::os::unix::fs::symlink(&link, &other).unwrap();
         // The memory is empty at first, as it is after a restart.
+        #[cfg(unix)]
         for content in [b"old", b"new"] {
+            let [link, other] = ["link", "other"].map(|name| dir.path().join(name));
+            let _ = std::os::unix::fs::symlink("memory/file", &link);
+            let _ = std::os::unix::fs::symlink(&link, &other);
             write_file(&other, content).await.unwrap();
             assert_eq!(std::fs::read(&real).unwrap(), content);
             for link in [&link, &other] {
@@ -548,7 +551,10 @@ mod tests {
     /// mihomo compat: constant/path.go GetPathByHash, IsSafePath.
     #[test]
     fn copies_stay_in_the_directories_meant_for_them() {
-        let home = Path::new("/etc/openclash");
+        let (home, separator) = match cfg!(windows) {
+            true => (Path::new("C:/etc/openclash"), ";"),
+            false => (Path::new("/etc/openclash"), ":"),
+        };
         let remote = Remote {
             url: "https://example.com/list".to_string(),
             ..Default::default()
@@ -570,15 +576,27 @@ mod tests {
         ] {
             assert!(safe_path(home, path).is_err(), "{path}");
         }
+        #[cfg(windows)]
+        for path in [
+            r"..\list",
+            "C:list",
+            r"D:\list",
+            r"\\server\etc\openclash\list",
+        ] {
+            assert!(safe_path(home, path).is_err(), "{path}");
+        }
         // A home directory that is not absolute vouches for nothing.
         assert!(!is_inside(Path::new("list"), Path::new("")));
 
         for (listed, expected) in [
-            ("", &["/etc/openclash"][..]),
-            ("/usr/share: /b ::", &["/etc/openclash", "/usr/share", "/b"]),
+            ("", &[home][..]),
+            (
+                "/usr/share: /b ::",
+                &[home, Path::new("/usr/share"), Path::new("/b")],
+            ),
         ] {
-            let expected: Vec<_> = expected.iter().map(PathBuf::from).collect();
-            assert_eq!(with_listed(home, listed), expected);
+            let listed = listed.replace(':', separator);
+            assert_eq!(with_listed(home, &listed), expected);
         }
     }
 }

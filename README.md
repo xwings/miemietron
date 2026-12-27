@@ -99,7 +99,8 @@ cross build --release --target aarch64-unknown-linux-musl
 ```
 
 All builds are statically linked — single binary, zero dependencies.
-See [BUILD.md](BUILD.md) for detailed build and deploy instructions.
+See [BUILD.md](BUILD.md) for detailed build and deploy instructions, and for Android and
+Windows.
 
 ## Usage
 
@@ -116,10 +117,16 @@ miemietron -v
 
 ## Target Platforms
 
-| Target | Triple | Use Case |
-|--------|--------|----------|
-| x86_64 | `x86_64-unknown-linux-musl` | Soft routers, VMs |
-| ARM64  | `aarch64-unknown-linux-musl` | MediaTek Filogic routers, RPi 3/4/5 |
+The files of a [release](https://github.com/xwings/miemietron/releases), each with its
+`.sha256`:
+
+| File | Triple | Use Case |
+|------|--------|----------|
+| `miemietron-linux-x86_64` | `x86_64-unknown-linux-musl` | Linux and OpenWrt: soft routers, VMs |
+| `miemietron-linux-aarch64` | `aarch64-unknown-linux-musl` | Linux and OpenWrt on ARMv8: MediaTek Filogic routers, RPi 3/4/5 |
+| `miemietron-android-aarch64` | `aarch64-linux-android` | Android 9 or later on ARMv8; TUN needs root |
+| `miemietron-windows-x86_64.exe` | `x86_64-pc-windows-gnu` | Windows 10 or later; no TUN, redir or TPROXY |
+
 ## Architecture
 
 See [CLAUDE.md](CLAUDE.md) for the full design document.

@@ -38,6 +38,7 @@ use upstream::{Matchers, Upstream, Upstreams};
 /// reload must therefore ask for the resolver per query instead of keeping
 /// the `Arc<DnsResolver>` it was started with: that one's fake-ip pool is
 /// not the pool connections are looked up in any more.
+#[cfg(unix)]
 pub type ResolverProvider = Arc<dyn Fn() -> Arc<DnsResolver> + Send + Sync>;
 
 /// Entries the ip→host mapping holds.
@@ -507,6 +508,7 @@ impl DnsResolver {
 /// The largest reply to a hijacked UDP query (mihomo
 /// `resolver.SafeDnsPacketSize`: "safe size which is 1232 from
 /// https://dnsflagday.net/2020/, so 2048 is enough").
+#[cfg(any(unix, test))]
 pub const SAFE_DNS_PACKET_SIZE: usize = 2048;
 
 /// Process a raw DNS query packet and produce a raw DNS response packet.

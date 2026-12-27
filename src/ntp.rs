@@ -186,7 +186,14 @@ async fn exchange(state: &AppState, config: &NtpConfig) -> Result<Response> {
     parse_response(&answer[..len], nonce, sent, SystemTime::now())
 }
 
+#[cfg(windows)]
+fn set_system_time(unix_nanos: i128) -> std::io::Result<()> {
+    let since_epoch = Duration::from_nanos(unix_nanos.max(0) as u64);
+    crate::common::windows::set_clock(UNIX_EPOCH + since_epoch)
+}
+
 /// mihomo compat: `setSystemTime` (`ntp/ntp/time_unix.go`).
+#[cfg(unix)]
 fn set_system_time(unix_nanos: i128) -> std::io::Result<()> {
     let time = libc::timeval {
         tv_sec: unix_nanos.div_euclid(1_000_000_000) as _,

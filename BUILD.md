@@ -42,7 +42,24 @@ ls -lh target/x86_64-unknown-linux-musl/release/miemietron
 cross build --release --target aarch64-unknown-linux-musl
 ```
 
-## Install cross (for ARM builds)
+## Static Binary for Android (aarch64)
+
+```bash
+# With an NDK from r27 to r29. What older ones link, as that of cross, does not start
+# on phones with pages of 16 KiB; the libc of r30 clashes with Rust's own symbols.
+rustup target add aarch64-linux-android
+PATH="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH" \
+  cargo build --release --target aarch64-linux-android
+```
+
+## Static Binary for Windows (x86_64)
+
+```bash
+# Needs nothing but the DLLs that are part of Windows
+cross build --release --target x86_64-pc-windows-gnu
+```
+
+## Install cross (for ARM64 Linux and Windows)
 
 ```bash
 # Pre-built binary (fast):
@@ -73,11 +90,17 @@ ssh root@router '/etc/init.d/openclash restart'
 
 ## Release Process
 
-Pushing a `v*` tag triggers GitHub Actions CI which automatically:
+A new tag, be it `v0.2.0` or `0.2.0`, pushed or made along with a release on GitHub,
+triggers GitHub Actions which automatically:
 
-1. Cross-compiles static musl binaries for x86_64 and aarch64
-2. Generates SHA256 checksums
-3. Creates a GitHub Release with binaries attached
+1. Cross-compiles static binaries for Linux (x86_64, aarch64), Android (aarch64) and
+   Windows (x86_64), and generates SHA256 checksums
+2. Starts each of them and connects through it (`.github/smoke.sh`)
+3. Creates a GitHub Release with the binaries attached, or attaches them to the one
+   that is there
+
+If one of them cannot be built or does not work, none is attached. The workflows are
+those of the tagged commit.
 
 ```bash
 # 1. Bump version in Cargo.toml

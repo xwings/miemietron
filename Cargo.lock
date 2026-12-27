@@ -1443,7 +1443,7 @@ dependencies = [
 
 [[package]]
 name = "miemietron"
-version = "0.2.31"
+version = "0.2.33-dev"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1516,6 +1516,7 @@ dependencies = [
  "url",
  "uuid",
  "webpki-roots 0.26.11",
+ "windows-sys 0.61.2",
  "x25519-dalek",
  "zip",
 ]

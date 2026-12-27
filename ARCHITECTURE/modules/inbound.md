@@ -79,4 +79,4 @@ without root; unit tests do not prove them.
 An HTTP connection lasts as HTTP/1.1 has it; mihomo closes it after a request
 without `Proxy-Connection: keep-alive`. A URL with raw `<` or `>`, a backtick in
 the path, a `"` in the query or bytes that are not UTF-8 gets 400, and so do
-folded headers.
+folded headers. Windows has neither redir nor TPROXY.

@@ -1,4 +1,6 @@
-use std::net::{IpAddr, SocketAddr};
+#[cfg(unix)]
+use std::net::IpAddr;
+use std::net::SocketAddr;
 use std::path::Path;
 
 /// The process behind a connection; empty if it is not known.
@@ -14,38 +16,64 @@ pub struct Process {
 
 /// Look up the process that owns the socket `src` of a `network`, "tcp" or
 /// "udp".
-///
-/// Strategy (Linux only):
-/// 1. Parse /proc/net/{tcp,udp} (or tcp6, udp6) to find the inode of the socket
-///    and whose it is.
-/// 2. Scan /proc/*/fd/ symlinks to find which PID owns that inode.
-/// 3. Read /proc/{pid}/exe to get the process executable path.
 pub fn lookup_process(network: &str, src: SocketAddr) -> Option<Process> {
-    #[cfg(target_os = "linux")]
-    {
-        lookup_process_linux(network, src)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (network, src);
-        None
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn lookup_process_linux(network: &str, src: SocketAddr) -> Option<Process> {
-    let (uid, inode) = find_socket(network, src)?;
-    let pid = find_pid_by_inode(inode)?;
-    let path = read_process_exe(pid)?;
+    let (uid, path) = owner_of(network, src)?;
     let name = Path::new(&path)
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| path.clone());
+    #[cfg(target_os = "android")]
+    let name = package_of(uid).unwrap_or(name);
 
     Some(Process { uid, name, path })
 }
 
-#[cfg(target_os = "linux")]
+/// The app that `uid` stands for, if it is but one.
+///
+/// mihomo compat: listener/sing_tun/server_android.go findPackageName — an app goes
+/// by its package, whichever of its processes it is. Apps that share a user have a
+/// name in common there, which is not in this file.
+#[cfg(target_os = "android")]
+fn package_of(uid: u32) -> Option<String> {
+    let packages = std::fs::read_to_string("/data/system/packages.list").ok()?;
+    // The same app has another number for each user of the phone.
+    let app = (uid % 100_000).to_string();
+    let mut names = packages.lines().filter_map(|line| {
+        let mut fields = line.split(' ');
+        let name = fields.next()?;
+        (fields.next()? == app).then(|| name.to_string())
+    });
+    let name = names.next()?;
+    names.next().is_none().then_some(name)
+}
+
+/// mihomo compat: component/process/process_windows.go — users have no numbers.
+#[cfg(windows)]
+fn owner_of(network: &str, src: SocketAddr) -> Option<(u32, String)> {
+    Some((0, crate::common::windows::owner_of(network, src)?))
+}
+
+/// Strategy:
+/// 1. Parse /proc/net/{tcp,udp} (or tcp6, udp6) to find the inode of the socket
+///    and whose it is.
+/// 2. Scan /proc/*/fd/ symlinks to find which PID owns that inode.
+/// 3. Read /proc/{pid}/exe to get the process executable path.
+#[cfg(unix)]
+fn owner_of(network: &str, src: SocketAddr) -> Option<(u32, String)> {
+    let socket = find_socket(network, src);
+    // mihomo compat: component/process/process_linux.go — the apps of Android use
+    // sockets of IPv6 for IPv4 as well.
+    #[cfg(target_os = "android")]
+    let socket = socket.or_else(|| match src.ip() {
+        IpAddr::V4(ip) => find_socket(network, (ip.to_ipv6_mapped(), src.port()).into()),
+        IpAddr::V6(_) => None,
+    });
+    let (uid, inode) = socket?;
+    let pid = find_pid_by_inode(inode)?;
+    Some((uid, read_process_exe(pid)?))
+}
+
+#[cfg(unix)]
 fn find_socket(network: &str, src: SocketAddr) -> Option<(u32, u64)> {
     let family = if src.is_ipv4() { "" } else { "6" };
     let content = std::fs::read_to_string(format!("/proc/net/{network}{family}")).ok()?;
@@ -76,7 +104,7 @@ fn find_socket(network: &str, src: SocketAddr) -> Option<(u32, u64)> {
     None
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn ip_to_proc_hex(ip: &IpAddr) -> String {
     match ip {
         IpAddr::V4(v4) => {
@@ -103,7 +131,7 @@ fn ip_to_proc_hex(ip: &IpAddr) -> String {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn find_pid_by_inode(target_inode: u64) -> Option<u32> {
     let target_link = format!("socket:[{target_inode}]");
 
@@ -140,6 +168,16 @@ fn find_pid_by_inode(target_inode: u64) -> Option<u32> {
     None
 }
 
+/// mihomo compat: component/process/process_linux.go — all apps of Android run
+/// the same program, so a process goes by the name it is started with.
+#[cfg(target_os = "android")]
+fn read_process_exe(pid: u32) -> Option<String> {
+    let command = std::fs::read_to_string(format!("/proc/{pid}/cmdline")).ok()?;
+    let name = command.split(|c: char| c.is_control() || c.is_whitespace());
+    let name = Path::new(name.into_iter().next()?).file_name()?;
+    Some(name.to_string_lossy().into_owned())
+}
+
 #[cfg(target_os = "linux")]
 fn read_process_exe(pid: u32) -> Option<String> {
     let exe_path = format!("/proc/{pid}/exe");
@@ -154,7 +192,7 @@ fn read_process_exe(pid: u32) -> Option<String> {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::net::{TcpListener, TcpStream, UdpSocket};
@@ -162,19 +200,32 @@ mod tests {
     #[test]
     fn finds_the_owner_of_a_socket() {
         let path = std::env::current_exe().unwrap();
+        // There it goes by its name alone.
+        #[cfg(target_os = "android")]
+        let path = Path::new(path.file_name().unwrap());
+        #[cfg(unix)]
+        let uid = unsafe { libc::getuid() };
+        #[cfg(windows)]
+        let uid = 0;
         let this = Some(Process {
-            uid: unsafe { libc::getuid() },
+            uid,
             name: path.file_name().unwrap().to_string_lossy().into_owned(),
             path: path.to_string_lossy().into_owned(),
         });
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        assert_eq!(lookup_process("tcp", stream.local_addr().unwrap()), this);
+        for (loopback, any) in [("127.0.0.1", "0.0.0.0"), ("::1", "::")] {
+            let Ok(listener) = TcpListener::bind((loopback, 0)) else {
+                assert_eq!(loopback, "::1", "there may be no IPv6 on this machine");
+                continue;
+            };
+            let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            assert_eq!(lookup_process("tcp", stream.local_addr().unwrap()), this);
 
-        // Bound to no address in particular, seen with the one it sends from.
-        let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
-        let src = SocketAddr::from(([127, 0, 0, 1], socket.local_addr().unwrap().port()));
-        assert_eq!(lookup_process("udp", src), this);
+            // Bound to no address in particular, seen with the one it sends from.
+            let socket = UdpSocket::bind((any, 0)).unwrap();
+            let port = socket.local_addr().unwrap().port();
+            let src = SocketAddr::new(loopback.parse().unwrap(), port);
+            assert_eq!(lookup_process("udp", src), this);
+        }
     }
 }

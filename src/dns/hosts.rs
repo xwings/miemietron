@@ -85,7 +85,7 @@ impl Hosts {
         }
         Ok(Self {
             entries,
-            system: use_system_hosts.then(|| SystemHosts::new("/etc/hosts")),
+            system: use_system_hosts.then(|| SystemHosts::new(system_hosts_path())),
         })
     }
 
@@ -130,6 +130,15 @@ fn lan_addresses() -> Result<Vec<String>> {
     let addresses = interface_addresses()?;
     let reachable = addresses.iter().filter(|ip| is_global_unicast(ip));
     Ok(reachable.map(IpAddr::to_string).collect())
+}
+
+/// mihomo compat: component/resolver/hosts/hosts_windows.go, hosts_unix.go.
+fn system_hosts_path() -> PathBuf {
+    if cfg!(windows) {
+        let system = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        return PathBuf::from(system).join(r"System32\drivers\etc\hosts");
+    }
+    "/etc/hosts".into()
 }
 
 /// The system's own hosts file.
@@ -283,9 +292,10 @@ nas-alias.example.com: nas.lan",
     }
 
     /// `lan` stands for the machine's own addresses, loopback left out.
-    #[cfg(target_os = "linux")]
     #[test]
     fn lan_is_this_machine() {
+        let loopback = IpAddr::from([127, 0, 0, 1]);
+        assert!(interface_addresses().unwrap().contains(&loopback));
         let addresses = lan_addresses().unwrap();
         assert!(!addresses.iter().any(|ip| ip.starts_with("127.")));
         // Without any address the value is invalid, as in mihomo.

@@ -14,3 +14,14 @@
 # CARGO_ENCODED_RUSTFLAGS is set, so builds must set neither.
 [target.'cfg(target_arch = "aarch64")']
 rustflags = ["--cfg", "aes_armv8", "--cfg", "polyval_armv8", "--cfg", "chacha20_force_neon"]
+
+# The NDK links against the libraries of the phone unless told otherwise. musl and
+# MinGW targets link statically by themselves. Phones may have pages of 16 KiB.
+[target.aarch64-linux-android]
+linker = "aarch64-linux-android28-clang"
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=-Wl,-z,max-page-size=16384"]
+
+# jemalloc is made for one size of pages and does not run where they are larger. Not
+# knowing the machine it is for, it takes 4 KiB; a Raspberry Pi 5 has 16 KiB (2^14).
+[env]
+AARCH64_UNKNOWN_LINUX_MUSL_JEMALLOC_SYS_WITH_LG_PAGE = "14"

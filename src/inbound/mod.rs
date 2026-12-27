@@ -6,6 +6,7 @@
 //! rule-matching and proxying.
 
 mod http;
+#[cfg(unix)]
 mod redir;
 mod socks;
 
@@ -17,14 +18,14 @@ use anyhow::{bail, Result};
 use ipnet::IpNet;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
-use tokio::try_join;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info};
 
 use crate::common::listen;
 use crate::config::MiemieConfig;
 use crate::conn::{ConnectionManager, Inbound, InboundType};
 use crate::transport::tcp::configure_accepted;
-use crate::tun;
+#[cfg(unix)]
+use {crate::tun, tokio::try_join, tracing::warn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Listener {
@@ -146,8 +147,11 @@ impl Listener {
     async fn run(self, addr: SocketAddr, conn_manager: Arc<ConnectionManager>) -> Result<()> {
         match self {
             Self::Http | Self::Socks | Self::Mixed => self.run_proxy(addr, conn_manager).await,
+            #[cfg(windows)]
+            Self::Redir | Self::Tproxy => bail!("not supported on current platform"),
             // mihomo compat: listener.go ReCreateRedir and ReCreateTProxy —
             // TPROXY datagrams are taken on either port.
+            #[cfg(unix)]
             Self::Redir | Self::Tproxy => {
                 let datagrams = async {
                     let listener = tun::run_tproxy_udp_listener(addr, conn_manager.clone());
@@ -265,8 +269,6 @@ mod tests {
     use super::*;
     use crate::common::listen::test_support::free_addr;
     use crate::conn::test_support::manager;
-    use socket2::SockRef;
-    use std::os::fd::BorrowedFd;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UdpSocket;
@@ -437,14 +439,16 @@ mod tests {
 
     /// Whether this process has the other end of the connection of `client`, and
     /// sends small segments over it at once.
+    #[cfg(unix)]
     fn sends_at_once(client: SocketAddr) -> bool {
+        use std::os::fd::BorrowedFd;
         let mut files = std::fs::read_dir("/proc/self/fd").unwrap();
         files.any(|file| {
             let fd = file.unwrap().file_name().into_string().unwrap();
             // SAFETY: it is only asked for its options. If another test closes
             // it in the meantime, there is no answer.
             let socket = unsafe { BorrowedFd::borrow_raw(fd.parse().unwrap()) };
-            let socket = SockRef::from(&socket);
+            let socket = socket2::SockRef::from(&socket);
             let peer = socket.peer_addr().ok().and_then(|peer| peer.as_socket());
             peer == Some(client) && socket.nodelay().unwrap_or(false)
         })
@@ -452,6 +456,7 @@ mod tests {
 
     /// Regression: the end of an answer that comes in small pieces reached the
     /// client 40 ms late.
+    #[cfg(unix)]
     #[tokio::test]
     async fn clients_get_small_segments_at_once() {
         for listener in [Listener::Http, Listener::Socks, Listener::Mixed] {
@@ -470,6 +475,7 @@ mod tests {
 
     /// Regression: for a client of the port itself the core dialed itself, and
     /// so again for that connection, without end.
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_core_is_no_client_of_its_own() {
         let manager = Arc::new(manager("rules: ['MATCH,DIRECT']").await);

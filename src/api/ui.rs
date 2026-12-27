@@ -294,6 +294,15 @@ mod tests {
         archive.into_inner().unwrap().finish().unwrap()
     }
 
+    /// What a path of Windows would be elsewhere.
+    fn as_on_unix(path: &Path) -> String {
+        let path = path.display().to_string();
+        match cfg!(windows) {
+            true => path.replace('\\', "/").replace("C:", ""),
+            false => path,
+        }
+    }
+
     /// The files below `dir`, by their paths.
     fn files(dir: &Path) -> Vec<String> {
         fn visit(dir: &Path, top: &Path, files: &mut Vec<String>) {
@@ -301,7 +310,7 @@ mod tests {
                 let path = file.unwrap().path();
                 match path.symlink_metadata().unwrap().is_dir() {
                     true => visit(&path, top, files),
-                    false => files.push(path.strip_prefix(top).unwrap().display().to_string()),
+                    false => files.push(as_on_unix(path.strip_prefix(top).unwrap())),
                 }
             }
         }
@@ -444,9 +453,12 @@ mod tests {
     #[tokio::test]
     async fn a_dashboard_does_not_replace_the_home_directory() {
         let server = Server::start(zip(&["b/index.html"])).await;
-        for dir in [".", "ui/..", "link"] {
+        // It takes a privilege to make a link on Windows.
+        let link = cfg!(unix).then_some("link");
+        for dir in [".", "ui/.."].into_iter().chain(link) {
             let home = tempfile::tempdir().unwrap();
             fs::create_dir(home.path().join("ui")).unwrap();
+            #[cfg(unix)]
             std::os::unix::fs::symlink(".", home.path().join("link")).unwrap();
             fs::write(home.path().join("config.yaml"), "").unwrap();
             let yaml = format!(
@@ -474,13 +486,17 @@ mod tests {
     /// mihomo compat: config.go parseController.
     #[test]
     fn dashboards_are_kept_in_safe_places() {
-        let home = Path::new("/etc/core");
+        let home = Path::new(if cfg!(windows) {
+            "C:/etc/core"
+        } else {
+            "/etc/core"
+        });
         let dir = |yaml: &str| {
             let config = MiemieConfig::parse_str(yaml).unwrap();
-            match download_dir(&config, home) {
-                Ok(dir) => dir.display().to_string(),
-                Err(e) => e.to_string().lines().next().unwrap().to_string(),
-            }
+            as_on_unix(&match download_dir(&config, home) {
+                Ok(dir) => dir,
+                Err(e) => e.to_string().lines().next().unwrap().into(),
+            })
         };
         for (yaml, expected) in [
             ("{}", "/etc/core/ui"),

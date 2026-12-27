@@ -415,14 +415,18 @@ rules: ['MATCH,far']
 
     #[tokio::test]
     async fn a_way_that_leads_nowhere_is_an_error() {
+        let no_interface = match cfg!(windows) {
+            true => "interface not found",
+            false => "os error",
+        };
         for (entry, expected) in [
             (
                 "192.0.2.1#no-udp",
                 "proxy adapter [no-udp] UDP is not supported",
             ),
             // There is no such outbound, so it must be an interface.
-            ("192.0.2.1#no-such-dev0", "os error"),
-            ("tcp://192.0.2.1#no-such-dev0", "os error"),
+            ("192.0.2.1#no-such-dev0", no_interface),
+            ("tcp://192.0.2.1#no-such-dev0", no_interface),
         ] {
             let tunnel = tunnel(&format!("nameserver: ['{entry}']"), "").await;
             let error = lookup(tunnel, "www.example.com").await.unwrap_err();

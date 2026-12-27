@@ -562,7 +562,10 @@ mod tests {
         ] {
             let (proxy, _manager) = start(Listener::Mixed, config).await;
             let mut client = TcpStream::connect(proxy).await.unwrap();
-            let request = [&[4, 1], &port[..], &ip, rest, b"hi"].concat();
+            // It ends with a reset if nobody wants that, and Windows forgets the
+            // answer then.
+            let early = if reply == 90 { &b"hi"[..] } else { b"" };
+            let request = [&[4, 1], &port[..], &ip, rest, early].concat();
             client.write_all(&request).await.unwrap();
             let mut answer = [0; 8];
             client.read_exact(&mut answer).await.unwrap();

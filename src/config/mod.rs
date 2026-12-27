@@ -494,6 +494,14 @@ impl MiemieConfig {
                 "external-controller-tls",
                 self.external_controller_tls.as_deref() > Some(""),
             ),
+            (
+                "external-controller-unix",
+                cfg!(windows) && self.external_controller_unix.as_deref() > Some(""),
+            ),
+            (
+                "external-controller-pipe",
+                has_text("external-controller-pipe"),
+            ),
             ("external-doh-server", has_text("external-doh-server")),
             ("ss-config", has_text("ss-config")),
             ("vmess-config", has_text("vmess-config")),
@@ -757,10 +765,15 @@ geo-update-interval: 24
         };
         let none = "tunnels: []\niptables: {enable: false}\nexternal-controller-tls: ''\nss-config: ''\nmixed-port: 7890\n";
         assert!(options(none).is_empty());
-        let some = "tunnels: ['tcp,127.0.0.1:1,a.example:1,DIRECT']\niptables: {enable: true}\nexternal-doh-server: /dns-query\n";
+        let some = "tunnels: ['tcp,127.0.0.1:1,a.example:1,DIRECT']\niptables: {enable: true}\nexternal-controller-pipe: core\nexternal-doh-server: /dns-query\n";
         assert_eq!(
             options(some),
-            ["tunnels", "iptables", "external-doh-server"]
+            [
+                "tunnels",
+                "iptables",
+                "external-controller-pipe",
+                "external-doh-server"
+            ]
         );
     }
 

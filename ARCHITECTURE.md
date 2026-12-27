@@ -23,7 +23,7 @@ and retain cross-owner constraints and verification evidence.
 | --- | --- |
 | Purpose | Rust replacement for mihomo Meta as OpenClash runs it: proxy traffic, YAML config, controller API. Full parity is the target, not a claim. |
 | Language | Rust 2021, stable in CI, no pinned MSRV; Tokio, axum, rustls ([Cargo.toml](Cargo.toml)). |
-| Targets | Linux and OpenWrt, static musl builds for x86_64 and aarch64 ([CI](.github/workflows/ci.yml)). Host tests do not prove router behavior. |
+| Targets | Static: Linux and OpenWrt on x86_64 and aarch64, Android on aarch64, Windows on x86_64 ([CI](.github/workflows/build.yml)). Host tests do not prove router behavior. |
 | Out of scope | QUIC-based proxy protocols, custom `listeners:`. Each module lists what else is missing. |
 
 ## System Design
@@ -66,11 +66,11 @@ Run at the repository root. Modules name further checks.
 | Change/check | Command and working directory | Prerequisites / pass evidence |
 | --- | --- | --- |
 | Build | `cargo check`; CI: `cargo build --all-features` | Exit 0, no new warnings |
-| Tests | `cargo test --all-features` | All pass; Linux only |
+| Tests | `cargo test --all-features` | All pass |
 | Format | `cargo fmt --check` | No diff |
 | Real config: connections, DNS, rules, TUN, sniffer | `cargo build`, then `timeout 30 target/debug/miemietron -d <dir> -f <file in dir>`; a missing file is created without proxies | `curl` domestic and foreign URLs through the mixed port; chains and rules in `/connections` are right. TUN needs CAP_NET_ADMIN. |
 
-For static cross builds see [runtime](ARCHITECTURE/modules/runtime.md).
+For static builds see [BUILD.md](BUILD.md).
 
 ## Task Index
 

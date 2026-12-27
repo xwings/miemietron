@@ -3,7 +3,7 @@ name: CI
 on:
   push:
     branches: [dev]
-    tags: ["v*"]
+    tags: ["v*", "[0-9]*"]
   pull_request:
     branches: [dev]
 
@@ -30,69 +30,6 @@ jobs:
         run: cargo test --all-features
 
   build:
-    name: Build (${{ matrix.target }})
-    runs-on: ubuntu-latest
+    name: Build
     needs: [test]
-    strategy:
-      fail-fast: false
-      matrix:
-        target:
-          - x86_64-unknown-linux-musl
-          - aarch64-unknown-linux-musl
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-
-      - name: Install cross
-        run: |
-          curl -sSfL https://github.com/cross-rs/cross/releases/latest/download/cross-x86_64-unknown-linux-musl.tar.gz \
-            | tar xz -C /usr/local/bin cross
-
-      - name: Build release binary
-        # No RUSTFLAGS: it would make Cargo drop .cargo/config.toml's rustflags.
-        # musl targets link statically by default; the next step checks it.
-        run: cross build --release --target ${{ matrix.target }}
-
-      - name: Verify static linking
-        run: |
-          BINARY="target/${{ matrix.target }}/release/miemietron"
-          echo "--- file ---"
-          file "$BINARY"
-          echo "--- readelf ---"
-          readelf -d "$BINARY" 2>&1 || true
-
-          # Must be statically linked (musl)
-          if file "$BINARY" | grep -q "dynamically linked"; then
-            echo "FAIL: binary is dynamically linked!"
-            exit 1
-          fi
-
-          # Must be a static PIE or statically linked ELF
-          if file "$BINARY" | grep -q "statically linked"; then
-            echo "OK: statically linked"
-          elif file "$BINARY" | grep -q "static-pie"; then
-            echo "OK: static-pie linked"
-          elif ! readelf -d "$BINARY" 2>/dev/null | grep -q "NEEDED"; then
-            echo "OK: no NEEDED entries (fully static)"
-          else
-            echo "FAIL: has dynamic library dependencies:"
-            readelf -d "$BINARY" | grep NEEDED
-            exit 1
-          fi
-
-      - name: Print binary size
-        run: ls -lh target/${{ matrix.target }}/release/miemietron
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: miemietron-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/miemietron
-          retention-days: 7
+    uses: ./.github/workflows/build.yml

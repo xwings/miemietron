@@ -369,18 +369,25 @@ impl DotClient {
     }
 }
 
-/// The nameservers /etc/resolv.conf names, or `default` when it names none.
+/// The nameservers of the system, or `default` when it has none: those that
+/// /etc/resolv.conf names, or Windows itself.
 ///
 /// mihomo compat: dns/system.go, dns/system_posix.go dnsReadConfig.
 async fn system_nameservers(default: &[SocketAddr]) -> Vec<SocketAddr> {
-    let config = tokio::fs::read_to_string("/etc/resolv.conf").await;
-    let servers = parse_resolv_conf(&config.unwrap_or_default());
+    #[cfg(unix)]
+    let servers = {
+        let config = tokio::fs::read_to_string("/etc/resolv.conf").await;
+        parse_resolv_conf(&config.unwrap_or_default())
+    };
+    #[cfg(windows)]
+    let servers = crate::common::windows::nameservers().unwrap_or_default();
     if servers.is_empty() {
         return default.to_vec();
     }
     servers
 }
 
+#[cfg(unix)]
 fn parse_resolv_conf(config: &str) -> Vec<SocketAddr> {
     config
         .lines()
@@ -1352,8 +1359,8 @@ mod tests {
     async fn a_lookup_outlives_its_caller() {
         let (server, asked) = counting_nameserver([203, 0, 113, 9]).await;
         let main = main_of(&server);
-        let impatient = timeout_at(Instant::now(), lookup(&main, "www.example.com"));
-        assert!(impatient.await.is_err());
+        let impatient = futures_util::FutureExt::now_or_never(lookup(&main, "www.example.com"));
+        assert!(impatient.is_none());
 
         until("the reply", || main.flights.lock().is_empty()).await;
         assert_eq!(asked.load(Ordering::SeqCst), 1);
@@ -1758,6 +1765,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn resolv_conf_nameservers() {
         let config = "# made by netifd\nsearch lan\nnameserver 192.0.2.1\n nameserver ::1 \nnameserver nonsense\nnameserver\n";

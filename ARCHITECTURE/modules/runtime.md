@@ -29,8 +29,8 @@ prove neither router behavior nor cross builds.
 
 ## Contracts and Invariants
 
-- `main` takes GID 65534 before Tokio starts, which OpenClash's owner rules let
-  pass. A default socket mark is no substitute.
+- On Linux `main` takes GID 65534 before Tokio starts, which OpenClash's owner
+  rules let pass. A default socket mark is no substitute.
 - `build_components` serves `-t`, boot and reload: `-t` misses any later check,
   and OpenClash trusts it.
 - OpenClash refuses a file only if `-t` prints "test failed" on standard output,
@@ -54,17 +54,16 @@ prove neither router behavior nor cross builds.
   but for that of the controller's Unix socket, as in mihomo.
 - What puts a timestamp on the wire or judges one reads `ntp::now()`, never
   `SystemTime::now()`.
-- Set no `target-cpu`: what it promises is no longer detected at run time, and the
-  binary dies on a CPU without it. Set no `RUSTFLAGS` or
-  `CARGO_ENCODED_RUSTFLAGS`: Cargo then ignores `.cargo/config.toml`, and
-  RustCrypto on aarch64 falls back to software.
+- Set no `target-cpu`: the binary dies on a CPU without what it promises. Set no
+  `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS`: Cargo then ignores those of
+  `.cargo/config.toml`, and RustCrypto on aarch64 falls back to software.
 - Release builds abort on a panic and do not check overflows (`Cargo.toml`).
 
 ## Dependencies and Boundaries
 
 Components know nothing of `main.rs` but `AppState` and `VERSION`. Read
-[config](config.md) for options, [API](api.md) for reload entry points,
-[transport](transport.md) for GID, marks and interfaces, and
+[config](config.md) for options, [API](api.md) for reloads,
+[transport](transport.md) for marks and interfaces, and
 [routing](../indexes/routing.md) for who uses the state.
 
 ## Change Guide
@@ -79,9 +78,8 @@ Components know nothing of `main.rs` but `AppState` and `VERSION`. Read
 
 ## Verification
 
-The filters above and the root checks. CI cross-builds both musl targets and
-checks static linking; locally `make x86_64` needs musl-gcc, `make aarch64` the
-GNU cross linker.
+The filters above and the root checks. CI builds the binaries as a release does and
+runs each (`.github/smoke.sh`); [BUILD.md](../../BUILD.md) has the commands.
 
 Not tested: that a choice is kept and restored (`persist_selection`,
 `restore_selections`), and that the DNS server and the NTP service start
@@ -92,6 +90,6 @@ Not tested: that a choice is kept and restored (`persist_selection`,
 `cache.db` is JSON, so caches of mihomo are not read. Local provider files are
 read again on request only.
 
-Nothing enforces the aarch64 crypto cfgs, and CI tests x86_64 only. Tests built
-for `aarch64-unknown-linux-gnu` run under `qemu-aarch64`, but for those that
-need TPROXY socket options.
+Nothing enforces the aarch64 crypto cfgs and page sizes, and CI tests x86_64 Linux
+only. Tests built for `aarch64-unknown-linux-gnu` run under `qemu-aarch64`, but for
+those of TPROXY sockets and routing rules. The log on Android has UTC.

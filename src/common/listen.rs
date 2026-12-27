@@ -1,16 +1,22 @@
 //! Sockets to listen on.
 
-use std::io::{self, IoSlice, IoSliceMut};
+use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
-use std::os::fd::AsRawFd;
 use std::time::Duration;
+#[cfg(unix)]
+use std::{
+    io::{IoSlice, IoSliceMut},
+    os::fd::AsRawFd,
+};
 
 use anyhow::{anyhow, Result};
+#[cfg(unix)]
 use nix::sys::socket::{
     recvmsg, sendmsg, setsockopt, sockopt, ControlMessage, ControlMessageOwned, MsgFlags,
     SockaddrStorage,
 };
 use socket2::{Domain, Socket, Type};
+#[cfg(unix)]
 use tokio::io::Interest;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::sleep;
@@ -52,11 +58,14 @@ pub async fn accept(listener: &TcpListener) -> (TcpStream, SocketAddr) {
     loop {
         match listener.accept().await {
             Ok(client) => return client,
-            Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => {}
-            Err(e) => {
-                warn!("accept error: {e}");
-                sleep(ACCEPT_PAUSE).await;
-            }
+            Err(e) => match e.kind() {
+                // The client has left, for which Windows has a name of its own.
+                io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset => {}
+                _ => {
+                    warn!("accept error: {e}");
+                    sleep(ACCEPT_PAUSE).await;
+                }
+            },
         }
     }
 }
@@ -83,9 +92,15 @@ fn bind(mut addr: SocketAddr, kind: Type) -> io::Result<Socket> {
         }
         None => Socket::new(Domain::for_address(addr), kind, None)?,
     };
+    // Connections of the process before this one may still linger. On Windows
+    // they do not matter, and this would let other programs take the port.
+    #[cfg(unix)]
     if kind == Type::STREAM {
-        // Connections of the process before this one may still linger.
         socket.set_reuse_address(true)?;
+    }
+    #[cfg(windows)]
+    if kind == Type::DGRAM {
+        super::windows::ignore_undelivered(&socket);
     }
     socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
@@ -97,15 +112,22 @@ fn bind(mut addr: SocketAddr, kind: Type) -> io::Result<Socket> {
 /// comes from another address than the one asked is dropped by the client, or
 /// by the NAT that redirected its query to us.
 ///
-/// mihomo compat: github.com/miekg/dns udp.go `correctSource`.
+/// mihomo compat: github.com/miekg/dns udp.go `correctSource`, and udp_windows.go,
+/// where the system does choose.
 pub struct UdpServer(UdpSocket);
 
 /// Who sent a datagram, and the address it was sent to.
+#[cfg(unix)]
 pub struct Exchange {
     client: SockaddrStorage,
     asked: Option<Asked>,
 }
 
+/// Who sent a datagram.
+#[cfg(windows)]
+pub type Exchange = SocketAddr;
+
+#[cfg(unix)]
 enum Asked {
     V4(libc::in_pktinfo),
     /// Also of an IPv4 client, if the socket serves both families.
@@ -118,6 +140,7 @@ impl UdpServer {
     }
 
     fn new(socket: UdpSocket) -> io::Result<Self> {
+        #[cfg(unix)]
         match socket.local_addr()? {
             SocketAddr::V4(_) => setsockopt(&socket, sockopt::Ipv4PacketInfo, &true)?,
             SocketAddr::V6(_) => setsockopt(&socket, sockopt::Ipv6RecvPacketInfo, &true)?,
@@ -129,6 +152,17 @@ impl UdpServer {
         self.0.local_addr()
     }
 
+    #[cfg(windows)]
+    pub async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, Exchange)> {
+        self.0.recv_from(buf).await
+    }
+
+    #[cfg(windows)]
+    pub async fn reply(&self, data: &[u8], to: &Exchange) -> io::Result<()> {
+        self.0.send_to(data, to).await.map(|_| ())
+    }
+
+    #[cfg(unix)]
     pub async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, Exchange)> {
         let receive = || {
             let mut control = nix::cmsg_space!(libc::in6_pktinfo);
@@ -152,6 +186,7 @@ impl UdpServer {
         self.0.async_io(Interest::READABLE, receive).await
     }
 
+    #[cfg(unix)]
     pub async fn reply(&self, data: &[u8], to: &Exchange) -> io::Result<()> {
         let source = to.asked.as_ref().map(|asked| match asked {
             Asked::V4(info) => ControlMessage::Ipv4PacketInfo(info),
@@ -193,9 +228,12 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::future::{poll_fn, Future};
-    use std::pin::pin;
-    use tokio::time::timeout;
+    #[cfg(unix)]
+    use {
+        std::future::{poll_fn, Future},
+        std::pin::pin,
+        tokio::time::timeout,
+    };
 
     /// Regression: `0.0.0.0` was taken for IPv4 only, so that nothing answered
     /// what OpenClash redirects there from IPv6 clients.
@@ -225,6 +263,7 @@ mod tests {
     /// Regression: the kernel chose where a reply came from. A LAN client that
     /// asked another address of the router than the one its route prefers — a
     /// second subnet, the ULA next to the provider's prefix — never got one.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_reply_comes_from_the_address_asked() {
         let any = "0.0.0.0:0";
@@ -249,6 +288,7 @@ mod tests {
 
     /// Regression: while the system had no file left for a connection, most
     /// listeners asked for one, and told the log, as fast as they could.
+    #[cfg(unix)] // Windows tells of no client if the socket is watched first.
     #[tokio::test]
     async fn a_listener_that_cannot_accept_takes_its_time() {
         // Any error will do: this one does not listen yet.

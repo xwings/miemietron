@@ -19,7 +19,7 @@ and the TPROXY UDP listener. Status: `in progress` toward full parity.
 | `src/tun/mod.rs` / `Tun`, `serve` | Lifecycle; what the stack yields goes to conn, DNS or the pinger |
 | `src/tun/mod.rs` / `run_tproxy_udp_listener` | UDP of the redirect ports |
 | `src/tun/ping.rs` / `Pinger` | Clients' pings |
-| `src/tun/{device,route}.rs` | TUNSETIFF, address, packets; `ip` rules and routes |
+| `src/tun/{device,route,unsupported}.rs` | TUNSETIFF, address, packets; `ip` rules and routes; Windows |
 
 ## Local Conventions
 
@@ -36,14 +36,12 @@ and the TPROXY UDP listener. Status: `in progress` toward full parity.
 - With `auto-detect-interface`, outgoing sockets keep clear of the device by
   their interface (`tcp::bypass_tun`), never by a mark.
 - In fake-ip mode the address is that of `fake-ip-range`, but with /30: a route for
-  the whole range would take fake IPs away from OpenClash's redirects
-  (`settings`).
-- A ping goes out DIRECT whatever the rules say, as it is to measure the way.
-  `Pinger` has the few that are answered here.
-- TPROXY UDP does not need the device. A reply leaves through a socket bound to
-  its source and connected to the client; the kernel hands that socket later
-  datagrams, so it is read as well (`LocalConns`). Never mark it: OpenClash
-  routes its mark to `lo`.
+  the whole range would keep fake IPs from OpenClash's redirects (`settings`).
+- A ping goes out DIRECT whatever the rules say, as it is to measure the way
+  (`Pinger`).
+- TPROXY UDP needs no device. A reply leaves through a socket bound to its source
+  and connected to the client, which gets later datagrams and is read as well
+  (`LocalConns`). Never mark it: OpenClash routes its mark to `lo`.
 - Wait for datagrams with `async_io` (`recv_orig_dst`): a `readable()` loop
   around a raw `recvmsg` never sleeps again and starves the runtime.
 - `deliver` drops a packet the device has no room for; it must not wait.
@@ -82,4 +80,5 @@ silently, among others: all else that narrows `auto-route`, `strict-route`,
 `auto-redirect`, `iproute2-table-index` and `-rule-index` (`ip-route2-` here, with 0
 no default), `udp-timeout`, `gso`, `dns-mode`, and entries of `dns-hijack` that are no
 address. mihomo also hijacks port 53 of the address after the TUN's own, whatever
-`dns-hijack` says. `stack` has no effect.
+`dns-hijack` says, and leaves Android through its VPN (`egress.rs`). `stack` has no
+effect.

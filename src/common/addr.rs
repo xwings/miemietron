@@ -1,8 +1,8 @@
 use anyhow::{anyhow, Result};
 use rand::seq::{IteratorRandom, SliceRandom};
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::net::{IpAddr, SocketAddr};
-use std::{fmt, io};
 
 /// Address represents a network destination - either a domain name or IP address with port.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -106,8 +106,8 @@ pub fn is_global_unicast(ip: &IpAddr) -> bool {
 }
 
 /// The addresses the interfaces of this machine have.
-#[cfg(target_os = "linux")]
-pub fn interface_addresses() -> io::Result<Vec<IpAddr>> {
+#[cfg(unix)]
+pub fn interface_addresses() -> std::io::Result<Vec<IpAddr>> {
     Ok(nix::ifaddrs::getifaddrs()?
         .filter_map(|interface| {
             let address = interface.address?;
@@ -119,10 +119,8 @@ pub fn interface_addresses() -> io::Result<Vec<IpAddr>> {
         .collect())
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn interface_addresses() -> io::Result<Vec<IpAddr>> {
-    Err(io::ErrorKind::Unsupported.into())
-}
+#[cfg(windows)]
+pub use super::windows::addresses as interface_addresses;
 
 /// SOCKS5 address types (RFC 1928 section 5). mihomo:
 /// `transport/socks5/socks5.go:36-38`.

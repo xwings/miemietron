@@ -3,6 +3,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::{AsRawFd, RawFd};
+use std::path::Path;
 
 use crate::config::TunConfig;
 
@@ -17,12 +18,17 @@ pub struct TunDevice {
 
 impl TunDevice {
     pub fn open(config: &TunConfig) -> Result<Self> {
+        // mihomo compat: sing-tun's tun_linux.go — Android has it elsewhere.
+        let path = match Path::new("/dev/tun").exists() {
+            true => "/dev/tun",
+            false => "/dev/net/tun",
+        };
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .custom_flags(libc::O_NONBLOCK)
-            .open("/dev/net/tun")
-            .context("failed to open /dev/net/tun")?;
+            .open(path)
+            .with_context(|| format!("failed to open {path}"))?;
 
         // Set up interface
         let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };

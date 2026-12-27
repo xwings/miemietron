@@ -98,6 +98,12 @@ impl Routes {
             })
             .collect();
 
+        #[cfg(target_os = "android")]
+        if let Some(name) = android::default_interface()? {
+            let default = Some(name);
+            return Ok(Self { networks, default });
+        }
+
         // mihomo compat: the first one, and those of IPv4 come first. A system
         // without IPv6 has no table for it.
         let ipv4 = fs::read_to_string("/proc/net/route")?;
@@ -152,6 +158,103 @@ fn default_ipv6_route<'a>(table: &'a str, tun: &str) -> Option<&'a str> {
         let is_default = target.bytes().all(|b| b == b'0');
         (is_default && name != tun && is_usable(flags)).then_some(name)
     })
+}
+
+/// Android has a routing table for each network, and rules that lead to them. The
+/// main table has no default route.
+#[cfg(any(target_os = "android", test))]
+mod android {
+    use std::collections::HashMap;
+    use std::io;
+    use std::os::fd::AsRawFd;
+
+    use nix::net::if_::if_indextoname;
+    use nix::sys::socket::{
+        recv, sendto, socket, AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol,
+        SockType,
+    };
+
+    // linux/fib_rules.h
+    const FRA_TABLE: u16 = 15;
+    const FRA_FWMASK: u16 = 16;
+    // struct nlmsghdr, and struct fib_rule_hdr or struct rtmsg.
+    const HEADER: usize = 16;
+    const BODY: usize = 12;
+
+    /// The attributes of a rule or a route, and the number each begins with.
+    type Attributes = HashMap<u16, u32>;
+
+    /// The interface of the network that apps use when they ask for none.
+    ///
+    /// mihomo compat: sing-tun's monitor_android.go checkUpdate. That prefers a
+    /// VPN, and has a rule that keeps the packets of the VPN itself off the TUN;
+    /// without such a rule they would go round in circles.
+    pub fn default_interface() -> io::Result<Option<String>> {
+        let rules = list(libc::RTM_GETRULE)?;
+        let mut rules = rules.iter();
+        let rule = rules.find(|rule| rule.get(&FRA_FWMASK) == Some(&0xffff));
+        let Some(table) = rule.and_then(|rule| rule.get(&FRA_TABLE)) else {
+            return Ok(None);
+        };
+        let routes = list(libc::RTM_GETROUTE)?;
+        let mut routes = routes.iter();
+        let route = routes.find(|route| route.get(&libc::RTA_TABLE) == Some(table));
+        let Some(index) = route.and_then(|route| route.get(&libc::RTA_OIF)) else {
+            return Ok(None);
+        };
+        Ok(Some(if_indextoname(*index)?.to_string_lossy().into_owned()))
+    }
+
+    /// What the kernel answers to `request`, which asks for all rules or all routes.
+    pub fn list(request: u16) -> io::Result<Vec<Attributes>> {
+        let (family, protocol) = (AddressFamily::Netlink, SockProtocol::NetlinkRoute);
+        let socket = socket(family, SockType::Raw, SockFlag::SOCK_CLOEXEC, protocol)?;
+        let mut message = [0; HEADER + BODY];
+        let flags = (libc::NLM_F_REQUEST | libc::NLM_F_DUMP) as u16;
+        message[..4].copy_from_slice(&((HEADER + BODY) as u32).to_ne_bytes());
+        message[4..6].copy_from_slice(&request.to_ne_bytes());
+        message[6..8].copy_from_slice(&flags.to_ne_bytes());
+        let kernel = NetlinkAddr::new(0, 0);
+        sendto(socket.as_raw_fd(), &message, &kernel, MsgFlags::empty())?;
+
+        let mut answers = Vec::new();
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            let len = recv(socket.as_raw_fd(), &mut buffer, MsgFlags::empty())?;
+            let mut messages = &buffer[..len];
+            while let Some(&[a, b, c, d, kind, kind2]) = messages.first_chunk() {
+                let len = u32::from_ne_bytes([a, b, c, d]) as usize;
+                let message = take(&mut messages, len.max(HEADER));
+                let body = message.get(HEADER..).unwrap_or_default();
+                match u16::from_ne_bytes([kind, kind2]).into() {
+                    libc::NLMSG_DONE => return Ok(answers),
+                    libc::NLMSG_ERROR => {
+                        let number = body.first_chunk().map_or(0, |n| i32::from_ne_bytes(*n));
+                        return Err(io::Error::from_raw_os_error(-number));
+                    }
+                    _ => answers.push(attributes(body.get(BODY..).unwrap_or_default())),
+                }
+            }
+        }
+    }
+
+    fn attributes(mut bytes: &[u8]) -> Attributes {
+        let mut attributes = Attributes::new();
+        while let Some(&[a, b, c, d]) = bytes.first_chunk() {
+            let attribute = take(&mut bytes, u16::from_ne_bytes([a, b]).max(4).into());
+            if let Some(number) = attribute.get(4..).and_then(<[u8]>::first_chunk) {
+                attributes.insert(u16::from_ne_bytes([c, d]), u32::from_ne_bytes(*number));
+            }
+        }
+        attributes
+    }
+
+    /// Take `len` of the `bytes`, and what fills them up to a multiple of four.
+    fn take<'a>(bytes: &mut &'a [u8], len: usize) -> &'a [u8] {
+        let taken = &bytes[..len.min(bytes.len())];
+        *bytes = &bytes[len.next_multiple_of(4).min(bytes.len())..];
+        taken
+    }
 }
 
 #[cfg(test)]
@@ -224,5 +327,13 @@ br-lan\t000D0A0A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
         let mut finder = Finder::new("no-such-tun");
         let loopback = finder.interface_to("127.0.0.1".parse().unwrap());
         assert_eq!(loopback.unwrap(), "lo");
+
+        // The way it is done on Android, whose rules are not to be found here.
+        assert_eq!(android::default_interface().unwrap(), None);
+        let loopback = nix::net::if_::if_nametoindex("lo").unwrap();
+        let routes = android::list(libc::RTM_GETROUTE).unwrap();
+        assert!(routes
+            .iter()
+            .any(|route| route.get(&libc::RTA_OIF) == Some(&loopback)));
     }
 }

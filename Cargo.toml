@@ -1,6 +1,6 @@
 [package]
 name = "miemietron"
-version = "0.2.33-dev"
+version = "0.2.33"
 edition = "2021"
 description = "High-performance proxy kernel for low-powered routers"
 license = "MIT"
@@ -104,10 +104,6 @@ thiserror = "2"
 # Async trait
 async-trait = "0.1"
 
-# Allocator — musl's malloc fragments under crypto workloads; jemalloc matches Go.
-tikv-jemallocator = "0.6"
-tikv-jemalloc-sys = "0.6"
-
 # Misc
 percent-encoding = "2"
 uuid = { version = "1", features = ["v4", "v5"] }
@@ -124,11 +120,29 @@ url = "2"
 # The packet formats of the userspace TCP/IP stack
 smoltcp = { version = "0.12", default-features = false, features = ["std", "proto-ipv4", "proto-ipv6"] }
 
+# Linux and Android
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.30", features = ["net", "ioctl", "socket", "fs", "uio", "resource"] }
+
 # Linux-specific
 [target.'cfg(target_os = "linux")'.dependencies]
 rtnetlink = "0.14"
 netlink-sys = "0.8"
-nix = { version = "0.30", features = ["net", "ioctl", "socket", "fs", "uio", "resource"] }
+# Allocator — musl's malloc fragments under crypto workloads; jemalloc matches Go.
+tikv-jemallocator = "0.6"
+tikv-jemalloc-sys = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_System_IO",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 tokio-test = "0.4"

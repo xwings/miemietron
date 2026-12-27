@@ -528,15 +528,16 @@ mod tests {
         assert_eq!(mode(), "rule");
         assert_eq!(*state.app.config_path.read(), Path::new(&on_disk));
 
+        // Without a drive no path of Windows is absolute.
+        let drive = if cfg!(windows) { "C:" } else { "" };
+        let elsewhere = format!("{drive}/etc/passwd");
+        let refused = format!("path is not subpath of home directory or SAFE_PATHS: {elsewhere}");
         for (body, message) in [
             (
                 json!({"path": "relative.yaml"}),
                 "path is not a absolute path",
             ),
-            (
-                json!({"path": "/etc/passwd"}),
-                "path is not subpath of home directory or SAFE_PATHS: /etc/passwd",
-            ),
+            (json!({"path": elsewhere}), &refused[..]),
             (
                 json!({"path": format!("{}/../x", home.path().display())}),
                 "path is not subpath",

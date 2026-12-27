@@ -21,6 +21,7 @@ controller share. Status: `in progress` toward full parity.
 | `src/common/{cidr,ranges,pattern}.rs` | Sets of networks and numbers; users' regular expressions |
 | `src/common/listen.rs` / `UdpServer` | Every TCP and UDP socket the core listens on; `test_support` has free ports |
 | `src/common/{cycle,delay_history,singledo,mem}.rs` | Name loops; bounded history; cached computation; memory |
+| `src/common/windows.rs` | What other modules ask of Windows, where `/proc`, `nix` and `libc` have it on Linux |
 
 ## Local Conventions
 

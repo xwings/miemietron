@@ -229,7 +229,13 @@ fn default_ip_route2_table_index() -> u32 {
 }
 
 fn default_ip_route2_rule_index() -> u32 {
-    32765
+    if cfg!(target_os = "android") {
+        // As in mihomo. The rules of Android itself begin at 10000 and leave
+        // nothing to those after them.
+        9000
+    } else {
+        32765
+    }
 }
 
 #[cfg(test)]
@@ -240,9 +246,15 @@ mod tests {
     /// These are the options that have an effect.
     #[test]
     fn what_is_left_out_has_its_default() {
+        let rule_index = if cfg!(target_os = "android") {
+            9000
+        } else {
+            32765
+        };
         assert_options(
             &[TunConfig::default(), yaml::parse("{}").unwrap()],
-            "
+            &format!(
+                "
 enable: false
 device: Meta
 stack: gvisor
@@ -256,8 +268,9 @@ dns-hijack: ['0.0.0.0:53']
 icmp-timeout: 0
 disable-icmp-forwarding: false
 ip-route2-table-index: 100
-ip-route2-rule-index: 32765
-",
+ip-route2-rule-index: {rule_index}
+"
+            ),
         );
     }
 

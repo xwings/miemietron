@@ -1,10 +1,12 @@
 // jemalloc — musl's allocator fragments under high-churn crypto workloads.
+#[cfg(target_os = "linux")]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 use anyhow::Result;
 use clap::Parser;
 use futures_util::future::join_all;
+#[cfg(unix)]
 use nix::sys::resource::{getrlimit, setrlimit, Resource};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,9 +28,11 @@ mod proxy_group;
 mod resource;
 mod rules;
 mod sniffer;
+#[cfg(unix)]
 mod stack;
 mod store;
 mod transport;
+#[cfg_attr(windows, path = "tun/unsupported.rs")]
 mod tun;
 
 use config::MiemieConfig;
@@ -63,7 +67,7 @@ struct Cli {
 
     /// External controller named pipe (Windows; accepted for parity).
     /// mihomo compat: see `main.go::flag.StringVar(&externalControllerPipe, ...)`.
-    /// On non-Windows this flag is accepted but has no effect.
+    /// This flag is accepted but has no effect, which the log says.
     #[arg(long = "ext-ctl-pipe", env = "CLASH_OVERRIDE_EXTERNAL_CONTROLLER_PIPE")]
     ext_ctl_pipe: Option<String>,
 
@@ -99,7 +103,13 @@ struct Cli {
 fn default_home_dir() -> PathBuf {
     // CLASH_HOME_DIR is handled by clap (`env` attr on -d), so callers only
     // reach here when neither the flag nor the env var is set.
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
+    // mihomo compat: Go's os.UserHomeDir.
+    let (variable, otherwise) = match std::env::consts::OS {
+        "windows" => ("USERPROFILE", "."),
+        "android" => ("HOME", "/sdcard"),
+        _ => ("HOME", "/root"),
+    };
+    let home = std::env::var(variable).unwrap_or_else(|_| otherwise.to_string());
     PathBuf::from(home).join(".config").join("mihomo")
 }
 
@@ -563,10 +573,13 @@ impl AppState {
 ///
 /// mihomo compat: executor.go ApplyConfig, `runtime.GC()`.
 fn release_memory() {
-    // 4096 stands for all arenas (MALLCTL_ARENAS_ALL).
-    let name = c"arena.4096.purge".as_ptr();
-    let null = std::ptr::null_mut();
-    unsafe { tikv_jemalloc_sys::mallctl(name, null, null.cast(), null, 0) };
+    #[cfg(target_os = "linux")]
+    {
+        // 4096 stands for all arenas (MALLCTL_ARENAS_ALL).
+        let name = c"arena.4096.purge".as_ptr();
+        let null = std::ptr::null_mut();
+        unsafe { tikv_jemalloc_sys::mallctl(name, null, null.cast(), null, 0) };
+    }
 }
 
 fn main() -> std::io::Result<()> {
@@ -575,7 +588,7 @@ fn main() -> std::io::Result<()> {
     // rules use `-m owner --gid-owner 65534` to bypass the proxy's own outgoing
     // traffic (DNS, proxy server connections). Without this GID, ALL outbound
     // traffic from miemietron gets re-intercepted → DNS timeout + connection loops.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         const PROXY_GID: u32 = 65534;
         let current_gid = unsafe { libc::getgid() };
@@ -596,6 +609,7 @@ fn main() -> std::io::Result<()> {
         }
     }
 
+    #[cfg(unix)]
     let _ = allow_open_files();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -613,6 +627,7 @@ fn main() -> std::io::Result<()> {
 /// takes two, and shells tend to start programs with 1024.
 ///
 /// mihomo compat: Go's os package does that to every program (os/rlimit.go).
+#[cfg(unix)]
 fn allow_open_files() -> nix::Result<()> {
     let (_, most) = getrlimit(Resource::RLIMIT_NOFILE)?;
     setrlimit(Resource::RLIMIT_NOFILE, most, most)
@@ -682,7 +697,7 @@ async fn async_main() -> Result<()> {
     logging::init(config.as_ref().map_or("info", |config| &config.log_level));
 
     // Log process identity for OpenClash firewall bypass debugging
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         let gid = unsafe { libc::getgid() };
         let uid = unsafe { libc::getuid() };
@@ -741,6 +756,10 @@ fn read_config(cli: &Cli, path: &std::path::Path) -> Result<MiemieConfig> {
     }
     if let Some(addr) = &cli.ext_ctl_unix {
         config.external_controller_unix = Some(addr.clone());
+    }
+    if let Some(pipe) = &cli.ext_ctl_pipe {
+        let option = "external-controller-pipe".to_string();
+        config.extra.insert(option, pipe.as_str().into());
     }
     if let Some(secret) = &cli.secret {
         config.secret = Some(secret.clone());
@@ -850,6 +869,7 @@ impl Engine {
         // external-controller-unix / --ext-ctl-unix. mihomo compat:
         // `hub/route/server.go::startUnix` — relative paths resolve against
         // the home dir (`C.Path.Resolve`).
+        #[cfg(unix)]
         if let Some(path) = &config.external_controller_unix {
             let path = app.home_dir.join(path);
             tasks.spawn(async move {
@@ -910,6 +930,7 @@ impl Core {
             tokio::select! {
                 signal = signals.recv() => match signal {
                     Signal::Shutdown => return,
+                    #[cfg(unix)]
                     Signal::Reload => {
                         info!("SIGHUP received, performing full config reload...");
                     }
@@ -939,52 +960,74 @@ impl Core {
 
 enum Signal {
     Shutdown,
+    #[cfg(unix)]
     Reload,
 }
 
 /// Signal streams installed once at startup and polled from the main loop.
+#[cfg(unix)]
 struct Signals {
-    #[cfg(unix)]
     interrupt: signal::unix::Signal,
-    #[cfg(unix)]
     terminate: signal::unix::Signal,
-    #[cfg(unix)]
     hangup: signal::unix::Signal,
 }
 
+#[cfg(unix)]
 impl Signals {
     fn install() -> Self {
-        #[cfg(unix)]
-        {
-            Self {
-                interrupt: signal::unix::signal(signal::unix::SignalKind::interrupt())
-                    .expect("failed to install SIGINT handler"),
-                terminate: signal::unix::signal(signal::unix::SignalKind::terminate())
-                    .expect("failed to install SIGTERM handler"),
-                hangup: signal::unix::signal(signal::unix::SignalKind::hangup())
-                    .expect("failed to install SIGHUP handler"),
-            }
+        Self {
+            interrupt: signal::unix::signal(signal::unix::SignalKind::interrupt())
+                .expect("failed to install SIGINT handler"),
+            terminate: signal::unix::signal(signal::unix::SignalKind::terminate())
+                .expect("failed to install SIGTERM handler"),
+            hangup: signal::unix::signal(signal::unix::SignalKind::hangup())
+                .expect("failed to install SIGHUP handler"),
         }
-        #[cfg(not(unix))]
-        Self {}
     }
 
     async fn recv(&mut self) -> Signal {
-        #[cfg(unix)]
-        {
-            tokio::select! {
-                _ = self.interrupt.recv() => Signal::Shutdown,
-                _ = self.terminate.recv() => Signal::Shutdown,
-                _ = self.hangup.recv() => Signal::Reload,
-            }
+        tokio::select! {
+            _ = self.interrupt.recv() => Signal::Shutdown,
+            _ = self.terminate.recv() => Signal::Shutdown,
+            _ = self.hangup.recv() => Signal::Reload,
         }
-        #[cfg(not(unix))]
-        {
-            signal::ctrl_c()
-                .await
-                .expect("failed to install Ctrl+C handler");
-            Signal::Shutdown
+    }
+}
+
+/// What a console tells its programs. All of it means the end.
+///
+/// mihomo compat: Go's os/signal has SIGINT and SIGTERM for them, none SIGHUP.
+#[cfg(windows)]
+struct Signals {
+    c: signal::windows::CtrlC,
+    r#break: signal::windows::CtrlBreak,
+    close: signal::windows::CtrlClose,
+    logoff: signal::windows::CtrlLogoff,
+    shutdown: signal::windows::CtrlShutdown,
+}
+
+#[cfg(windows)]
+impl Signals {
+    fn install() -> Self {
+        let failed = "failed to install a console handler";
+        Self {
+            c: signal::windows::ctrl_c().expect(failed),
+            r#break: signal::windows::ctrl_break().expect(failed),
+            close: signal::windows::ctrl_close().expect(failed),
+            logoff: signal::windows::ctrl_logoff().expect(failed),
+            shutdown: signal::windows::ctrl_shutdown().expect(failed),
         }
+    }
+
+    async fn recv(&mut self) -> Signal {
+        tokio::select! {
+            _ = self.c.recv() => {}
+            _ = self.r#break.recv() => {}
+            _ = self.close.recv() => {}
+            _ = self.logoff.recv() => {}
+            _ = self.shutdown.recv() => {}
+        }
+        Signal::Shutdown
     }
 }
 
@@ -1010,6 +1053,7 @@ mod tests {
 
     /// Regression: started from a shell, the core ran out of files at some 500
     /// connections.
+    #[cfg(unix)]
     #[test]
     fn the_core_may_open_all_the_files_it_is_entitled_to() {
         let limits = || getrlimit(Resource::RLIMIT_NOFILE).unwrap();

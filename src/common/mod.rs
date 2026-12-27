@@ -9,3 +9,5 @@ pub mod pattern;
 pub mod ranges;
 pub mod singledo;
 pub mod trie;
+#[cfg(windows)]
+pub mod windows;
