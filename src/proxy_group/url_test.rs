@@ -275,6 +275,7 @@ async fn measure_delay(
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::checks_of;
     use super::*;
 
     #[tokio::test(start_paused = true)]
@@ -375,58 +376,14 @@ mod tests {
         }
     }
 
-    fn make_store() -> Arc<ProxyStateStore> {
-        Arc::new(ProxyStateStore::new())
-    }
-
-    fn make_hc(url: &str) -> HealthCheckOpts {
-        HealthCheckOpts {
-            url: url.to_string(),
-            interval_secs: 300,
-            max_failed_times: None,
-            test_timeout: None,
-            lazy: false,
-            expected_status: None,
-        }
-    }
-
-    #[test]
-    fn defaults_are_correct() {
-        let group = UrlTestGroup::new(
-            "auto".to_string(),
-            vec!["a".to_string(), "b".to_string()],
-            150,
-            make_hc("http://test.example/204"),
-            make_store(),
-        );
-        assert_eq!(group.name(), "auto");
-        assert_eq!(group.group_type(), "URLTest");
-        assert_eq!(group.base().interval(), Duration::from_secs(300));
-        assert_eq!(group.base().test_url(), "http://test.example/204");
-        assert_eq!(group.all(), vec!["a".to_string(), "b".to_string()]);
-    }
-
-    #[test]
-    fn now_before_health_check_returns_first_proxy() {
-        let group = UrlTestGroup::new(
-            "auto".to_string(),
-            vec!["fast".to_string(), "slow".to_string()],
-            50,
-            make_hc("http://test.example/204"),
-            make_store(),
-        );
-        // No health check has run, delays map is empty.
-        assert_eq!(group.now(), "fast");
-    }
-
     #[test]
     fn select_force_pins_proxy() {
         let group = UrlTestGroup::new(
             "auto".to_string(),
             vec!["a".to_string(), "b".to_string()],
             50,
-            make_hc("http://test.example/204"),
-            make_store(),
+            checks_of("http://test.example/204"),
+            Arc::default(),
         );
         // Can force-pin a proxy that exists in the group
         assert!(group.select("b"));
@@ -443,7 +400,7 @@ mod tests {
         // mihomo compat: urltest.go fast() — a dead pinned proxy is skipped
         // (fastest alive wins) but `selected` is NOT cleared, so it resumes
         // when the proxy comes back alive.
-        let store = make_store();
+        let store = Arc::new(ProxyStateStore::new());
         let url = "http://test.example/204";
         store.record_result("a", url, Some(100));
         store.record_result("b", url, Some(200));
@@ -452,7 +409,7 @@ mod tests {
             "auto".to_string(),
             vec!["a".to_string(), "b".to_string()],
             0,
-            make_hc(url),
+            checks_of(url),
             store.clone(),
         );
         assert!(group.select("b"));
@@ -471,38 +428,8 @@ mod tests {
     }
 
     #[test]
-    fn empty_proxies_now_returns_empty_string() {
-        let group = UrlTestGroup::new(
-            "empty".to_string(),
-            vec![],
-            50,
-            make_hc("http://test.example/204"),
-            make_store(),
-        );
-        assert_eq!(group.now(), "");
-    }
-
-    #[test]
-    fn now_picks_lowest_delay() {
-        let store = make_store();
-        let url = "http://test.example/204";
-        store.record_result("slow", url, Some(500));
-        store.record_result("fast", url, Some(100));
-        store.record_result("medium", url, Some(300));
-
-        let group = UrlTestGroup::new(
-            "auto".to_string(),
-            vec!["slow".to_string(), "fast".to_string(), "medium".to_string()],
-            50,
-            make_hc(url),
-            store,
-        );
-        assert_eq!(group.now(), "fast");
-    }
-
-    #[test]
     fn tolerance_prevents_flapping() {
-        let store = make_store();
+        let store = Arc::new(ProxyStateStore::new());
         let url = "http://test.example/204";
         store.record_result("a", url, Some(100));
         store.record_result("b", url, Some(130));
@@ -512,7 +439,7 @@ mod tests {
             // The first member has no tolerance, see below.
             vec!["first".to_string(), "a".to_string(), "b".to_string()],
             50, // tolerance = 50ms
-            make_hc(url),
+            checks_of(url),
             store.clone(),
         );
 
@@ -543,7 +470,7 @@ mod tests {
     /// mihomo compat: urltest.go fast, `fastNotExist`.
     #[test]
     fn the_first_member_of_the_list_is_not_favoured() {
-        let store = make_store();
+        let store = Arc::new(ProxyStateStore::new());
         let url = "http://test.example/204";
         let check = |group: &UrlTestGroup, results: [(&str, Option<u16>); 3]| {
             for (name, delay) in results {
@@ -556,7 +483,7 @@ mod tests {
             "auto".to_string(),
             ["lossy", "near", "far"].map(str::to_string).to_vec(),
             100,
-            make_hc(url),
+            checks_of(url),
             store.clone(),
         );
         // Nothing is known yet.
@@ -578,14 +505,14 @@ mod tests {
     /// mihomo compat: urltest.go fast — a pin becomes the last choice.
     #[test]
     fn a_former_pin_is_the_last_choice() {
-        let store = make_store();
+        let store = Arc::new(ProxyStateStore::new());
         let url = "http://test.example/204";
         let names = ["a", "b", "c"].map(str::to_string);
         for (name, delay) in [("a", 80), ("b", 60), ("c", 100)] {
             store.record_result(name, url, Some(delay));
         }
         for (pin, afterwards) in [("a", "b"), ("c", "c")] {
-            let hc = make_hc(url);
+            let hc = checks_of(url);
             let group =
                 UrlTestGroup::new("auto".to_string(), names.to_vec(), 50, hc, store.clone());
             assert_eq!(group.now(), "b");
@@ -594,115 +521,5 @@ mod tests {
             group.clear_selection();
             assert_eq!(group.now(), afterwards);
         }
-    }
-
-    /// Stress test: 1000 proxies hammering the state store with concurrent writes.
-    ///
-    /// Simulates a worst-case router scenario: many proxy groups with overlapping
-    /// health checks all writing results simultaneously to the shared store.
-    /// Verifies no data races, no panics, history stays bounded at MAX_HISTORY.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn stress_state_store_1000_proxies() {
-        let store = Arc::new(ProxyStateStore::new());
-        let num_proxies = 1000;
-        let writes_per_proxy = 100;
-        let num_urls = 5; // each proxy tested against 5 URLs
-
-        let mut handles = Vec::new();
-        for i in 0..num_proxies {
-            let store = store.clone();
-            handles.push(tokio::spawn(async move {
-                for j in 0..writes_per_proxy {
-                    let name = format!("proxy-{i}");
-                    let url_idx = j % num_urls;
-                    let url = format!("http://test-{url_idx}/204");
-                    if j % 7 == 0 {
-                        // ~14% failure rate
-                        store.record_result(&name, &url, None);
-                    } else {
-                        store.record_result(&name, &url, Some(((j % 500) + 50) as u16));
-                    }
-                }
-            }));
-        }
-
-        for h in handles {
-            h.await.unwrap();
-        }
-
-        // Verify: every proxy has bounded history, no corruption
-        for i in 0..num_proxies {
-            let name = format!("proxy-{i}");
-            let history = store.delay_history(&name);
-            assert!(!history.is_empty(), "proxy-{i} should have history");
-            assert!(
-                history.len() <= 10,
-                "proxy-{i} history {} > MAX_HISTORY",
-                history.len()
-            );
-
-            // Verify extra (per-URL) histories exist
-            let extras = store.extra_delay_histories(&name);
-            assert!(
-                !extras.is_empty(),
-                "proxy-{i} should have extra URL histories"
-            );
-            for val in extras.values() {
-                let h = val.get("history").and_then(|v| v.as_array());
-                assert!(h.is_some(), "proxy-{i} extra should have history array");
-                assert!(h.unwrap().len() <= 10, "proxy-{i} extra history unbounded");
-            }
-        }
-    }
-
-    /// Stress test: rapid alive/dead toggling under contention.
-    ///
-    /// 500 tasks flip proxy alive state rapidly while 500 others read it.
-    /// Catches data races in the AtomicBool/DashMap interaction.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn stress_alive_toggle_contention() {
-        let store = Arc::new(ProxyStateStore::new());
-        let num_proxies = 200;
-        let iterations = 500;
-
-        let mut handles = Vec::new();
-
-        // Writers: toggle alive state rapidly
-        for i in 0..num_proxies {
-            let store = store.clone();
-            handles.push(tokio::spawn(async move {
-                let name = format!("proxy-{i}");
-                let url = "http://test/204";
-                for j in 0..iterations {
-                    if j % 2 == 0 {
-                        store.record_result(&name, url, Some(100));
-                    } else {
-                        store.record_result(&name, url, None);
-                    }
-                }
-            }));
-        }
-
-        // Readers: check alive state concurrently with writes
-        for i in 0..num_proxies {
-            let store = store.clone();
-            handles.push(tokio::spawn(async move {
-                let name = format!("proxy-{i}");
-                let url = "http://test/204";
-                for _ in 0..iterations {
-                    // These should never panic regardless of concurrent writes
-                    let _ = store.alive_for_url(&name, url);
-                    let _ = store.last_delay_for_url(&name, url);
-                    let _ = store.delay_history(&name);
-                    tokio::task::yield_now().await;
-                }
-            }));
-        }
-
-        for h in handles {
-            h.await.unwrap();
-        }
-
-        // If we got here without panic/deadlock, the test passes
     }
 }

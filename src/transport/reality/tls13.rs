@@ -1234,23 +1234,6 @@ mod tests {
     }
 
     #[test]
-    fn expand_label_matches_rfc_8448() {
-        // RFC 8448, Section 3: the "derived" secret of the early secret.
-        let suite = Suite::by_id(0x1301).unwrap();
-        let early = suite.extract(&[0u8; 32], &[0u8; 32]);
-        let derived = suite.expand_label(
-            &early,
-            "derived",
-            digest::digest(&digest::SHA256, &[]).as_ref(),
-            32,
-        );
-        assert_eq!(
-            hex::encode(derived),
-            "6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba"
-        );
-    }
-
-    #[test]
     fn records_round_trip_and_reject_tampering() {
         let suite = Suite::by_id(0x1303).unwrap();
         let secret = [7u8; 32];

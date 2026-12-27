@@ -77,7 +77,7 @@ Full mihomo-compatible API (40+ endpoints) for Yacd, Metacubexd, OpenClash.
 ```bash
 # Download for your architecture
 wget -O /etc/openclash/core/clash_meta \
-  https://github.com/xwings/miemietron/releases/latest/download/miemietron-aarch64-unknown-linux-musl
+  https://github.com/xwings/miemietron/releases/latest/download/miemietron-linux-aarch64
 
 chmod 4755 /etc/openclash/core/clash_meta
 

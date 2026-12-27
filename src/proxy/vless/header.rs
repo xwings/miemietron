@@ -270,7 +270,6 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VlessStream<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
     /// Regression: a config with a name instead of a UUID did not load, and
     /// one of 32 bytes in other characters ended the program.
@@ -298,92 +297,34 @@ mod tests {
         user_id(wide);
     }
 
+    /// mihomo compat: transport/vless/conn.go sendRequest. The port comes
+    /// before the address, whose types are 1, 2 and 3, not those of SOCKS5.
     #[test]
-    fn encode_address_ipv4() {
-        let sock = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 443));
-        let addr = Address::Ip(sock);
-        let encoded = encode_vmess(&addr);
-        // mihomo compat: port (BE) then address type.
-        assert_eq!(&encoded[0..2], &443u16.to_be_bytes());
-        assert_eq!(encoded[2], 0x01);
-        assert_eq!(&encoded[3..7], &[10, 0, 0, 1]);
-    }
-
-    #[test]
-    fn encode_address_ipv6() {
-        let sock = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 80, 0, 0));
-        let addr = Address::Ip(sock);
-        let encoded = encode_vmess(&addr);
-        assert_eq!(&encoded[0..2], &80u16.to_be_bytes());
-        assert_eq!(encoded[2], 0x03);
-        assert_eq!(encoded.len(), 2 + 1 + 16);
-    }
-
-    #[test]
-    fn encode_address_domain() {
-        let addr = Address::Domain("test.com".to_string(), 8443);
-        let encoded = encode_vmess(&addr);
-        assert_eq!(&encoded[0..2], &8443u16.to_be_bytes());
-        assert_eq!(encoded[2], 0x02);
-        assert_eq!(encoded[3], 8); // "test.com".len()
-        assert_eq!(&encoded[4..12], b"test.com");
-    }
-
-    #[test]
-    fn encode_request_header() {
+    fn a_request_names_the_user_the_flow_and_the_destination() {
         let uuid = user_id("11111111-2222-3333-4444-555555555555");
-        let addr = Address::Domain("example.com".to_string(), 443);
-        let header = encode_request_with_flow(&uuid, CMD_TCP, Some(&addr), None);
-
-        // Version
-        assert_eq!(header[0], VLESS_VERSION);
-        // UUID (bytes 1..17)
-        assert_eq!(&header[1..17], &uuid);
-        // Addon length
-        assert_eq!(header[17], 0x00);
-        // Command
-        assert_eq!(header[18], CMD_TCP);
-        // mihomo compat: VLESS order is port (BE) THEN address type.
-        assert_eq!(&header[19..21], &443u16.to_be_bytes());
-        assert_eq!(header[21], 0x02); // VMess/VLESS domain tag
-        assert_eq!(header[22], 11); // "example.com".len()
-        assert_eq!(&header[23..34], b"example.com");
-    }
-
-    #[test]
-    fn encode_request_with_vision_flow() {
-        let uuid = user_id("11111111-2222-3333-4444-555555555555");
-        let addr = Address::Domain("example.com".to_string(), 443);
-        let flow = "xtls-rprx-vision";
-        let header = encode_request_with_flow(&uuid, CMD_TCP, Some(&addr), Some(flow));
-
-        // Version
-        assert_eq!(header[0], VLESS_VERSION);
-        // UUID (bytes 1..17)
-        assert_eq!(&header[1..17], &uuid);
-        // Addon length: 2 (tag + len) + 16 (flow string) = 18
-        assert_eq!(header[17], 18);
-        // Addon: protobuf tag for field 2, wire type 2
-        assert_eq!(header[18], 0x12);
-        // Addon: length of flow string
-        assert_eq!(header[19], 16);
-        // Addon: flow string
-        assert_eq!(&header[20..36], flow.as_bytes());
-        // Command (after addon)
-        assert_eq!(header[36], CMD_TCP);
-        // mihomo compat: port (BE) then address type.
-        assert_eq!(&header[37..39], &443u16.to_be_bytes());
-        assert_eq!(header[39], 0x02);
-    }
-
-    #[test]
-    fn encode_request_no_flow_matches_empty_flow() {
-        let uuid = user_id("11111111-2222-3333-4444-555555555555");
-        let addr = Address::Domain("example.com".to_string(), 443);
-
-        let h1 = encode_request_with_flow(&uuid, CMD_TCP, Some(&addr), None);
-        let h2 = encode_request_with_flow(&uuid, CMD_TCP, Some(&addr), Some(""));
-
-        assert_eq!(h1, h2);
+        for (flow, addons, target, address) in [
+            (
+                None,
+                &b"\0"[..],
+                Address::ip("1.2.3.4:80".parse().unwrap()),
+                &b"\0\x50\x01\x01\x02\x03\x04"[..],
+            ),
+            (
+                Some(""),
+                b"\0",
+                Address::domain("example.com", 443),
+                b"\x01\xbb\x02\x0bexample.com",
+            ),
+            (
+                Some("xtls-rprx-vision"),
+                b"\x12\x12\x10xtls-rprx-vision",
+                Address::ip("[2001:db8::7]:53".parse().unwrap()),
+                b"\0\x35\x03\x20\x01\x0d\xb8\0\0\0\0\0\0\0\0\0\0\0\x07",
+            ),
+        ] {
+            let request = encode_request_with_flow(&uuid, CMD_TCP, Some(&target), flow);
+            let expected = [&b"\0"[..], &uuid, addons, b"\x01", address].concat();
+            assert_eq!(request, expected, "{flow:?} {target}");
+        }
     }
 }

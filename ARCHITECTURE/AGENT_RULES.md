@@ -1,5 +1,5 @@
 ---
-eatmycode_version: "2.0.0"
+eatmycode_version: "3.0.0"
 ---
 # Agent Rules
 
@@ -19,7 +19,7 @@ passes. Tester and Verifier report findings and never edit; Coder repairs.
 | ---- | ------ | ------- |
 | Planner | Frame | Goal, observable checks, assumptions, affected files/owners, and plan. |
 | Coder | Write | Planned changes or repairs to named findings. |
-| Tester | Prove | Commands, results, and behavioral/structural evidence. |
+| Tester | Prove | Commands, results, test counts, and behavioral/structural evidence. |
 | Verifier | Review + Gate | Evidence-backed findings or verified completion. |
 
 ### The loop
@@ -32,18 +32,16 @@ passes. Tester and Verifier report findings and never edit; Coder repairs.
    uncertainty from evidence and record the narrowest supported assumptions.
    Only Planner may ask one focused question, when a required decision
    cannot be discovered or safely inferred and guessing changes the result.
-2. **Write:** Apply Coding Discipline. Make the planned change; for a
-   repair, address only named findings. Update affected architecture with
-   changes to its documented contracts.
+2. **Write:** Make the planned change or the named repair, applying Coding
+   Discipline to code, tests, and docs.
 3. **Prove:** Run relevant tests and structural checks, retaining observable
    evidence. For architecture work under eatmycode, apply its Architecture
-   Verification. Failures and missing, duplicate, or obsolete coverage
+   Verification. Failures, unproven claims, surplus tests, and grown docs
    become Coder findings. Re-run affected checks after repairs; never send
    a red result to Review.
-4. **Review:** Apply every Review Check as a separate pass over full affected
-   files. Use an independent agent or isolated pass for Fit, Dependencies,
-   and Security when available. Return findings to Coder, then re-prove
-   and re-review the repairs.
+4. **Review:** Apply every Review Check as a separate pass. Use an independent
+   agent or isolated pass for Fit, Dependencies, and Security when available.
+   Return findings to Coder, then re-prove and re-review the repairs.
 5. **Gate:** Confirm completion only when the Definition of Done passes.
    Return unmet criteria to the responsible stage; continue until resolved.
    If an external constraint prevents verification, state the missing
@@ -55,10 +53,10 @@ harness's normal concise completion handoff.
 
 ### Definition of Done
 
-- **Correctness:** The goal and named checks pass. Tests cover claimed
-  behavior; bug fixes have a reproducing regression test. The project
-  builds and tests from a fresh clone without local-only dependencies.
-  Owning modules' **Verification** commands pass with evidence.
+- **Correctness:** The goal and named checks pass, and every claim and fix
+  is proven. The project builds and tests from a fresh clone without
+  local-only dependencies. Owning modules' **Verification** commands pass
+  with evidence.
 - **Review:** Every Review Check ran and its completion threshold passes.
 - **Contract:** Docs reflect source and let an agent locate owners,
   constraints, and verification commands. When using eatmycode, architecture
@@ -68,7 +66,7 @@ harness's normal concise completion handoff.
   commit or PR text, when present, explains why.
 - **Scope:** Changed lines serve the goal and follow Coding Discipline;
   no debugging remnants, commented-out code, secrets, tokens, or local paths
-  remain. Test edits follow the inventory and coverage rules below.
+  remain.
 
 ### Iterating without thrashing
 
@@ -88,35 +86,50 @@ harness's normal concise completion handoff.
 - Keep edits surgical: no unrelated refactoring, reformatting, or cleanup.
   Remove imports, variables, and functions made unused by this change;
   leave pre-existing dead code alone unless requested.
-- Make success concrete: validation rejects invalid input in a named test;
-  a regression test fails before a bug fix and passes after; behavior tests
-  pass before and after a refactor.
 
-### Before editing tests
+### Tests
 
-Before any test edit, including during Write, inventory the whole suite
-with discovery tools; keep the full file/case listing outside model context.
-Load matching inventory entries and read in full tests whose subject,
-fixtures, or assertions touch the change. Use a subagent for broad inventory
-when supported. Plan all additions, changes, merges, and removals from that
-evidence, citing `file:line`, before executing the test edits.
+Prove every claim and fix with a check that fails without the change. Keep it
+only if it catches a plausible fault no kept test catches: the suite states
+current behavior once, not a log of fixes. Before editing tests, count the
+cases with the discovery command, keep the listing outside model context, and
+read in full the tests that touch the change. Take the first step that
+suffices:
 
-- **Reuse first:** Extend the test owning the behavior or sharing its
-  setup, fixtures, and subject. Add a function/file only if no existing
-  owner fits or merging would obscure which case failed.
-- **Add only required coverage:** A bug fix needs its regression test;
-  a capability needs a test of its claimed behavior. Avoid duplicates.
-- **Retire only what changed:** Remove tests of deleted behavior and merge
-  new duplicates, citing surviving coverage. Record unrelated suspected
-  redundancy under **Known Gaps**.
-- **Preserve coverage:** Never delete or weaken tests to turn red green.
-  Removal needs evidence that behavior is gone or covered elsewhere;
-  coverage of claimed behavior must not decrease.
+1. **None:** an existing test fails without the change, or behavior stays
+   the same (a refactor).
+2. **Extend:** add a labeled row to the test owning the behavior, one
+   variation per row; make a single case a table rather than add a sibling.
+   Fixes and review repairs normally end here.
+3. **Add:** one test per behavior no kept test reaches, through its public
+   entry point; never one per fix, option, branch, layer, or finding.
+
+- **Discard** reproductions, stress, timing, and comparison runs once
+  reported. Keep no test of constants, getters, libraries, or private
+  structure.
+- **Consolidate:** fold same-shaped neighbors of a test you touch into its
+  table and remove those it subsumes, older ones too.
+- **Remove** a test only when its behavior is gone or a named surviving test
+  fails for the same fault; break the code to check. Never delete, weaken, or
+  skip a test to turn red green. Trust boundaries, data loss, and wire or
+  storage formats keep a direct test.
+- **Report** cases before → after and net test against production lines. Over
+  50 net test lines that also exceed production lines return to Write to
+  consolidate or justify.
+
+### Docs
+
+Rewrite architecture statements the change makes false; never append a
+paragraph per change. A statement stays only if an agent reading the cited
+source would still err without it: a cross-owner constraint, an ordering,
+recovery, or trust rule, a deliberate deviation. Values, defaults, options,
+control flow, and test coverage are in the source. A module or topic page
+above 4,000 characters (`wc -m`) must not grow.
 
 ## Review Checks
 
 Run every check against every change before confirming a code edit is
-complete, even when no commit or merge is requested. Keep checks separate.
+complete, even when no commit or merge is requested.
 
 - **Evidence or no finding:** Cite `file:line` for every finding.
 - **Repository authority:** Demand only conventions supported by the tree.
@@ -137,8 +150,9 @@ inconsistent public name is `major`.
 
 Search distinctive constants, errors, fields, and call sequences, beyond
 symbol names, for the same job. Cite both sites and a remedy. Cross-layer
-duplication is `major`; small local repetition is `nit`. Similar code with
-meaningfully different branches is not duplication.
+duplication is `major`, as is a test that fails only together with another;
+small local repetition is `nit`. Similar code with meaningfully different
+branches is not duplication.
 
 ### 3. Quality
 
@@ -152,9 +166,9 @@ and unrelated formatting. Missing tests belong to Prove.
 
 Follow the root Read First instructions and read the owning module before
 the diff. Check language/toolchain constraints, conventions, scope, layering,
-ownership, invariants, public-API growth, compatibility, and performance
-claims against source. A layering violation or unjustified public API is `major`.
-Architectural/public-behavior changes need matching docs in the same change.
+ownership, invariants, public-API growth, compatibility, performance claims,
+and the **Docs** rule against source. A layering violation, unjustified public
+API, or doc the change left false is `major`.
 
 ### 5. Dependencies
 
@@ -181,6 +195,5 @@ steps.
 | `nit` | Apply or consciously decline. |
 | `info` | Context or a question; no action implied. |
 
-Confirm completion or merge only with no `blocker` or unresolved `major`.
 A check that did not run does not pass; explain evidence-backed
-inapplicability. Findings feed Write and Gate directly.
+inapplicability.

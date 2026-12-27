@@ -59,20 +59,19 @@ impl ProxyGroup for SelectorGroup {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::checks_of;
     use super::*;
 
     fn group(members: &[&str], default_selected: Option<&str>) -> SelectorGroup {
-        let hc = HealthCheckOpts {
-            url: String::new(),
-            interval_secs: 0,
-            max_failed_times: None,
-            test_timeout: None,
-            lazy: true,
-            expected_status: None,
-        };
         let members = members.iter().map(|name| name.to_string()).collect();
         let store = Arc::default();
-        SelectorGroup::new("Pick".to_string(), members, default_selected, hc, store)
+        SelectorGroup::new(
+            "Pick".to_string(),
+            members,
+            default_selected,
+            checks_of(""),
+            store,
+        )
     }
 
     #[test]
@@ -96,11 +95,5 @@ mod tests {
         // mihomo compat: selector.go selectedProxy.
         assert_eq!(group(&["a", "b"], Some("gone")).now(), "a");
         assert_eq!(group(&["a", "b"], Some("")).now(), "a");
-    }
-
-    #[test]
-    fn a_group_with_nothing_in_it_uses_nothing() {
-        assert_eq!(group(&[], None).now(), "");
-        assert_eq!(group(&[], None).pick(None), None);
     }
 }

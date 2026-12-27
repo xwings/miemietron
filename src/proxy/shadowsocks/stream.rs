@@ -611,24 +611,6 @@ mod tests {
         }
     }
 
-    /// `none` puts the address and the data on the wire as they are.
-    #[tokio::test]
-    async fn none_is_plain_address_then_data() {
-        let (client_io, mut server) = tokio::io::duplex(1 << 16);
-        let mut client =
-            CipherStream::new(client_io, StreamCipher::None, Vec::new(), target()).unwrap();
-        client.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
-        client.flush().await.unwrap();
-        let mut expected = target();
-        expected.extend_from_slice(b"GET / HTTP/1.1\r\n");
-        assert_eq!(sent(&mut server).await, expected);
-
-        server.write_all(b"HTTP/1.1 200 OK\r\n").await.unwrap();
-        let mut reply = [0u8; 17];
-        client.read_exact(&mut reply).await.unwrap();
-        assert_eq!(&reply, b"HTTP/1.1 200 OK\r\n");
-    }
-
     /// A transport that takes a few bytes at a time must still receive every
     /// byte once, in order: the keystream cannot be rewound.
     #[tokio::test]

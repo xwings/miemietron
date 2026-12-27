@@ -1,5 +1,5 @@
 ---
-eatmycode_version: "2.0.0"
+eatmycode_version: "3.0.0"
 ---
 # Runtime and Build
 
@@ -9,115 +9,89 @@ Read when: changing boot, reload, CLI, logging, downloads and provider files, pe
 
 ## Responsibility and Status
 
-Owns `src/main.rs`, the log, files the core downloads and keeps, selection
-persistence, the NTP service and build tooling.
-Status: `in progress` toward full parity; implemented, with the limitations below. Verification
-must distinguish unit results from privileged router and cross-build evidence.
+Owns process setup, boot and reload, the log, downloaded files, kept selections,
+the NTP clock and the build. Status: `in progress` toward full parity; unit tests
+prove neither router behavior nor cross builds.
 
 ## Code Map
 
 | Path / symbol | Role |
 | --- | --- |
-| `src/main.rs` / `build_components`, `Components` | A config made into resolver, rules, proxies, sniffer policy; all checks |
-| `src/main.rs` / `AppState` | The generation in use; `boot`, `reload_from_config`, `start_services` |
-| `src/main.rs` / `main`, `read_config`, `Engine`, `Core` | Process setup, CLI, `-t`; signals and shutdown |
+| `src/main.rs` / `build_components`, `AppState`, `Engine` | A config made into a generation; the one in use; `-t`, start, end |
 | `src/logging.rs` | Log lines as OpenClash reads them, and the stream of `/logs` |
-| `src/resource/mod.rs` / `Resource`, `safe_path`, `write_file` | Provider files: copy, age, updates, where they may be |
-| `src/resource/http.rs` / `HttpClient` | Downloads through the core's own tunnel |
-| `src/store.rs`, `src/ntp.rs` | JSON `cache.db` selections; NTP-corrected clock and its service |
-| `Cargo.toml`, `.cargo/`, `Cross.toml`, `Makefile`, `.github/workflows/` | Dependencies, static release targets and CI |
+| `src/resource/` / `Resource`, `HttpClient` | Provider files; downloads through the core's own tunnel |
+| `src/store.rs`, `src/ntp.rs` | Selections in `cache.db`; the corrected clock |
+| `Cargo.toml`, `.cargo/`, `Cross.toml`, `Makefile`, `.github/workflows/` | Dependencies, static targets, CI |
 
 ## Local Conventions
 
-Root conventions suffice; tests live beside their owning implementation.
+[Root conventions](../../ARCHITECTURE.md#code-conventions) suffice.
 
 ## Contracts and Invariants
 
-`main` attempts GID 65534 before constructing Tokio: OpenClash owner rules
-use that group to bypass interception. A failed `setgid` warns and continues.
-Do not add a default socket mark to replace this contract: marks are configured
-explicitly in transport. The limit of open files is raised as Go does.
-
-`build_components` serves `-t`, boot and reload, so the three agree. OpenClash
-installs a file unless `-t` prints "test failed" on standard output, and shows
-the last `level=error` or `level=fatal` line when a start fails: keep both
-(`logging::report`), and causes in messages (`{e:#}`).
-
-A reload builds everything before it changes anything; a config that fails
-leaves the old one running. FakeIP pools and ip→host carry over (`patch_from`),
-delay histories live in `AppState`. Then all components are exchanged,
-`start_services` moves DNS server, NTP, listeners and TUN to the new ones and
-starts health checks and downloads, which end those of the generation before
-(`JoinSet`), the old components are dropped and the allocator returns its pages
-(`release_memory`). Nothing may hold a component beyond its generation but
-connections. Reloads, provider updates and PATCHes take turns (`reloading`).
-SIGHUP and `/restart` move listeners (`force`), `PUT /configs` only if asked.
-
-The controller starts first; whatever takes its time can be watched. At boot
-lists and geo databases are taken from disk and missing ones downloaded
-afterwards, proxies before rules; on a reload missing databases are fetched
-before the switch. `Resource` retries with growing pauses, keeps what it has if
-a download is broken and dates a copy by its file. Files are written next to
-their place and renamed. Links are followed first, also to a file that is not
-there yet: OpenClash keeps files in memory if there is little flash. Paths of
-the config must be in the home directory or in `SAFE_PATHS` (`safe_path`).
-Fake IPs (`store-fake-ip`) are written once a minute if there are new ones.
-
-`ntp::now()` is mihomo's `ntp.Now()`: the system clock plus the last measured
-offset, zero while the service is off. Everything that puts a timestamp on the
-wire or judges one reads it (Reality session ID, VMess, Shadowsocks 2022, TLS
-certificate validity); new protocol code must not call `SystemTime::now()` for
-that. The service synchronises at once, then every `interval` minutes, and steps
-the system clock when `write-to-system` is set. A stepped clock clears the
-offset; mihomo leaves it, counting the correction twice.
-
-CLI accepts Go single-dash long flags through `normalize_go_flags`, config via
-file/stdin/base64 and the OpenClash version shape `Mihomo Meta <version>`.
-
-Release profile is size-optimized (`opt-level="z"`, LTO, one codegen unit,
-stripped, panic abort, overflow checks disabled). Builds set no `target-cpu`:
-crypto selects AES-NI/CLMUL/AVX2 or AES/PMULL at runtime. aarch64 RustCrypto
-needs the `--cfg` rustflags in `.cargo/config.toml` for that. Cargo ignores them
-whenever `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` is set, so CI, `Cross.toml`
-and the Makefile leave both unset.
+- `main` takes GID 65534 before Tokio starts, which OpenClash's owner rules let
+  pass. A default socket mark is no substitute.
+- `build_components` serves `-t`, boot and reload: `-t` misses any later check,
+  and OpenClash trusts it.
+- OpenClash refuses a file only if `-t` prints "test failed" on standard output,
+  and after a failed start only points to the log: the reason has to be there,
+  with its causes (`logging::report`, `{e:#}`).
+- A reload builds everything before it changes anything; a config that fails
+  leaves the old generation running. FakeIP pools and ip→host (`patch_from`),
+  delay histories, the sniffer's skip list, totals, listeners and TUN outlive it
+  (`reload_from_config`).
+- Nothing but a connection may hold a component beyond its generation: ask
+  `AppState` each time, and put background work into a `JoinSet` that the next
+  generation replaces (`start_background`). A task that replaces the set it runs
+  in aborts itself.
+- What replaces components or moves listeners or TUN takes turns
+  (`AppState::reloading`). A reload moves the TUN always, listeners only with
+  `force`, which `PUT /configs` has only if asked.
+- The controller starts first. Missing databases are fetched after the start at
+  boot, before the switch on a reload (`Engine::start`).
+- `resource::write_file` replaces a file by a rename, after following links:
+  OpenClash links files into memory. Paths of the config go through `safe_path`,
+  but for that of the controller's Unix socket, as in mihomo.
+- What puts a timestamp on the wire or judges one reads `ntp::now()`, never
+  `SystemTime::now()`.
+- Set no `target-cpu`: what it promises is no longer detected at run time, and the
+  binary dies on a CPU without it. Set no `RUSTFLAGS` or
+  `CARGO_ENCODED_RUSTFLAGS`: Cargo then ignores `.cargo/config.toml`, and
+  RustCrypto on aarch64 falls back to software.
+- Release builds abort on a panic and do not check overflows (`Cargo.toml`).
 
 ## Dependencies and Boundaries
 
-Read [config](config.md) for parser changes, [routing](../indexes/routing.md)
-for state-consumer changes, [API](api.md) for reload entry points, and
-[transport](transport.md) when changing GID, routing marks or interface defaults.
+Components know nothing of `main.rs` but `AppState` and `VERSION`. Read
+[config](config.md) for options, [API](api.md) for reload entry points,
+[transport](transport.md) for GID, marks and interfaces, and
+[routing](../indexes/routing.md) for who uses the state.
 
 ## Change Guide
 
 | Change trigger | Inspect / extend | Required docs / checks |
 | --- | --- | --- |
-| Boot/reload | `build_components`, `AppState` and affected consumers | `cargo test reload` and the other tests of `main.rs`; reloads under traffic, memory after twenty |
+| Boot/reload | `build_components`, `AppState`, affected consumers | `cargo test reload`; a reload under traffic, memory after twenty |
 | Downloads/provider files | `Resource`, `HttpClient` | `cargo test resource` |
 | Log lines, `-t`, fatal errors | `logging.rs`, OpenClash's `log.sh` and `openclash.sh` | `cargo test logging` |
-| NTP | `ntp.rs`, upstream `ntp/` and sing `common/ntp` | `cargo test ntp`; a run with `ntp.enable` logging the offset |
-| CLI/persistence | `normalize_go_flags`, base64-config and store tests | `cargo test config_base64`; `cargo test store` |
-| Toolchain/targets | Cargo profile, CI, Makefile | Root all-features checks; target build/static checks |
+| NTP, CLI, persistence | `ntp.rs`, `normalize_go_flags`, `store.rs` | `cargo test ntp`, `cargo test store`; a run with `ntp.enable` |
+| Toolchain/targets | Cargo profile, CI, Makefile | [Root checks](../../ARCHITECTURE.md#verification); static target builds |
 
 ## Verification
 
-Use [root checks](../../ARCHITECTURE.md#verification) and the filters above. CI
-runs host all-features build/tests and `cross build --release --target <triple>`
-for x86_64/aarch64 musl, then `file`/`readelf` checks for static linking. Local
-`make x86_64` needs musl-gcc; `make aarch64` needs the GNU aarch64 cross linker
-and installed Rust target. No claim of cross-build success follows from host
-tests alone.
+The filters above and the root checks. CI cross-builds both musl targets and
+checks static linking; locally `make x86_64` needs musl-gcc, `make aarch64` the
+GNU cross linker.
+
+Not tested: that a choice is kept and restored (`persist_selection`,
+`restore_selections`), and that the DNS server and the NTP service start
+(`start_services`).
 
 ## Known Gaps
 
-Reload does not restart the controller. `cache.db` is JSON, not mihomo bbolt, so
-existing core caches are incompatible (`store.rs`). Local provider files are
-read again on request only; mihomo watches them. Privileged OpenWrt/TUN behavior
-needs separate integration evidence.
+`cache.db` is JSON, so caches of mihomo are not read. Local provider files are
+read again on request only.
 
-Nothing enforces the aarch64 crypto cfgs. A build with `RUSTFLAGS` set silently
-falls back to software AES/GHASH/ChaCha20; a `compile_error!` on
-`all(target_arch = "aarch64", not(aes_armv8))` would make it fail loudly. CI
-tests run only on x86_64, so the aarch64 hardware backends are untested there.
-Locally, tests built with `--target aarch64-unknown-linux-gnu` run under
-`qemu-aarch64 -L /usr/aarch64-linux-gnu`; the two that need TPROXY socket
-options fail, which the emulator does not have.
+Nothing enforces the aarch64 crypto cfgs, and CI tests x86_64 only. Tests built
+for `aarch64-unknown-linux-gnu` run under `qemu-aarch64`, but for those that
+need TPROXY socket options.

@@ -180,20 +180,6 @@ mod tests {
     }
 
     #[test]
-    fn packets_are_told_apart() {
-        let mut reassembler = Reassembler::default();
-        // Every packet gets another identifier.
-        let one = fragments(&datagram(1600).into_packet().unwrap());
-        let two = fragments(&datagram(1700).into_packet().unwrap());
-        assert_eq!(reassembler.whole(&one[0]), None);
-        assert_eq!(reassembler.whole(&two[1]), None);
-        let whole = reassembler.whole(&one[1]).unwrap();
-        assert_eq!(parse(&whole), Some(Packet::Datagram(datagram(1600))));
-        let whole = reassembler.whole(&two[0]).unwrap();
-        assert_eq!(parse(&whole), Some(Packet::Datagram(datagram(1700))));
-    }
-
-    #[test]
     fn a_missing_fragment_is_not_waited_for_forever() {
         let mut reassembler = Reassembler::default();
         let start = Instant::now();

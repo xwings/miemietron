@@ -143,37 +143,3 @@ impl<T: AsyncWrite + Unpin + Send> AsyncWrite for SsrObfsStream<T> {
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn obfs_from_name_recognizes_all_mihomo_names() {
-        assert_eq!(SsrObfs::from_name("plain"), Some(SsrObfs::Plain));
-        assert_eq!(SsrObfs::from_name(""), Some(SsrObfs::Plain));
-        assert_eq!(SsrObfs::from_name("http_simple"), Some(SsrObfs::HttpSimple));
-        assert_eq!(SsrObfs::from_name("http_post"), Some(SsrObfs::HttpPost));
-        assert_eq!(SsrObfs::from_name("random_head"), Some(SsrObfs::RandomHead));
-        assert_eq!(
-            SsrObfs::from_name("tls1.2_ticket_auth"),
-            Some(SsrObfs::Tls12TicketAuth)
-        );
-        assert_eq!(
-            SsrObfs::from_name("tls1.2_ticket_fastauth"),
-            Some(SsrObfs::Tls12TicketFastauth)
-        );
-        // Unknown name → None (mihomo: "Obfs <name> not supported").
-        assert_eq!(SsrObfs::from_name("unknown_obfs"), None);
-    }
-
-    #[test]
-    fn only_plain_is_implemented() {
-        assert!(SsrObfs::Plain.is_implemented());
-        assert!(!SsrObfs::HttpSimple.is_implemented());
-        assert!(!SsrObfs::HttpPost.is_implemented());
-        assert!(!SsrObfs::RandomHead.is_implemented());
-        assert!(!SsrObfs::Tls12TicketAuth.is_implemented());
-        assert!(!SsrObfs::Tls12TicketFastauth.is_implemented());
-    }
-}

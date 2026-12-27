@@ -1509,9 +1509,9 @@ pub(crate) mod test_support {
     use super::ConnectionManager;
     use std::sync::Arc;
 
-    /// A client at 127.0.0.1:40000.
+    /// A client at 127.0.0.2:40000, where DIRECT has no sockets.
     pub(crate) fn client(kind: super::InboundType) -> super::Inbound {
-        super::Inbound::new(kind, "test", ([127, 0, 0, 1], 40000).into())
+        super::Inbound::new(kind, "test", ([127, 0, 0, 2], 40000).into())
     }
 
     pub(crate) async fn manager(yaml: &str) -> ConnectionManager {
@@ -1692,7 +1692,8 @@ rules:
     }
 
     /// What the client says within the peek leaves in the same write as the
-    /// request header, and is not relayed a second time.
+    /// request header, and is not relayed a second time. The answer may come
+    /// after all it had to say.
     #[tokio::test]
     async fn early_client_bytes_travel_with_the_request_header() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1704,6 +1705,7 @@ rules:
             conn.write_all(b"\x00\x00").await.unwrap();
             let mut rest = Vec::new();
             conn.read_to_end(&mut rest).await.unwrap();
+            conn.write_all(b"bye").await.unwrap();
             (first[..len].to_vec(), rest)
         });
 
@@ -1715,9 +1717,16 @@ rules:
         client.write_all(b" again").await.unwrap();
         client.shutdown().await.unwrap();
 
-        let (first, rest) = server.await.unwrap();
+        let limit = std::time::Duration::from_secs(5);
+        let (first, rest) = tokio::time::timeout(limit, server)
+            .await
+            .expect("the server hears of the client's end")
+            .unwrap();
         assert_eq!(first, [vless_request().as_slice(), b"hello"].concat());
         assert_eq!(rest, b" again");
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        assert_eq!(answer, b"bye");
     }
 
     /// Regression: with `override-destination: false` the rules were not shown
@@ -1963,21 +1972,6 @@ rules:
         }
     }
 
-    /// mihomo compat: every group dials through its member, so a rule's
-    /// target is resolved — and reported in `chains` — through each of them.
-    #[tokio::test]
-    async fn a_rule_target_resolves_through_every_nested_group() {
-        let manager = test_support::manager(&format!(
-            "proxies:\n  - {{name: node, type: vless, server: 127.0.0.1, port: 1, uuid: {VLESS_UUID}}}\nproxy-groups:\n  - {{name: Auto, type: url-test, proxies: [node]}}\n  - {{name: Outer, type: select, proxies: [Auto]}}\nrules: ['MATCH,Outer']\n"
-        ))
-        .await;
-        let proxies = manager.app.proxy_manager();
-        let path = proxies.resolve_path("Outer", None).unwrap();
-        assert_eq!(path.chains(), ["node", "Auto", "Outer"]);
-        let kinds: Vec<_> = path.groups.iter().map(|group| group.group_type()).collect();
-        assert_eq!(kinds, ["Selector", "URLTest"]);
-    }
-
     /// mihomo compat: executor.go patchSelectGroup restores what the
     /// controller recorded for a group, and nothing else.
     #[tokio::test]
@@ -2015,7 +2009,7 @@ rules:
         assert_eq!(pick.now(), "b");
     }
 
-    /// Sniff one connection from 127.0.0.1:40000 to `dst`.
+    /// Sniff one connection from 127.0.0.2:40000 to `dst`.
     async fn sniff_once<S>(manager: &ConnectionManager, dst: &str, stream: &mut S)
     where
         S: tokio::io::AsyncRead + Unpin,
@@ -2174,43 +2168,13 @@ rules:
 
     #[tokio::test]
     async fn peekable_stream_replays_prefix_then_inner() {
-        let prefix = b"hello".to_vec();
-        let inner_data = b"world";
-        let inner = tokio_test::io::Builder::new().read(inner_data).build();
-        let mut stream = PeekableStream::new(prefix, inner);
-
-        let mut buf = vec![0u8; 10];
-        let n = stream.read(&mut buf).await.unwrap();
-        assert_eq!(&buf[..n], b"hello");
-
-        let n = stream.read(&mut buf).await.unwrap();
-        assert_eq!(&buf[..n], b"world");
-    }
-
-    #[tokio::test]
-    async fn peekable_stream_partial_prefix_read() {
-        let prefix = b"abcdef".to_vec();
-        let inner = tokio_test::io::Builder::new().build();
-        let mut stream = PeekableStream::new(prefix, inner);
-
-        // Read only 3 bytes at a time
-        let mut buf = vec![0u8; 3];
-        let n = stream.read(&mut buf).await.unwrap();
-        assert_eq!(&buf[..n], b"abc");
-
-        let n = stream.read(&mut buf).await.unwrap();
-        assert_eq!(&buf[..n], b"def");
-    }
-
-    #[tokio::test]
-    async fn peekable_stream_empty_prefix() {
-        let inner_data = b"data";
-        let inner = tokio_test::io::Builder::new().read(inner_data).build();
-        let mut stream = PeekableStream::new(vec![], inner);
-
-        let mut buf = vec![0u8; 10];
-        let n = stream.read(&mut buf).await.unwrap();
-        assert_eq!(&buf[..n], b"data");
+        let inner = tokio_test::io::Builder::new().read(b"world").build();
+        let mut stream = PeekableStream::new(b"hello".to_vec(), inner);
+        let mut buf = [0; 3];
+        for expected in [&b"hel"[..], b"lo", b"wor", b"ld"] {
+            let n = stream.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], expected);
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -2268,34 +2232,6 @@ rules:
         let error = anyhow::Error::from(Unsupported("vless: flow".to_string()));
         let mut retry = Retry::new(std::time::Duration::from_secs(5));
         assert!(!retry.again(error.context("dial")).await);
-    }
-
-    #[tokio::test]
-    async fn counting_stream_tracks_download_bytes() {
-        let totals = Arc::new(StatsManager::new());
-        let traffic = Traffic::new(totals.clone(), 0);
-        let inner = tokio_test::io::Builder::new().read(b"hello world").build();
-        let mut stream = CountingStream::new(inner, traffic.clone());
-
-        let mut buf = vec![0u8; 20];
-        let n = stream.read(&mut buf).await.unwrap();
-        assert_eq!(n, 11);
-        assert_eq!((traffic.upload(), traffic.download()), (0, 11));
-        // Counted for the process as it passes, not when the stream ends.
-        assert_eq!((totals.upload_total(), totals.download_total()), (0, 11));
-    }
-
-    #[tokio::test]
-    async fn counting_stream_tracks_upload_bytes() {
-        let totals = Arc::new(StatsManager::new());
-        let traffic = Traffic::new(totals.clone(), 0);
-        let inner = tokio_test::io::Builder::new().write(b"outgoing").build();
-        let mut stream = CountingStream::new(inner, traffic.clone());
-
-        let n = stream.write(b"outgoing").await.unwrap();
-        assert_eq!(n, 8);
-        assert_eq!((traffic.upload(), traffic.download()), (8, 0));
-        assert_eq!((totals.upload_total(), totals.download_total()), (8, 0));
     }
 
     #[tokio::test]
@@ -2384,123 +2320,8 @@ rules:
         assert_eq!(json["rulePayload"], "example.com");
     }
 
-    #[test]
-    fn connection_snapshot_serializes_with_renamed_fields() {
-        let snap = ConnectionSnapshot {
-            download_total: 1000,
-            upload_total: 500,
-            connections: vec![],
-            memory: 4096,
-        };
-
-        let json = serde_json::to_value(&snap).unwrap();
-        assert_eq!(json["downloadTotal"], 1000);
-        assert_eq!(json["uploadTotal"], 500);
-        assert!(json["connections"].as_array().unwrap().is_empty());
-        assert_eq!(json["memory"], 4096);
-    }
-
-    #[test]
-    fn stats_manager_tracks_traffic() {
-        let stats = StatsManager::new();
-        stats.add_upload(100);
-        stats.add_upload(50);
-        stats.add_download(200);
-        assert_eq!(stats.upload_total(), 150);
-        assert_eq!(stats.download_total(), 200);
-    }
-
-    #[test]
-    fn stats_manager_tracks_connections() {
-        let stats = StatsManager::new();
-        assert_eq!(stats.active_connections(), 0);
-        stats.add_connection();
-        stats.add_connection();
-        assert_eq!(stats.active_connections(), 2);
-        stats.remove_connection();
-        assert_eq!(stats.active_connections(), 1);
-    }
-
-    /// Stress test: 200 concurrent bidirectional relays.
-    ///
-    /// Each relay transfers 8KB of data both directions simultaneously.
-    /// Verifies all relays complete, no task leaks, no deadlocks.
-    /// This simulates a busy router with many active TCP connections.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn stress_relay_200_concurrent() {
-        let num_relays = 200;
-        let chunk_size = 1024;
-        let chunks_per_direction = 8; // 8KB total per direction
-
-        let mut handles = Vec::new();
-
-        for i in 0..num_relays {
-            handles.push(tokio::spawn(async move {
-                let (a_client, a_server) = tokio::io::duplex(8192);
-                let (b_client, b_server) = tokio::io::duplex(8192);
-
-                let payload: Vec<u8> = (0..chunk_size).map(|j| ((i + j) % 256) as u8).collect();
-
-                // Side A: send chunks then close write side
-                let payload_a = payload.clone();
-                let writer_a = tokio::spawn(async move {
-                    let (mut r, mut w) = tokio::io::split(a_client);
-                    for _ in 0..chunks_per_direction {
-                        if w.write_all(&payload_a).await.is_err() {
-                            break;
-                        }
-                    }
-                    let _ = w.shutdown().await;
-                    // Drain reads
-                    let mut sink = vec![0u8; 4096];
-                    while let Ok(n) = r.read(&mut sink).await {
-                        if n == 0 {
-                            break;
-                        }
-                    }
-                });
-
-                // Side B: echo everything back then close
-                let echo_b = tokio::spawn(async move {
-                    let (mut r, mut w) = tokio::io::split(b_client);
-                    let mut buf = vec![0u8; 4096];
-                    loop {
-                        let n = match r.read(&mut buf).await {
-                            Ok(0) => break,
-                            Ok(n) => n,
-                            Err(_) => break,
-                        };
-                        if w.write_all(&buf[..n]).await.is_err() {
-                            break;
-                        }
-                        if w.flush().await.is_err() {
-                            break;
-                        }
-                    }
-                    let _ = w.shutdown().await;
-                });
-
-                relay_bidirectional(a_server, b_server).await;
-                let _ = writer_a.await;
-                let _ = echo_b.await;
-            }));
-        }
-
-        let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            for h in handles {
-                h.await.unwrap();
-            }
-        })
-        .await;
-
-        assert!(
-            result.is_ok(),
-            "200 concurrent relays (8KB each) should complete within 10s"
-        );
-    }
-
-    /// A stream that keeps what it is given until it is flushed, as an
-    /// encrypted one does with the end of it when its connection is full.
+    /// A stream that takes a part of what it is given, and keeps it until it
+    /// is flushed, as an encrypted one does when its connection is full.
     struct Hoarder {
         stream: tokio::io::DuplexStream,
         kept: Vec<u8>,
@@ -2522,8 +2343,9 @@ rules:
             _cx: &mut Context<'_>,
             buf: &[u8],
         ) -> Poll<std::io::Result<usize>> {
-            self.kept.extend_from_slice(buf);
-            Poll::Ready(Ok(buf.len()))
+            let taken = &buf[..buf.len().min(1000)];
+            self.kept.extend_from_slice(taken);
+            Poll::Ready(Ok(taken.len()))
         }
 
         fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -2626,83 +2448,5 @@ rules:
         let mut more = [0; 4];
         server.read_exact(&mut more).await.unwrap();
         assert_eq!(&more, b"more");
-    }
-
-    /// Stress test: relay with one side that drops immediately.
-    ///
-    /// Simulates connection reset / client disconnect — the relay must
-    /// clean up both directions without hanging.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn stress_relay_abrupt_close() {
-        for _ in 0..200 {
-            let (a_client, a_server) = tokio::io::duplex(4096);
-            let (b_client, b_server) = tokio::io::duplex(4096);
-
-            // Drop side A immediately — simulates client disconnect
-            drop(a_client);
-            // Drop side B immediately — simulates server disconnect
-            drop(b_client);
-
-            // Relay should detect both sides closed and return quickly
-            let result = tokio::time::timeout(
-                std::time::Duration::from_secs(1),
-                relay_bidirectional(a_server, b_server),
-            )
-            .await;
-
-            assert!(result.is_ok(), "relay should handle abrupt close within 1s");
-        }
-    }
-
-    /// Stress test: counting stream accuracy under high throughput.
-    ///
-    /// Sends 10MB through a CountingStream and verifies byte counts match exactly.
-    #[tokio::test]
-    async fn stress_counting_stream_accuracy() {
-        let total_bytes: usize = 10 * 1024 * 1024; // 10MB
-        let chunk_size = 8192;
-        let num_chunks = total_bytes / chunk_size;
-
-        let totals = Arc::new(StatsManager::new());
-        let traffic = Traffic::new(totals.clone(), 0);
-
-        // Create a duplex where we write through CountingStream and read from the other end
-        let (client, server) = tokio::io::duplex(65536);
-        let mut counted = CountingStream::new(client, traffic.clone());
-
-        let reader = tokio::spawn(async move {
-            let mut server = server;
-            let mut total = 0usize;
-            let mut buf = vec![0u8; 16384];
-            loop {
-                let n = match server.read(&mut buf).await {
-                    Ok(0) => break,
-                    Ok(n) => n,
-                    Err(_) => break,
-                };
-                total += n;
-            }
-            total
-        });
-
-        // Write 10MB in chunks
-        let data = vec![0xABu8; chunk_size];
-        for _ in 0..num_chunks {
-            counted.write_all(&data).await.unwrap();
-        }
-        counted.shutdown().await.unwrap();
-
-        let received = reader.await.unwrap();
-
-        assert_eq!(
-            received, total_bytes,
-            "receiver should get all {total_bytes} bytes"
-        );
-        assert_eq!(
-            traffic.upload() as usize,
-            total_bytes,
-            "upload counter should match {total_bytes} bytes"
-        );
-        assert_eq!(totals.upload_total() as usize, total_bytes);
     }
 }

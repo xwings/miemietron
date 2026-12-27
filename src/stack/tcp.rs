@@ -1961,7 +1961,9 @@ mod tests {
     fn a_pause_is_not_a_loss() {
         let mut now = Instant::now();
         let (mut server, mut client, sent) = sending(10, now);
-        let window = server.sender.congestion.window;
+        let Congestion {
+            window, threshold, ..
+        } = server.sender.congestion;
         next_act(&mut server, &mut now);
         let (_, again) = next_act(&mut server, &mut now);
         assert_eq!(starts(&again), [0]);
@@ -1969,7 +1971,8 @@ mod tests {
         sent.iter().for_each(|s| s.reach(&mut client, now));
         sent_by(&mut client, now)[0].reach(&mut server, now);
         assert!(sent_by(&mut server, now).is_empty());
-        assert!(server.sender.congestion.window >= window);
+        let after = &server.sender.congestion;
+        assert_eq!((after.window, after.threshold), (window, threshold));
         assert!(server.sender.repair.is_none());
     }
 

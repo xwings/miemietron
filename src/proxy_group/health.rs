@@ -165,7 +165,7 @@ mod tests {
     use tokio::time::Instant;
 
     use super::*;
-    use crate::proxy_group::{HealthCheckOpts, UrlTestGroup};
+    use crate::proxy_group::{test_support::checks_of, HealthCheckOpts, UrlTestGroup};
 
     /// Runs the loop for a group with an interval of 100 seconds and notes
     /// when it checks, in seconds since the start.
@@ -180,12 +180,9 @@ mod tests {
         /// Each check takes as many seconds as `takes` says for its number.
         fn start(lazy: bool, takes: impl Fn(usize) -> u64 + Send + Sync + 'static) -> Self {
             let hc = HealthCheckOpts {
-                url: String::new(),
                 interval_secs: 100,
-                max_failed_times: None,
-                test_timeout: None,
                 lazy,
-                expected_status: None,
+                ..checks_of("")
             };
             let group = UrlTestGroup::new("Auto".to_string(), Vec::new(), 0, hc, Arc::default());
             let (group, checks) = (Arc::new(group), Arc::<Mutex<Vec<u64>>>::default());

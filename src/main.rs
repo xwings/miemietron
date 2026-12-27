@@ -1375,34 +1375,17 @@ mod tests {
         }
     }
 
+    /// mihomo compat: main.go decodes it as base64 with its padding.
     #[test]
-    fn config_base64_roundtrip_loads_yaml() {
-        // mihomo compat: --config takes a standard-base64-encoded YAML body.
-        use base64::Engine as _;
-        let yaml = "mode: rule\nmixed-port: 7890\nlog-level: info\n";
-        let encoded = base64::engine::general_purpose::STANDARD.encode(yaml);
-        let cfg = decode_base64_config(&encoded).expect("must decode");
-        assert_eq!(cfg.mode, "rule");
-        assert_eq!(cfg.mixed_port, 7890);
-        assert_eq!(cfg.log_level, "info");
-    }
-
-    #[test]
-    fn config_base64_invalid_errors() {
-        let err = decode_base64_config("not!base64@@@").expect_err("must error");
-        let msg = format!("{err}");
-        assert!(msg.contains("--config"), "wrong error: {msg}");
-    }
-
-    #[test]
-    fn config_base64_invalid_yaml_errors() {
-        // Valid base64, but the decoded text is not a YAML mapping.
-        use base64::Engine as _;
-        let encoded = base64::engine::general_purpose::STANDARD.encode("[not, a, mapping");
-        let err = decode_base64_config(&encoded).expect_err("must error");
-        let msg = format!("{err}");
-        // Either the YAML parse layer or the listener validator should refuse
-        // — either way, no silent acceptance.
-        assert!(!msg.is_empty());
+    fn a_config_may_come_in_base64() {
+        let config = decode_base64_config("bW9kZTogZ2xvYmFs").unwrap();
+        assert_eq!(config.mode, "global");
+        for (encoded, reason) in [
+            ("bW9kZTogcnVsZQ", "--config: base64 decode failed"),
+            ("/w==", "--config: decoded bytes are not valid UTF-8"),
+        ] {
+            let error = decode_base64_config(encoded).unwrap_err().to_string();
+            assert!(error.starts_with(reason), "{encoded}: {error}");
+        }
     }
 }

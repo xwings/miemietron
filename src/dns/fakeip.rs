@@ -337,94 +337,44 @@ fn number(ip: IpAddr) -> u128 {
 mod tests {
     use super::*;
 
-    /// Mirror of `DnsResolver::should_bypass_fakeip`'s mode application for
-    /// the pattern-only case — the production path lives in `dns/mod.rs` and
-    /// additionally ORs in the geosite/rule-set checkers before applying the
-    /// filter mode.
-    fn should_bypass(pool: &FakeIpPool, domain: &str) -> bool {
-        let matched = pool.filter_matches(domain);
-        if pool.is_whitelist() {
-            !matched
-        } else {
-            matched
-        }
-    }
-
     fn make_pool() -> FakeIpPool {
-        // mihomo compat: /24 gives 252 usable addresses (256 - 4 reserved)
-        // First allocatable: 198.18.0.4, last: 198.18.0.255
         FakeIpPool::new("198.18.0.0/24", &[], "blacklist").unwrap()
     }
 
+    /// mihomo compat: pool.go get — a /29 has three addresses to give: .7 is
+    /// the broadcast address. After the last one it is the first one's turn
+    /// again, and the name that had it gets another when it is asked for.
     #[test]
-    fn allocate_ip_for_domain() {
-        let pool = make_pool();
-        let ip = pool.allocate("example.com");
-        assert!(pool.contains(&ip));
-    }
-
-    #[test]
-    fn reverse_lookup_works() {
-        let pool = make_pool();
-        let ip = pool.allocate("example.com");
-        assert_eq!(pool.lookup_domain(&ip), Some("example.com".to_string()));
-    }
-
-    #[test]
-    fn same_domain_returns_same_ip() {
-        let pool = make_pool();
-        let ip1 = pool.allocate("example.com");
-        let ip2 = pool.allocate("example.com");
-        assert_eq!(ip1, ip2);
-    }
-
-    #[test]
-    fn different_domains_get_different_ips() {
-        let pool = make_pool();
-        let ip1 = pool.allocate("a.com");
-        let ip2 = pool.allocate("b.com");
-        assert_ne!(ip1, ip2);
-    }
-
-    #[test]
-    fn ring_buffer_wraps_around() {
-        // mihomo compat: /29 gives 3 usable addresses (.4, .5, .6) — .7 is
-        // the broadcast address, which pool.go never allocates.
+    fn addresses_are_handed_out_in_turn() {
         let pool = FakeIpPool::new("10.0.0.0/29", &[], "blacklist").unwrap();
-        let ip1 = pool.allocate("a.com");
-        let ip2 = pool.allocate("b.com");
-        let ip3 = pool.allocate("c.com");
-        assert_ne!(ip3, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7)));
-        // Fourth allocation wraps around and evicts the first
-        let ip4 = pool.allocate("d.com");
-        assert_eq!(ip4, ip1);
-        assert_eq!(pool.lookup_domain(&ip1), Some("d.com".to_string()));
-        // Others should still be there
-        assert_eq!(pool.lookup_domain(&ip2), Some("b.com".to_string()));
-        assert_eq!(pool.lookup_domain(&ip3), Some("c.com".to_string()));
+        let ip = |last| IpAddr::from([10, 0, 0, last]);
+        for (domain, last) in [
+            ("a.com", 4),
+            ("b.com", 5),
+            ("A.com", 4), // Names have no case (RFC 4343).
+            ("c.com", 6),
+            ("d.com", 4),
+            ("a.com", 5),
+        ] {
+            assert_eq!(pool.allocate(domain), ip(last), "{domain}");
+        }
+        for (last, domain) in [(4, "d.com"), (5, "a.com"), (6, "c.com")] {
+            assert_eq!(pool.lookup_domain(&ip(last)).as_deref(), Some(domain));
+        }
     }
 
     #[test]
-    fn too_small_cidr_rejected() {
-        // mihomo compat: /30 (4 IPs) is too small — first=base+4 > last=base+3
-        assert!(FakeIpPool::new("10.0.0.0/30", &[], "blacklist").is_err());
-        assert!(FakeIpPool::new("10.0.0.0/31", &[], "blacklist").is_err());
-        assert!(FakeIpPool::new("10.0.0.0/32", &[], "blacklist").is_err());
-        // /29 (8 IPs) is the minimum — 3 usable (.4-.6; .7 is broadcast)
-        assert!(FakeIpPool::new("10.0.0.0/29", &[], "blacklist").is_ok());
-    }
-
-    #[test]
-    fn oversized_prefix_rejected() {
-        // /33 must be rejected by parse_cidr, not underflow 32 - prefix_len
-        assert!(FakeIpPool::new("10.0.0.0/33", &[], "blacklist").is_err());
-        assert!(FakeIpPool::new("10.0.0.0/128", &[], "blacklist").is_err());
-    }
-
-    #[test]
-    fn zero_prefix_rejected() {
-        // /0 makes the pool-size computation degenerate — must error, not wrap
-        assert!(FakeIpPool::new("0.0.0.0/0", &[], "blacklist").is_err());
+    fn unusable_ranges_are_refused() {
+        for (range, reason) in [
+            // mihomo compat: pool.go New — the first address, base+4, has to
+            // come before the last one.
+            ("10.0.0.0/30", "fake-ip range 10.0.0.0/30 is too small"),
+            ("0.0.0.0/0", "invalid fake-ip range: 0.0.0.0/0"),
+            ("10.0.0.0/33", "invalid CIDR: 10.0.0.0/33"),
+        ] {
+            let error = FakeIpPool::new(range, &[], "blacklist").err().expect(range);
+            assert_eq!(error.to_string(), reason);
+        }
     }
 
     /// mihomo compat: pool.go New, enhancer.go IsFakeIP.
@@ -452,127 +402,14 @@ mod tests {
         assert!(FakeIpPool::new("fd00::/126", &[], "blacklist").is_err());
     }
 
-    #[test]
-    fn contains_in_range() {
-        let pool = make_pool();
-        let in_range = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 100));
-        let out_of_range = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
-        assert!(pool.contains(&in_range));
-        assert!(!pool.contains(&out_of_range));
-    }
-
-    #[test]
-    fn contains_ipv6_always_false() {
-        let pool = make_pool();
-        let ipv6 = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
-        assert!(!pool.contains(&ipv6));
-    }
-
-    #[test]
-    fn blacklist_filter() {
-        let filter = vec!["*.local".to_string(), "localhost".to_string()];
-        let pool = FakeIpPool::new("198.18.0.0/24", &filter, "blacklist").unwrap();
-        assert!(should_bypass(&pool, "foo.local"));
-        assert!(should_bypass(&pool, "localhost"));
-        assert!(!should_bypass(&pool, "example.com"));
-    }
-
-    #[test]
-    fn whitelist_filter() {
-        let filter = vec!["*.example.com".to_string()];
-        let pool = FakeIpPool::new("198.18.0.0/24", &filter, "whitelist").unwrap();
-        // Matches filter -> should NOT bypass (whitelist mode: only matched get fake IP)
-        assert!(!should_bypass(&pool, "foo.example.com"));
-        // Does not match filter -> should bypass
-        assert!(should_bypass(&pool, "other.com"));
-    }
-
-    #[test]
-    fn clear_resets_pool() {
-        let pool = make_pool();
-        let ip_a = pool.allocate("a.com");
-        pool.allocate("b.com");
-        pool.clear();
-        assert_eq!(pool.lookup_domain(&ip_a), None);
-    }
-
-    #[test]
-    fn wildcard_filter_matches_subdomain() {
-        let filter = vec!["*.example.com".to_string()];
-        let pool = FakeIpPool::new("198.18.0.0/24", &filter, "blacklist").unwrap();
-        assert!(should_bypass(&pool, "foo.example.com"));
-        assert!(should_bypass(&pool, "bar.example.com"));
-        // mihomo compat: `*` is exactly one label (trie/domain_test.go
-        // TestTrie_Wildcard: `*.example.com` does not find foo.sub.example.com).
-        assert!(!should_bypass(&pool, "deep.sub.example.com"));
-    }
-
-    #[test]
-    fn wildcard_filter_does_not_match_apex() {
-        // mihomo compat: trie/domain_test.go TestTrie_Wildcard — with
-        // `*.example.com` inserted, Search("example.com") is nil.
-        let filter = vec!["*.example.com".to_string()];
-        let pool = FakeIpPool::new("198.18.0.0/24", &filter, "blacklist").unwrap();
-        assert!(!should_bypass(&pool, "example.com"));
-    }
-
-    #[test]
-    fn wildcard_filter_does_not_match_partial() {
-        let filter = vec!["*.example.com".to_string()];
-        let pool = FakeIpPool::new("198.18.0.0/24", &filter, "blacklist").unwrap();
-        // "notexample.com" should NOT match *.example.com
-        assert!(!should_bypass(&pool, "notexample.com"));
-        assert!(!should_bypass(&pool, "other.com"));
-    }
-
-    #[test]
-    fn wildcard_filter_star_lan() {
-        let filter = vec!["*.lan".to_string()];
-        let pool = FakeIpPool::new("198.18.0.0/24", &filter, "blacklist").unwrap();
-        assert!(should_bypass(&pool, "router.lan"));
-        assert!(should_bypass(&pool, "nas.lan"));
-        // mihomo compat: trie/domain_test.go TestTrie_Boundary — `*.dev`
-        // does not find "dev".
-        assert!(!should_bypass(&pool, "lan"));
-        assert!(!should_bypass(&pool, "lanmore.com"));
-    }
-
-    #[test]
-    fn wildcard_filter_star_local() {
-        let filter = vec!["*.local".to_string()];
-        let pool = FakeIpPool::new("198.18.0.0/24", &filter, "blacklist").unwrap();
-        assert!(should_bypass(&pool, "myhost.local"));
-        assert!(!should_bypass(&pool, "local")); // TestTrie_Boundary, as above
-        assert!(!should_bypass(&pool, "localhost")); // not a suffix match for .local
-    }
-
-    #[test]
-    fn exact_filter_match() {
-        let filter = vec!["dns.msftncsi.com".to_string()];
-        let pool = FakeIpPool::new("198.18.0.0/24", &filter, "blacklist").unwrap();
-        assert!(should_bypass(&pool, "dns.msftncsi.com"));
-        assert!(!should_bypass(&pool, "sub.dns.msftncsi.com"));
-        assert!(!should_bypass(&pool, "other.com"));
-    }
-
-    #[test]
-    fn plus_prefix_filter() {
-        let filter = vec!["+.google.com".to_string()];
-        let pool = FakeIpPool::new("198.18.0.0/24", &filter, "blacklist").unwrap();
-        assert!(should_bypass(&pool, "www.google.com"));
-        assert!(should_bypass(&pool, "mail.google.com"));
-        // mihomo compat: `+.` covers the domain itself as well
-        // (trie/domain_set_test.go TestDomainSet: `+.cn` has "cn").
-        assert!(should_bypass(&pool, "google.com"));
-    }
-
     /// mihomo compat: config.go parseDomain — an invalid fake-ip-filter
-    /// pattern fails the config load, naming the entry.
+    /// pattern fails the config load, naming the entry. Entries that name lists
+    /// are no patterns, or the `+` in one would be the first mistake.
     #[test]
     fn invalid_filter_pattern_fails_pool_construction() {
         let filter = vec![
             "*.lan".to_string(),
-            "geosite:cn".to_string(),
+            "rule-set:cn+private".to_string(),
             "time.*.com.".to_string(),
         ];
         let err = FakeIpPool::new("198.18.0.0/24", &filter, "blacklist")
@@ -585,80 +422,25 @@ mod tests {
         );
     }
 
-    /// mihomo compat: config.go parseDomain — entries that name lists are no
-    /// domain patterns.
+    /// mihomo compat: pool.go CloneFrom, restoreState.
     #[test]
-    fn lists_are_left_to_the_resolver() {
-        // A `+` in a rule-set name is no pattern error: the entry never
-        // reaches the domain set.
-        let filter = vec!["rule-set:cn+private".to_string(), "+.lan".to_string()];
-        let pool = FakeIpPool::new("198.18.0.0/24", &filter, "blacklist").unwrap();
-        assert!(should_bypass(&pool, "router.lan"));
-        assert!(!should_bypass(&pool, "rule-set:cn+private"));
-    }
-
-    #[test]
-    fn whitelist_only_matching_domains_get_fakeip() {
-        let filter = vec!["*.example.com".to_string(), "specific.org".to_string()];
-        let pool = FakeIpPool::new("198.18.0.0/24", &filter, "whitelist").unwrap();
-
-        // Matches filter -> should NOT bypass (gets fake IP in whitelist mode)
-        assert!(!should_bypass(&pool, "foo.example.com"));
-        assert!(!should_bypass(&pool, "specific.org"));
-
-        // Does NOT match filter -> should bypass (no fake IP)
-        assert!(should_bypass(&pool, "google.com"));
-        assert!(should_bypass(&pool, "random.org"));
-        assert!(should_bypass(&pool, "other.specific.org"));
-    }
-
-    #[test]
-    fn whitelist_empty_filter_bypasses_everything() {
-        let pool = FakeIpPool::new("198.18.0.0/24", &[], "whitelist").unwrap();
-        // With empty whitelist, nothing matches -> everything is bypassed
-        assert!(should_bypass(&pool, "any.domain.com"));
-        assert!(should_bypass(&pool, "example.com"));
-    }
-
-    #[test]
-    fn blacklist_empty_filter_bypasses_nothing() {
-        let pool = FakeIpPool::new("198.18.0.0/24", &[], "blacklist").unwrap();
-        // With empty blacklist, nothing matches -> nothing is bypassed
-        assert!(!should_bypass(&pool, "any.domain.com"));
-        assert!(!should_bypass(&pool, "example.com"));
-    }
-
-    #[test]
-    fn multiple_filters_blacklist() {
-        let filter = vec![
-            "*.lan".to_string(),
-            "*.local".to_string(),
-            "localhost".to_string(),
-            "dns.msftncsi.com".to_string(),
-        ];
-        let pool = FakeIpPool::new("198.18.0.0/24", &filter, "blacklist").unwrap();
-        assert!(should_bypass(&pool, "router.lan"));
-        assert!(should_bypass(&pool, "mypc.local"));
-        assert!(should_bypass(&pool, "localhost"));
-        assert!(should_bypass(&pool, "dns.msftncsi.com"));
-        assert!(!should_bypass(&pool, "google.com"));
-        assert!(!should_bypass(&pool, "example.com"));
-    }
-
-    #[test]
-    fn clone_from_preserves_mappings_across_reload() {
+    fn a_reload_and_a_restart_go_on_with_the_mappings() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("fakeip.json");
         let old = make_pool();
-        let ip_a = old.allocate("a.com");
-        let ip_b = old.allocate("b.com");
+        let ip = old.allocate("a.com");
+        old.save(&path).unwrap();
 
-        let new = make_pool();
-        new.clone_from(&old);
-
-        // Existing domains keep their fake IPs
-        assert_eq!(new.allocate("a.com"), ip_a);
-        assert_eq!(new.allocate("b.com"), ip_b);
-        assert_eq!(new.lookup_domain(&ip_a), Some("a.com".to_string()));
-        assert_eq!(new.lookup_domain(&ip_b), Some("b.com".to_string()));
+        let reloaded = make_pool();
+        reloaded.allocate("x.com"); // Has the address of a.com, and is forgotten.
+        reloaded.clone_from(&old);
+        let restarted = make_pool();
+        restarted.load(&path).unwrap();
+        for (start, pool) in [("reload", reloaded), ("restart", restarted)] {
+            assert_eq!(pool.allocate("a.com"), ip, "{start}");
+            assert_eq!(pool.lookup_domain(&ip).as_deref(), Some("a.com"), "{start}");
+            assert_ne!(pool.allocate("x.com"), ip, "{start}");
+        }
     }
 
     /// Regression: after a reload with another range, known names kept their
@@ -673,55 +455,28 @@ mod tests {
         assert!(new.is_fake_ip(&new.allocate("a.com")));
     }
 
+    /// The file may be that of another version or range, or damaged.
     #[test]
-    fn clone_from_carries_offset_so_new_domains_do_not_collide() {
-        let old = make_pool();
-        let ip_a = old.allocate("a.com");
-        let ip_b = old.allocate("b.com");
-
-        let new = make_pool();
-        new.clone_from(&old);
-
-        // A new domain must NOT steal a.com's or b.com's slot
-        let ip_c = new.allocate("c.com");
-        assert_ne!(ip_c, ip_a);
-        assert_ne!(ip_c, ip_b);
-        assert_eq!(new.lookup_domain(&ip_a), Some("a.com".to_string()));
-    }
-
-    #[test]
-    fn clone_from_overwrites_target_state() {
-        let old = make_pool();
-        let ip_a = old.allocate("a.com");
-
-        let new = make_pool();
-        let ip_x = new.allocate("x.com"); // same slot as a.com in old
-        new.clone_from(&old);
-
-        // CloneTo semantics: target replaced wholesale
-        assert_eq!(new.lookup_domain(&ip_x), Some("a.com".to_string()));
-        assert_eq!(new.allocate("a.com"), ip_a);
-        assert!(new.domain_to_ip.get("x.com").is_none());
-    }
-
-    #[test]
-    fn save_and_load_round_trip() {
+    fn a_file_is_used_as_far_as_it_makes_sense() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("fakeip.json");
         let pool = make_pool();
-        let ip1 = pool.allocate("a.com");
-        let ip2 = pool.allocate("b.com");
+        pool.load(&path).unwrap(); // There is none yet.
 
-        let tmp = std::env::temp_dir().join("fakeip_test.json");
-        pool.save(&tmp).unwrap();
+        let ip = |last| IpAddr::from([198, 18, 0, last]);
+        let file = serde_json::json!({
+            "offset": 2,
+            "mappings": {"a.com": "198.18.0.5", "b.com": "10.0.0.4", "c.com": "x", "d.com": 4},
+        });
+        std::fs::write(&path, file.to_string()).unwrap();
+        pool.load(&path).unwrap();
+        for (domain, last) in [("a.com", 5), ("b.com", 6), ("c.com", 7), ("d.com", 8)] {
+            assert_eq!(pool.allocate(domain), ip(last), "{domain}");
+        }
+        assert_eq!(pool.lookup_domain(&ip(5)).as_deref(), Some("a.com"));
 
-        // Create a new pool and load from the saved file
-        let pool2 = make_pool();
-        pool2.load(&tmp).unwrap();
-
-        assert_eq!(pool2.lookup_domain(&ip1), Some("a.com".to_string()));
-        assert_eq!(pool2.lookup_domain(&ip2), Some("b.com".to_string()));
-
-        // Clean up
-        std::fs::remove_file(&tmp).ok();
+        std::fs::write(&path, "{").unwrap();
+        assert!(pool.load(&path).is_err());
     }
 
     /// Regression: the file was written anew every minute, whether there was
@@ -750,12 +505,5 @@ mod tests {
         assert!(is_written(&next));
         next.clear();
         assert!(is_written(&next));
-    }
-
-    #[test]
-    fn load_nonexistent_file_is_ok() {
-        let pool = make_pool();
-        let result = pool.load(Path::new("/tmp/nonexistent_fakeip_test_12345.json"));
-        assert!(result.is_ok());
     }
 }

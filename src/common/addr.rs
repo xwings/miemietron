@@ -292,55 +292,57 @@ fn socks5_encoded_len(addr: &Address) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
+    /// mihomo compat: adapter/outbound/util.go serializesSocksAddr. VMess and
+    /// VLESS (transport/vless/conn.go) want the port first, and have other
+    /// numbers for a domain and an IPv6 address.
     #[test]
-    fn decode_socks5_ipv4() {
-        // addr_type=1, ip=1.2.3.4, port=443
-        let data = [0x01, 1, 2, 3, 4, 0x01, 0xBB];
-        let (addr, len) = decode_socks5(&data).unwrap();
-        assert_eq!(len, 7);
-        match addr {
-            Address::Ip(sa) => {
-                assert_eq!(
-                    sa.ip(),
-                    std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 2, 3, 4))
-                );
-                assert_eq!(sa.port(), 443);
+    fn socks5_and_vmess_frame_an_address_in_their_own_way() {
+        let ip = |text: &str| Address::ip(text.parse().unwrap());
+        for (address, socks5, vmess) in [
+            (
+                ip("1.2.3.4:443"),
+                &b"\x01\x01\x02\x03\x04\x01\xbb"[..],
+                &b"\x01\xbb\x01\x01\x02\x03\x04"[..],
+            ),
+            (
+                ip("[2001:db8::1]:80"),
+                b"\x04\x20\x01\x0d\xb8\0\0\0\0\0\0\0\0\0\0\0\x01\0\x50",
+                b"\0\x50\x03\x20\x01\x0d\xb8\0\0\0\0\0\0\0\0\0\0\0\x01",
+            ),
+            (
+                Address::domain("a.example", 8443),
+                b"\x03\x09a.example\x20\xfb",
+                b"\x20\xfb\x02\x09a.example",
+            ),
+        ] {
+            assert_eq!(encode_socks5(&address), socks5, "{address}");
+            assert_eq!(encode_vmess(&address), vmess, "{address}");
+            let decoded = decode_socks5(socks5).unwrap();
+            assert_eq!(decoded, (address.clone(), socks5.len()));
+            assert_eq!(decode_vmess(vmess).as_ref(), Some(&address));
+            for len in 0..socks5.len() {
+                assert!(decode_socks5(&socks5[..len]).is_err(), "{address}: {len}");
+                assert_eq!(decode_vmess(&vmess[..len]), None, "{address}: {len}");
             }
-            _ => panic!("expected IP address"),
         }
-    }
 
-    #[test]
-    fn decode_socks5_domain() {
-        // addr_type=3, len=11, "example.com", port=8080
-        let mut data = vec![0x03, 11];
-        data.extend_from_slice(b"example.com");
-        data.extend_from_slice(&8080u16.to_be_bytes());
-        let (addr, len) = decode_socks5(&data).unwrap();
-        assert_eq!(len, 15);
-        match addr {
-            Address::Domain(d, p) => {
-                assert_eq!(d, "example.com");
-                assert_eq!(p, 8080);
-            }
-            _ => panic!("expected domain address"),
-        }
-    }
+        // An IPv4-mapped address is an IPv4 one.
+        let mapped = b"\x04\0\0\0\0\0\0\0\0\0\0\xff\xff\x01\x02\x03\x04\x01\xbb";
+        assert_eq!(decode_socks5(mapped).unwrap().0, ip("1.2.3.4:443"));
+        let mapped = b"\x01\xbb\x03\0\0\0\0\0\0\0\0\0\0\xff\xff\x01\x02\x03\x04";
+        assert_eq!(decode_vmess(mapped), Some(ip("1.2.3.4:443")));
 
-    #[test]
-    fn decode_socks5_ipv6() {
-        let mut data = vec![0x04];
-        data.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]); // ::1
-        data.extend_from_slice(&80u16.to_be_bytes());
-        let (addr, len) = decode_socks5(&data).unwrap();
-        assert_eq!(len, 19);
-        match addr {
-            Address::Ip(sa) => {
-                assert_eq!(sa.port(), 80);
-            }
-            _ => panic!("expected IP address"),
+        // A type of the other framing, and a name that is not UTF-8.
+        for (socks5, vmess) in [
+            (
+                &b"\x02\x01a\x01\xbb"[..],
+                &b"\x01\xbb\x04\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01"[..],
+            ),
+            (b"\x03\x01\xff\x01\xbb", b"\x01\xbb\x02\x01\xff"),
+        ] {
+            assert!(decode_socks5(socks5).is_err(), "{socks5:x?}");
+            assert_eq!(decode_vmess(vmess), None, "{vmess:x?}");
         }
     }
 
@@ -358,19 +360,6 @@ mod tests {
     }
 
     #[test]
-    fn create_domain_variant() {
-        let addr = Address::domain("example.com", 443);
-        assert!(matches!(addr, Address::Domain(ref h, 443) if h == "example.com"));
-    }
-
-    #[test]
-    fn create_ip_variant() {
-        let sock = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 8080));
-        let addr = Address::ip(sock);
-        assert!(matches!(addr, Address::Ip(s) if s.port() == 8080));
-    }
-
-    #[test]
     fn of_host_tells_literals_from_names() {
         for (host, expected) in [
             ("example.com", Address::domain("example.com", 53)),
@@ -385,197 +374,9 @@ mod tests {
                 Address::ip("[2001:db8::1]:53".parse().unwrap()),
             ),
         ] {
-            assert_eq!(Address::of_host(host, 53), expected);
-        }
-    }
-
-    #[test]
-    fn port_domain() {
-        let addr = Address::domain("example.com", 9090);
-        assert_eq!(addr.port(), 9090);
-    }
-
-    #[test]
-    fn port_ip() {
-        let sock = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 3000));
-        let addr = Address::ip(sock);
-        assert_eq!(addr.port(), 3000);
-    }
-
-    #[test]
-    fn host_domain() {
-        let addr = Address::domain("foo.bar", 80);
-        assert_eq!(addr.host(), "foo.bar");
-    }
-
-    #[test]
-    fn host_ip() {
-        let sock = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 80));
-        let addr = Address::ip(sock);
-        assert_eq!(addr.host(), "10.0.0.1");
-    }
-
-    #[test]
-    fn ip_addr_returns_some_for_ip() {
-        let sock = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 1), 443));
-        let addr = Address::ip(sock);
-        assert_eq!(
-            addr.ip_addr(),
-            Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)))
-        );
-    }
-
-    #[test]
-    fn ip_addr_returns_none_for_domain() {
-        let addr = Address::domain("example.com", 443);
-        assert_eq!(addr.ip_addr(), None);
-    }
-
-    #[test]
-    fn is_domain_true() {
-        let addr = Address::domain("example.com", 80);
-        assert!(addr.is_domain());
-    }
-
-    #[test]
-    fn is_domain_false() {
-        let sock = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 80));
-        let addr = Address::ip(sock);
-        assert!(!addr.is_domain());
-    }
-
-    #[test]
-    fn display_domain() {
-        let addr = Address::domain("example.com", 443);
-        assert_eq!(format!("{addr}"), "example.com:443");
-    }
-
-    #[test]
-    fn display_ipv4() {
-        let sock = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 4), 80));
-        let addr = Address::ip(sock);
-        assert_eq!(format!("{addr}"), "1.2.3.4:80");
-    }
-
-    #[test]
-    fn display_ipv6() {
-        let sock = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 443, 0, 0));
-        let addr = Address::ip(sock);
-        assert_eq!(format!("{addr}"), "[::1]:443");
-    }
-
-    #[test]
-    fn from_socket_addr() {
-        let sock = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 8080));
-        let addr: Address = sock.into();
-        assert_eq!(addr, Address::Ip(sock));
-    }
-
-    // --- SOCKS5 framing (adapter/outbound/util.go serializesSocksAddr) ---
-
-    #[test]
-    fn encode_socks5_ipv4() {
-        let addr = Address::Ip(SocketAddr::V4(SocketAddrV4::new(
-            Ipv4Addr::new(10, 0, 0, 1),
-            443,
-        )));
-        assert_eq!(encode_socks5(&addr), vec![0x01, 10, 0, 0, 1, 0x01, 0xbb]);
-    }
-
-    #[test]
-    fn encode_socks5_ipv6() {
-        let addr = Address::Ip(SocketAddr::V6(SocketAddrV6::new(
-            Ipv6Addr::LOCALHOST,
-            80,
-            0,
-            0,
-        )));
-        let encoded = encode_socks5(&addr);
-        // socks5.AtypIPv6 == 4, NOT 3 (that is VMess's IPv6 tag).
-        assert_eq!(encoded[0], 0x04);
-        assert_eq!(&encoded[1..17], &Ipv6Addr::LOCALHOST.octets());
-        assert_eq!(&encoded[17..19], &80u16.to_be_bytes());
-        assert_eq!(encoded.len(), 19);
-    }
-
-    #[test]
-    fn encode_socks5_domain() {
-        let addr = Address::Domain("test.com".to_string(), 8443);
-        let encoded = encode_socks5(&addr);
-        // socks5.AtypDomainName == 3, NOT 2 (that is VMess's domain tag).
-        assert_eq!(encoded[0], 0x03);
-        assert_eq!(encoded[1], 8);
-        assert_eq!(&encoded[2..10], b"test.com");
-        assert_eq!(&encoded[10..12], &8443u16.to_be_bytes());
-        assert_eq!(encoded.len(), 12);
-    }
-
-    #[test]
-    fn encode_socks5_into_appends() {
-        let mut buf = vec![0xff];
-        encode_socks5_into(&Address::Domain("a.b".to_string(), 1), &mut buf);
-        assert_eq!(buf, vec![0xff, 0x03, 3, b'a', b'.', b'b', 0x00, 0x01]);
-    }
-
-    // --- VMess/VLESS framing (transport/vless/conn.go) ---
-
-    #[test]
-    fn encode_vmess_ipv4() {
-        let addr = Address::Ip(SocketAddr::V4(SocketAddrV4::new(
-            Ipv4Addr::new(1, 2, 3, 4),
-            443,
-        )));
-        // port first, then atyp.
-        assert_eq!(encode_vmess(&addr), vec![0x01, 0xbb, 0x01, 1, 2, 3, 4]);
-    }
-
-    #[test]
-    fn encode_vmess_ipv6() {
-        let addr = Address::Ip(SocketAddr::V6(SocketAddrV6::new(
-            Ipv6Addr::LOCALHOST,
-            80,
-            0,
-            0,
-        )));
-        let encoded = encode_vmess(&addr);
-        assert_eq!(&encoded[0..2], &80u16.to_be_bytes());
-        assert_eq!(encoded[2], 0x03); // VMess IPv6 tag is 3.
-        assert_eq!(&encoded[3..19], &Ipv6Addr::LOCALHOST.octets());
-    }
-
-    #[test]
-    fn encode_vmess_domain() {
-        let addr = Address::Domain("example.com".to_string(), 443);
-        let encoded = encode_vmess(&addr);
-        assert_eq!(&encoded[0..2], &443u16.to_be_bytes());
-        assert_eq!(encoded[2], 0x02); // VMess domain tag is 2.
-        assert_eq!(encoded[3], 11);
-        assert_eq!(&encoded[4..15], b"example.com");
-        assert_eq!(encoded.len(), 15);
-    }
-
-    #[test]
-    fn socks5_and_vmess_framings_differ() {
-        let addr = Address::Domain("example.com".to_string(), 443);
-        assert_ne!(encode_socks5(&addr), encode_vmess(&addr));
-    }
-
-    #[test]
-    fn encoded_len_matches_capacity() {
-        for addr in [
-            Address::Domain("a-longer-domain.example".to_string(), 443),
-            Address::Ip(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1))),
-            Address::Ip(SocketAddr::V6(SocketAddrV6::new(
-                Ipv6Addr::LOCALHOST,
-                1,
-                0,
-                0,
-            ))),
-        ] {
-            let s = encode_socks5(&addr);
-            let v = encode_vmess(&addr);
-            assert_eq!(s.len(), s.capacity(), "socks5 capacity for {addr}");
-            assert_eq!(v.len(), v.capacity(), "vmess capacity for {addr}");
+            let address = Address::of_host(host, 53);
+            assert_eq!(address, expected, "{host}");
+            assert_eq!(address.ip_addr().is_none(), address.is_domain(), "{host}");
         }
     }
 }

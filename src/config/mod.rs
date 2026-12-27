@@ -7,7 +7,7 @@ pub mod yaml;
 use anyhow::Result;
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{de, Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 pub use self::dns::DnsConfig;
@@ -87,6 +87,21 @@ where
         .unwrap_or(0))
 }
 
+/// The users in `authentication`.
+///
+/// mihomo compat: config.go parseAuthentication and auth.go NewAuthenticator.
+/// What has no colon is no user, and the last of a name is the one that counts.
+fn deserialize_users<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let entries = Vec::<String>::deserialize(deserializer)?;
+    let users = entries.iter().filter_map(|entry| entry.split_once(':'));
+    let users: BTreeMap<_, _> = users.collect();
+    let user = |(name, password)| format!("{name}:{password}");
+    Ok(users.into_iter().map(user).collect())
+}
+
 /// Top-level configuration, compatible with mihomo config.yaml format.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -112,7 +127,7 @@ pub struct MiemieConfig {
 
     /// List of "username:password" pairs for inbound proxy authentication.
     /// When non-empty, SOCKS5 and HTTP proxy inbound connections must authenticate.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_users")]
     pub authentication: Vec<String>,
     /// Clients that need not authenticate.
     #[serde(default)]
@@ -553,208 +568,113 @@ pub fn string_list(value: &serde_yaml::Value) -> Result<Vec<String>> {
 }
 
 #[cfg(test)]
+mod test_support {
+    use serde::Serialize;
+    use serde_yaml::Mapping;
+
+    /// Each of `blocks` has the options in `yaml`, with the values they have
+    /// there.
+    pub(super) fn assert_options<T: Serialize>(blocks: &[T], yaml: &str) {
+        let expected: Mapping = serde_yaml::from_str(yaml).unwrap();
+        for (i, block) in blocks.iter().enumerate() {
+            let options = serde_yaml::to_value(block).unwrap();
+            for (name, value) in &expected {
+                assert_eq!(options.get(name), Some(value), "block {i}: {name:?}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_support::assert_options;
     use super::*;
 
-    const FULL_CONFIG: &str = r#"
-mode: rule
-mixed-port: 7890
-allow-lan: true
-bind-address: "*"
-log-level: debug
-ipv6: false
-external-controller: 127.0.0.1:9090
-secret: test-secret
-
-dns:
-  enable: true
-  listen: 0.0.0.0:1053
-  enhanced-mode: fake-ip
-  fake-ip-range: 198.18.0.0/15
-  nameserver:
-    - 114.114.114.114
-    - 8.8.8.8
-  fallback:
-    - tls://1.1.1.1:853
-
-tun:
-  enable: true
-  device: utun0
-  stack: gvisor
-  auto-route: true
-  auto-detect-interface: true
-
-proxies:
-  - name: my-ss
-    type: ss
-    server: 1.2.3.4
-    port: 8388
-    cipher: aes-256-gcm
-    password: secret123
-
-  - name: my-vless
-    type: vless
-    server: 5.6.7.8
-    port: 443
-    uuid: 12345678-1234-1234-1234-123456789012
-    tls: true
-
-proxy-groups:
-  - name: Proxy
-    type: select
-    proxies:
-      - my-ss
-      - my-vless
-      - DIRECT
-
-  - name: Auto
-    type: url-test
-    proxies:
-      - my-ss
-      - my-vless
-    url: http://www.gstatic.com/generate_204
-    interval: 300
-
-rules:
-  - DOMAIN-SUFFIX,google.com,Proxy
-  - DOMAIN-KEYWORD,facebook,Proxy
-  - IP-CIDR,192.168.0.0/16,DIRECT
-  - MATCH,Proxy
-"#;
-
+    /// mihomo compat: config/config.go DefaultRawConfig. These are the options
+    /// that have an effect.
     #[test]
-    fn parse_full_config() {
-        let config: MiemieConfig = serde_yaml::from_str(FULL_CONFIG).unwrap();
-        assert_eq!(config.mode, "rule");
-        assert_eq!(config.mixed_port, 7890);
-        assert!(config.allow_lan);
-        assert_eq!(config.log_level, "debug");
-        assert_eq!(config.secret, Some("test-secret".to_string()));
-        assert_eq!(
-            config.external_controller,
-            Some("127.0.0.1:9090".to_string())
+    fn what_is_left_out_has_its_default() {
+        assert_options(
+            &[MiemieConfig::parse_str("{}").unwrap()],
+            "
+mode: rule
+port: 0
+socks-port: 0
+mixed-port: 0
+redir-port: 0
+tproxy-port: 0
+allow-lan: false
+bind-address: '*'
+authentication: []
+skip-auth-prefixes: []
+lan-allowed-ips: [0.0.0.0/0, '::/0']
+lan-disallowed-ips: []
+external-controller: ~
+external-controller-unix: ~
+external-controller-cors: ~
+secret: ~
+external-ui: ~
+external-ui-url: ~
+external-ui-name: ~
+log-level: info
+ipv6: true
+interface-name: ~
+routing-mark: ~
+tcp-concurrent: false
+unified-delay: false
+keep-alive-idle: 0
+keep-alive-interval: 0
+disable-keep-alive: false
+global-ua: ~
+find-process-mode: strict
+sniffer: ~
+profile: ~
+geox-url: ~
+geodata-mode: false
+geo-auto-update: false
+geo-update-interval: 24
+",
+        );
+        assert_options(
+            &[SnifferConfig::default(), yaml::parse("{}").unwrap()],
+            "{enable: false, override-destination: true, force-dns-mapping: true, parse-pure-ip: true}",
+        );
+        assert_options(
+            &[ProfileConfig::default(), yaml::parse("{}").unwrap()],
+            "{store-selected: true, store-fake-ip: false}",
         );
     }
 
+    /// mihomo compat: yaml.v3 takes no notice of options it does not know.
     #[test]
-    fn parse_proxies() {
-        let config: MiemieConfig = serde_yaml::from_str(FULL_CONFIG).unwrap();
-        assert_eq!(config.proxies.len(), 2);
-
-        let ss = &config.proxies[0];
-        assert_eq!(ss.name, "my-ss");
-        assert_eq!(ss.proxy_type, "ss");
-        assert_eq!(ss.server, Some("1.2.3.4".to_string()));
-        assert_eq!(ss.port, Some(8388));
-        assert_eq!(ss.cipher, Some("aes-256-gcm".to_string()));
-
-        let vless = &config.proxies[1];
-        assert_eq!(vless.name, "my-vless");
-        assert_eq!(vless.proxy_type, "vless");
-        assert_eq!(
-            vless.uuid,
-            Some("12345678-1234-1234-1234-123456789012".to_string())
-        );
-        assert_eq!(vless.tls, Some(true));
+    fn unknown_options_do_not_stop_the_start() {
+        for yaml in [
+            "future: {nested: true}",
+            "dns: {future: 1}",
+            "tun: {future: 1}",
+            "sniffer: {future: 1}",
+            "proxies: [{name: a, type: ss, future: 1}]",
+            "proxy-groups: [{name: a, type: select, future: 1}]",
+        ] {
+            assert!(MiemieConfig::parse_str(yaml).is_ok(), "{yaml}");
+        }
     }
 
+    /// mihomo compat: Go's yaml.v3 refuses a number that does not fit its field
+    /// where others would wrap it.
     #[test]
-    fn parse_proxy_groups() {
-        let config: MiemieConfig = serde_yaml::from_str(FULL_CONFIG).unwrap();
-        assert_eq!(config.proxy_groups.len(), 2);
-
-        let select = &config.proxy_groups[0];
-        assert_eq!(select.name, "Proxy");
-        assert_eq!(select.group_type, "select");
-        assert_eq!(select.proxies, vec!["my-ss", "my-vless", "DIRECT"]);
-
-        let auto = &config.proxy_groups[1];
-        assert_eq!(auto.name, "Auto");
-        assert_eq!(auto.group_type, "url-test");
-        assert_eq!(auto.interval, Some(300));
-    }
-
-    #[test]
-    fn parse_rules() {
-        let config: MiemieConfig = serde_yaml::from_str(FULL_CONFIG).unwrap();
-        assert_eq!(config.rules.len(), 4);
-        assert_eq!(config.rules[0], "DOMAIN-SUFFIX,google.com,Proxy");
-        assert_eq!(config.rules[3], "MATCH,Proxy");
-    }
-
-    #[test]
-    fn parse_dns_config() {
-        let config: MiemieConfig = serde_yaml::from_str(FULL_CONFIG).unwrap();
-        assert!(config.dns.enable);
-        assert_eq!(config.dns.listen, "0.0.0.0:1053");
-        assert_eq!(config.dns.enhanced_mode, "fake-ip");
-        assert_eq!(config.dns.fake_ip_range, "198.18.0.0/15");
-        assert_eq!(config.dns.nameserver.len(), 2);
-        assert_eq!(config.dns.fallback.len(), 1);
-    }
-
-    #[test]
-    fn parse_tun_config() {
-        let config: MiemieConfig = serde_yaml::from_str(FULL_CONFIG).unwrap();
-        assert!(config.tun.enable);
-        assert_eq!(config.tun.device, "utun0");
-        assert_eq!(config.tun.stack, "gvisor");
-        assert!(config.tun.auto_route);
-        assert!(config.tun.auto_detect_interface);
-    }
-
-    #[test]
-    fn unknown_fields_silently_ignored() {
-        let yaml = r#"
-mode: rule
-mixed-port: 7890
-unknown-future-field: some-value
-another-unknown:
-  nested: true
-"#;
-        let config: MiemieConfig = serde_yaml::from_str(yaml).unwrap();
-        assert_eq!(config.mode, "rule");
-        assert_eq!(config.mixed_port, 7890);
-        // Unknown fields captured in extra
-        assert!(config.extra.contains_key("unknown-future-field"));
-    }
-
-    #[test]
-    fn missing_optional_fields_get_defaults() {
-        let yaml = "{}";
-        let config: MiemieConfig = serde_yaml::from_str(yaml).unwrap();
-        assert_eq!(config.mode, "rule");
-        assert_eq!(config.bind_address, "*");
-        assert_eq!(config.log_level, "info");
-        // mihomo compat: config.go DefaultRawConfig has no keepalive settings
-        // (Go's defaults apply) and `IPv6: true`.
-        assert_eq!(config.keep_alive_idle, 0);
-        assert_eq!(config.keep_alive_interval, 0);
-        assert!(config.ipv6);
-        assert!(!config.allow_lan);
-        assert_eq!(config.port, 0);
-        assert!(config.proxies.is_empty());
-        assert!(config.rules.is_empty());
-
-        let sniffer: SnifferConfig = serde_yaml::from_str("{}").unwrap();
-        assert!(sniffer.override_destination);
-        assert!(sniffer.force_dns_mapping);
-        assert!(sniffer.parse_pure_ip);
-        assert!(!sniffer.enable);
-    }
-
-    #[test]
-    fn out_of_range_port_rejected() {
-        // mihomo compat: Go's yaml.v3 errors when decoding an out-of-range or
-        // negative number into uint16 — no silent wrapping.
-        assert!(serde_yaml::from_str::<MiemieConfig>("mixed-port: 99999").is_err());
-        assert!(serde_yaml::from_str::<MiemieConfig>("mixed-port: -1").is_err());
-        assert!(serde_yaml::from_str::<MiemieConfig>("mixed-port: \"99999\"").is_err());
-        // String-encoded and null ports still work.
-        let config: MiemieConfig = serde_yaml::from_str("mixed-port: \"7890\"").unwrap();
-        assert_eq!(config.mixed_port, 7890);
-        let config: MiemieConfig = serde_yaml::from_str("mixed-port: ~").unwrap();
-        assert_eq!(config.mixed_port, 0);
+    fn numbers_out_of_range_are_refused() {
+        for yaml in [
+            "mixed-port: 65536",
+            "mixed-port: '65536'",
+            "mixed-port: -1",
+            "proxies: [{name: a, type: ss, server: a.example, port: 65536}]",
+            "proxy-groups: [{name: a, type: url-test, tolerance: 4294967296}]",
+        ] {
+            assert!(MiemieConfig::parse_str(yaml).is_err(), "{yaml}");
+        }
+        let config = MiemieConfig::parse_str("mixed-port: '65535'").unwrap();
+        assert_eq!(config.mixed_port, 65535);
     }
 
     #[test]
@@ -779,7 +699,7 @@ another-unknown:
     #[test]
     fn scalars_need_not_be_quoted() {
         let config = MiemieConfig::parse_str(
-            "secret: 123456\nallow-lan: yes\nproxies: [{name: 1, type: vless, server: a.example, port: '443', uuid: 7, udp: 1, reality-opts: {public-key: a, short-id: 12345678}, ws-opts: {headers: {Edge: 1}}}, {name: b, type: vmess, server: a.example, port: 443, alterId: '0', password: 5}]\nproxy-groups: [{name: 2024, type: url-test, proxies: [1, b], expected-status: 204, lazy: 0}]\nproxy-providers: {list: {type: http, url: 'http://a.example', size-limit: '100'}}\n",
+            "secret: 123456\nallow-lan: yes\nproxies: [{name: 1, type: vless, server: a.example, port: '443', uuid: 7, udp: 1, reality-opts: {public-key: a, short-id: 12345678}, ws-opts: {headers: {Edge: 1}}, xhttp-opts: {sc-max-each-post-bytes: 1000000, sc-min-posts-interval-ms: 30, max-receive-buffer-per-stream: 8388608}}, {name: b, type: vmess, server: a.example, port: 443, alterId: '0', password: 5}]\nproxy-groups: [{name: 2024, type: url-test, proxies: [1, b], expected-status: 204, lazy: 0}]\nproxy-providers: {list: {type: http, url: 'http://a.example', size-limit: '100'}}\n",
         )
         .unwrap();
         assert_eq!(config.secret.as_deref(), Some("123456"));
@@ -792,6 +712,13 @@ another-unknown:
         let reality = node.reality_opts.as_ref().unwrap();
         assert_eq!(reality.short_id.as_deref(), Some("12345678"));
         assert_eq!(node.ws_opts.as_ref().unwrap().headers["Edge"], "1");
+        let xhttp = node.xhttp_opts.as_ref().unwrap();
+        assert_eq!(xhttp.sc_max_each_post_bytes.as_deref(), Some("1000000"));
+        assert_eq!(xhttp.sc_min_posts_interval_ms.as_deref(), Some("30"));
+        assert_eq!(
+            xhttp.max_receive_buffer_per_stream.as_deref(),
+            Some("8388608")
+        );
         assert_eq!(config.proxies[1].alter_id, Some(0));
         let group = &config.proxy_groups[0];
         assert_eq!((group.name.as_str(), group.lazy), ("2024", Some(false)));
@@ -837,52 +764,17 @@ another-unknown:
         );
     }
 
+    /// OpenClash has its inbounds in the options at the top level. Whoever has
+    /// others is told that they are out of scope, not left to wait for them.
     #[test]
-    fn empty_listeners_block_is_accepted() {
-        // The struct field exists for forward-compat YAML parsing; an empty
-        // or absent `listeners:` block must not trip validation.
-        MiemieConfig::parse_str("listeners: []\n").expect("empty listeners must validate");
-        MiemieConfig::parse_str("{}\n").expect("absent listeners must validate");
-    }
-
-    #[test]
-    fn non_empty_listeners_block_rejected_as_out_of_scope() {
-        // Architecture rule: any non-empty `listeners:` block is rejected at
-        // load time. Even a "supported" type like mixed isn't honored here —
-        // OpenClash drives inbounds via the top-level port settings, which is
-        // the only in-scope listener-config surface. Accepting and ignoring
-        // the block would silently break operator expectations.
-        let yamls = [
-            // would-be-supported type
-            r#"
-listeners:
-  - name: my-mixed
-    type: mixed
-    listen: 0.0.0.0:7890
-"#,
-            // out-of-scope type
-            r#"
-listeners:
-  - name: hy2-in
-    type: hysteria2
-    listen: 0.0.0.0:443
-"#,
-            // unknown type
-            r#"
-listeners:
-  - name: bad
-    type: nonexistent-listener
-    listen: 0.0.0.0:8080
-"#,
-        ];
-        for yaml in yamls {
-            let err = MiemieConfig::parse_str(yaml).expect_err("non-empty listeners must error");
-            let msg = format!("{err}");
-            assert!(
-                msg.contains("listeners") && msg.contains("out of scope"),
-                "wrong error for `{yaml}`: {msg}"
-            );
-        }
+    fn listeners_are_refused() {
+        assert!(MiemieConfig::parse_str("listeners: []").is_ok());
+        let some = "listeners: [{name: a, type: mixed, listen: '0.0.0.0:7890'}]";
+        let error = MiemieConfig::parse_str(some).unwrap_err().to_string();
+        assert!(
+            error.contains("listeners") && error.contains("out of scope"),
+            "{error}"
+        );
     }
 
     #[test]

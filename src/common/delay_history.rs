@@ -104,111 +104,17 @@ impl Default for ProxyState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
 
-    fn make_entry(delay: u16) -> DelayHistory {
-        DelayHistory {
-            time: Utc::now(),
-            delay,
+    #[test]
+    fn the_last_ten_delays_are_kept() {
+        let history = DelayQueue::new();
+        assert!(history.last().is_none());
+        for delay in 0..12 {
+            let time = Utc::now();
+            history.put(DelayHistory { time, delay });
         }
-    }
-
-    #[test]
-    fn test_delay_queue_put_and_last() {
-        let q = DelayQueue::new();
-        assert!(q.last().is_none());
-        assert!(q.copy().is_empty());
-
-        q.put(make_entry(100));
-        assert_eq!(q.copy().len(), 1);
-        assert_eq!(q.last().unwrap().delay, 100);
-
-        q.put(make_entry(200));
-        assert_eq!(q.copy().len(), 2);
-        assert_eq!(q.last().unwrap().delay, 200);
-    }
-
-    #[test]
-    fn test_delay_queue_copy() {
-        let q = DelayQueue::new();
-        q.put(make_entry(10));
-        q.put(make_entry(20));
-        q.put(make_entry(30));
-
-        let copy = q.copy();
-        assert_eq!(copy.len(), 3);
-        assert_eq!(copy[0].delay, 10);
-        assert_eq!(copy[1].delay, 20);
-        assert_eq!(copy[2].delay, 30);
-
-        // Original unaffected
-        assert_eq!(q.copy().len(), 3);
-    }
-
-    #[test]
-    fn test_delay_queue_bounded_at_max_history() {
-        let q = DelayQueue::new();
-
-        // Fill to MAX_HISTORY
-        for i in 0..MAX_HISTORY {
-            q.put(make_entry(i as u16));
-        }
-        assert_eq!(q.copy().len(), MAX_HISTORY);
-
-        // Adding one more should evict the oldest (delay=0)
-        q.put(make_entry(100));
-        assert_eq!(q.copy().len(), MAX_HISTORY);
-
-        let items = q.copy();
-        // Oldest should now be delay=1 (delay=0 was evicted)
-        assert_eq!(items[0].delay, 1);
-        // Newest should be delay=100
-        assert_eq!(items[items.len() - 1].delay, 100);
-    }
-
-    #[test]
-    fn test_delay_queue_bounded_overflow() {
-        let q = DelayQueue::new();
-
-        // Add 15 entries
-        for i in 0..15u16 {
-            q.put(make_entry(i));
-        }
-
-        let items = q.copy();
-        assert_eq!(items.len(), MAX_HISTORY);
-        // Oldest 5 should have been evicted, remaining should be 5..15
-        for (idx, item) in items.iter().enumerate() {
-            assert_eq!(item.delay, (idx + 5) as u16);
-        }
-    }
-
-    #[test]
-    fn test_proxy_state_alive() {
-        let state = ProxyState::new();
-        assert!(state.is_alive());
-
-        state.set_alive(false);
-        assert!(!state.is_alive());
-
-        state.set_alive(true);
-        assert!(state.is_alive());
-    }
-
-    #[test]
-    fn test_proxy_state_with_history() {
-        let state = ProxyState::new();
-        assert!(state.is_alive());
-        assert!(state.history.last().is_none());
-
-        state.history.put(make_entry(150));
-        assert_eq!(state.history.copy().len(), 1);
-        assert_eq!(state.history.last().unwrap().delay, 150);
-
-        // Simulate a failed health check
-        state.set_alive(false);
-        state.history.put(make_entry(0));
-        assert!(!state.is_alive());
-        assert_eq!(state.history.last().unwrap().delay, 0);
+        let delays: Vec<u16> = history.copy().iter().map(|entry| entry.delay).collect();
+        assert_eq!(delays, [2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(history.last().unwrap().delay, 11);
     }
 }

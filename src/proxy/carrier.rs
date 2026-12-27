@@ -391,38 +391,39 @@ mod tests {
 
     #[test]
     fn each_transport_dictates_the_alpn() {
-        for (protocol, _) in ALL {
-            for network in ["grpc", "h2"] {
-                let options = format!("tls: true, network: {network}, alpn: [http/1.1]");
-                assert_eq!(tls(protocol, &options).alpn, ["h2"], "{options}");
+        use Protocol::*;
+        let (all, others) = (&[Vmess, Vless, Trojan][..], &[Vmess, Vless][..]);
+        for (protocols, options, alpn) in [
+            (all, "network: grpc, alpn: [http/1.1]", &["h2"][..]),
+            (all, "network: h2, alpn: [http/1.1]", &["h2"]),
+            // An exactly-[http/1.1] list is refused, so the interesting case is
+            // the mixed one.
+            (&[Vless], "network: xhttp, alpn: [h2, http/1.1]", &["h2"]),
+            (others, "network: ws, alpn: [h2, http/1.1]", &["http/1.1"]),
+            // mihomo compat: trojan.go — here `alpn` has its way.
+            (
+                &[Trojan],
+                "network: ws, alpn: [h2, http/1.1]",
+                &["h2", "http/1.1"],
+            ),
+            (&[Trojan], "network: ws, alpn: []", &["http/1.1"]),
+            (
+                all,
+                "network: tcp, alpn: [h2, http/1.1]",
+                &["h2", "http/1.1"],
+            ),
+            (all, "network: tcp, alpn: []", &[]),
+            (others, "", &[]),
+            // Regression: Trojan offered no protocol unless `alpn` named one.
+            // mihomo compat: transport/trojan/trojan.go `DefaultALPN`.
+            (&[Trojan], "", &["h2", "http/1.1"]),
+            (&[Trojan], "network: ws", &["http/1.1"]),
+        ] {
+            for protocol in protocols {
+                let offered = tls(*protocol, &format!("tls: true, {options}")).alpn;
+                assert_eq!(offered, alpn, "{protocol:?} {options}");
             }
-            let options = "tls: true, network: tcp, alpn: [h2, http/1.1]";
-            assert_eq!(tls(protocol, options).alpn, ["h2", "http/1.1"]);
-            let options = "tls: true, network: tcp, alpn: []";
-            assert!(tls(protocol, options).alpn.is_empty());
         }
-        let options = "tls: true, network: ws, alpn: [h2, http/1.1]";
-        assert_eq!(tls(Protocol::Vmess, options).alpn, ["http/1.1"]);
-        assert_eq!(tls(Protocol::Vless, options).alpn, ["http/1.1"]);
-        // mihomo compat: trojan.go — here `alpn` has its way.
-        assert_eq!(tls(Protocol::Trojan, options).alpn, ["h2", "http/1.1"]);
-        let options = "tls: true, network: ws, alpn: []";
-        assert_eq!(tls(Protocol::Trojan, options).alpn, ["http/1.1"]);
-        // An exactly-[http/1.1] list is refused, so the interesting case is
-        // the mixed one.
-        let options = "tls: true, network: xhttp, alpn: [h2, http/1.1]";
-        assert_eq!(tls(Protocol::Vless, options).alpn, ["h2"]);
-    }
-
-    /// Regression: Trojan offered no protocol unless `alpn` named one.
-    ///
-    /// mihomo compat: transport/trojan/trojan.go `DefaultALPN`.
-    #[test]
-    fn trojan_offers_http_by_itself() {
-        assert_eq!(tls(Protocol::Trojan, "").alpn, ["h2", "http/1.1"]);
-        assert_eq!(tls(Protocol::Trojan, "network: ws").alpn, ["http/1.1"]);
-        assert!(tls(Protocol::Vless, "tls: true").alpn.is_empty());
-        assert!(tls(Protocol::Vmess, "tls: true").alpn.is_empty());
     }
 
     #[test]

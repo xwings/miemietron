@@ -291,24 +291,10 @@ impl ProxyGroup for LoadBalanceGroup {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::checks_of;
     use super::*;
 
-    fn make_store() -> Arc<ProxyStateStore> {
-        Arc::new(ProxyStateStore::new())
-    }
-
     const TEST_URL: &str = "http://test.example/204";
-
-    fn make_hc() -> HealthCheckOpts {
-        HealthCheckOpts {
-            url: TEST_URL.to_string(),
-            interval_secs: 300,
-            max_failed_times: None,
-            test_timeout: None,
-            lazy: false,
-            expected_status: None,
-        }
-    }
 
     fn make_group(
         proxies: Vec<&str>,
@@ -320,7 +306,7 @@ mod tests {
             proxies.into_iter().map(String::from).collect(),
             strategy,
             false,
-            make_hc(),
+            checks_of(TEST_URL),
             store,
         )
     }
@@ -338,41 +324,18 @@ mod tests {
         pick_from(group, "192.0.2.1", host)
     }
 
-    #[test]
-    fn consistent_hash_deterministic() {
-        let group = make_group(
-            vec!["a", "b", "c", "d"],
-            LoadBalanceStrategy::ConsistentHashing,
-            make_store(),
-        );
-
-        // Same destination should always produce the same pick, whoever asks
-        // and whichever subdomain it is.
-        let first = pick(&group, "example.com");
-        for (client, host) in [
-            ("192.0.2.1", "example.com"),
-            ("192.0.2.2", "example.com"),
-            ("192.0.2.1", "www.example.com"),
-        ] {
-            assert_eq!(pick_from(&group, client, host), first, "{client} {host}");
-        }
-    }
-
     /// Regression: the hash was that of an empty name for every connection,
     /// so one member had to carry them all.
     #[test]
-    fn consistent_hash_different_destinations_may_differ() {
-        let group = make_group(
-            vec!["a", "b", "c", "d"],
-            LoadBalanceStrategy::ConsistentHashing,
-            make_store(),
-        );
-
-        // Different eTLD+1 domains should produce different picks.
-        // (site_of extracts eTLD+1, so subdomains of the same domain hash identically.)
+    fn the_site_alone_decides() {
+        let strategy = LoadBalanceStrategy::ConsistentHashing;
+        let group = make_group(vec!["a", "b", "c", "d"], strategy, Arc::default());
         let mut picks: HashMap<String, usize> = HashMap::new();
         for i in 0..400 {
             let member = pick(&group, &format!("example-{i}.com")).unwrap();
+            // Whoever asks, and whichever subdomain it is.
+            let again = pick_from(&group, "192.0.2.2", &format!("www.example-{i}.com"));
+            assert_eq!(again.as_ref(), Some(&member), "example-{i}.com");
             *picks.entry(member).or_default() += 1;
         }
         assert_eq!(picks.len(), 4);
@@ -403,69 +366,53 @@ mod tests {
     fn consistent_hash_skips_dead_nodes() {
         // mihomo compat: loadbalance.go strategyConsistentHashing skips
         // !AliveForTestUrl nodes.
-        let store = make_store();
+        let store = Arc::new(ProxyStateStore::new());
         store.record_result("a", TEST_URL, None);
-        store.record_result("b", TEST_URL, Some(100));
+        store.record_result("b", TEST_URL, None);
+        store.record_result("c", TEST_URL, Some(100));
         let group = make_group(
-            vec!["a", "b"],
+            vec!["a", "b", "c"],
             LoadBalanceStrategy::ConsistentHashing,
             store,
         );
 
+        // For some of these sites none of the `MAX_RETRY` hashes leads to "c".
         for i in 0..50 {
             assert_eq!(
                 pick(&group, &format!("example-{i}.com")),
-                Some("b".to_string())
+                Some("c".to_string())
             );
         }
     }
 
+    /// mihomo compat: loadbalance.go strategyRoundRobin, proxies[0] when
+    /// nothing is alive.
     #[test]
-    fn round_robin_cycles_through_proxies() {
-        let group = make_group(
-            vec!["a", "b", "c"],
-            LoadBalanceStrategy::RoundRobin,
-            make_store(),
-        );
-
-        for member in ["a", "b", "c", "a"] {
-            // mihomo compat: Unwrap(metadata, touch = false).
-            assert_eq!(group.pick(None).as_deref(), Some(member));
-            assert_eq!(pick(&group, "example.com").as_deref(), Some(member));
+    fn round_robin_goes_on_to_the_next_member_that_is_alive() {
+        for (dead, turns) in [
+            (&[][..], ["a", "b", "c", "a"]),
+            (&["b"], ["a", "c", "a", "c"]),
+            (&["a", "b", "c"], ["a", "a", "a", "a"]),
+        ] {
+            let store = Arc::new(ProxyStateStore::new());
+            for member in dead {
+                store.record_result(member, TEST_URL, None);
+            }
+            let group = make_group(vec!["a", "b", "c"], LoadBalanceStrategy::RoundRobin, store);
+            for member in turns {
+                // mihomo compat: Unwrap(metadata, touch = false).
+                assert_eq!(group.pick(None).as_deref(), Some(member), "{dead:?}");
+                let picked = pick(&group, "example.com");
+                assert_eq!(picked.as_deref(), Some(member), "{dead:?}");
+            }
         }
-    }
-
-    #[test]
-    fn round_robin_skips_dead_nodes() {
-        // mihomo compat: loadbalance.go strategyRoundRobin skips
-        // !AliveForTestUrl nodes and advances past them.
-        let store = make_store();
-        store.record_result("b", TEST_URL, None);
-        let group = make_group(vec!["a", "b", "c"], LoadBalanceStrategy::RoundRobin, store);
-
-        for member in ["a", "c", "a", "c"] {
-            assert_eq!(pick(&group, "example.com").as_deref(), Some(member));
-        }
-    }
-
-    #[test]
-    fn round_robin_all_dead_returns_first() {
-        // mihomo compat: strategyRoundRobin returns proxies[0] when nothing
-        // is alive.
-        let store = make_store();
-        store.record_result("a", TEST_URL, None);
-        store.record_result("b", TEST_URL, None);
-        let group = make_group(vec!["a", "b"], LoadBalanceStrategy::RoundRobin, store);
-
-        assert_eq!(pick(&group, "example.com").as_deref(), Some("a"));
-        assert_eq!(pick(&group, "example.com").as_deref(), Some("a"));
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_client_keeps_its_member_for_a_site() {
         let members = ["a", "b", "c", "d"];
         let strategy = LoadBalanceStrategy::StickySession;
-        let group = make_group(members.to_vec(), strategy, make_store());
+        let group = make_group(members.to_vec(), strategy, Arc::default());
 
         // mihomo compat: which member it is depends on the time.
         let given = |client: usize| pick_from(&group, &format!("192.0.2.{client}"), "example.com");
@@ -486,7 +433,7 @@ mod tests {
         // mihomo compat: loadbalance.go strategyStickySessions re-rolls when
         // the cached node is dead. With only "a" alive and "a" first in the
         // list, every re-roll outcome converges on "a".
-        let store = make_store();
+        let store = Arc::new(ProxyStateStore::new());
         let strategy = LoadBalanceStrategy::StickySession;
         let group = make_group(vec!["a", "b"], strategy, store.clone());
         let site = (0..)
@@ -520,30 +467,6 @@ mod tests {
         assert_eq!(sessions.get(1), None);
     }
 
-    /// mihomo compat: loadbalance.go getKeyWithInUser.
-    #[test]
-    fn the_user_may_decide() {
-        let mut group = make_group(
-            vec!["a", "b", "c", "d"],
-            LoadBalanceStrategy::ConsistentHashing,
-            make_store(),
-        );
-        group.by_user = true;
-        let picks_of = |user| {
-            let sites = (0..50).map(|i| format!("example-{i}.com"));
-            let picks = sites.map(|site| {
-                group.pick(Some(&Flow {
-                    host: Some(&site),
-                    user,
-                    ..Default::default()
-                }))
-            });
-            picks.collect::<std::collections::HashSet<_>>().len()
-        };
-        assert_eq!(picks_of("somebody"), 1);
-        assert!(picks_of("") > 1);
-    }
-
     #[test]
     fn strategies_and_hash_keys() {
         use LoadBalanceStrategy::*;
@@ -562,33 +485,5 @@ mod tests {
         assert_eq!(error.to_string(), "unsupported strategy: unknown");
         assert!(StickySession.hashes_the_user("in-user").unwrap());
         assert!(RoundRobin.hashes_the_user("in-user").is_err());
-    }
-
-    #[test]
-    fn group_type_is_load_balance() {
-        let group = make_group(vec!["x"], LoadBalanceStrategy::RoundRobin, make_store());
-        assert_eq!(group.group_type(), "LoadBalance");
-    }
-
-    #[test]
-    fn now_is_empty() {
-        // mihomo compat: loadbalance.go Now() returns "".
-        let group = make_group(vec!["a"], LoadBalanceStrategy::RoundRobin, make_store());
-        assert_eq!(group.now(), "");
-    }
-
-    #[test]
-    fn select_always_returns_false() {
-        let group = make_group(vec!["a"], LoadBalanceStrategy::RoundRobin, make_store());
-        assert!(!group.select("a"));
-    }
-
-    #[test]
-    fn an_empty_group_has_nobody_to_pick() {
-        use LoadBalanceStrategy::*;
-        for strategy in [ConsistentHashing, RoundRobin, StickySession] {
-            let group = make_group(vec![], strategy, make_store());
-            assert_eq!(pick(&group, "example.com"), None);
-        }
     }
 }

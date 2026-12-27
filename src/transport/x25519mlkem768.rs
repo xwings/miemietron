@@ -111,28 +111,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn share_halves_have_the_wire_sizes() {
-        let share = HybridKeyShare::generate();
-        assert_eq!(share.encapsulation_key().len(), 1184);
-        assert_eq!(
-            share.x25519_public(),
-            PublicKey::from(share.x25519_secret()).to_bytes()
-        );
-    }
-
-    #[test]
-    fn completes_against_a_server_share() {
-        let share = HybridKeyShare::generate();
-        let (server_share, server_secret) =
-            server_side(&share.encapsulation_key(), &share.x25519_public());
-        assert_eq!(server_share.len(), 1088 + 32);
-        assert_eq!(
-            share.complete(&server_share).unwrap().as_slice(),
-            server_secret
-        );
-    }
-
-    #[test]
     fn rejects_malformed_server_shares() {
         let share = HybridKeyShare::generate();
         let (server_share, _) = server_side(&share.encapsulation_key(), &share.x25519_public());

@@ -177,73 +177,13 @@ impl OutboundHandler for VmessOutbound {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::proxy::ProxyConfig;
-    use std::collections::HashMap;
-
-    fn make_vmess_config() -> ProxyConfig {
-        ProxyConfig {
-            name: "vmess-test".to_string(),
-            proxy_type: "vmess".to_string(),
-            server: Some("1.2.3.4".to_string()),
-            port: Some(443),
-            uuid: Some("12345678-1234-1234-1234-123456789abc".to_string()),
-            cipher: Some("auto".to_string()),
-            tls: Some(true),
-            sni: Some("example.com".to_string()),
-            skip_cert_verify: Some(false),
-            alpn: Some(vec!["h2".to_string()]),
-            client_fingerprint: Some("chrome".to_string()),
-            network: Some("tcp".to_string()),
-            alter_id: Some(0),
-            udp: Some(true),
-            tfo: Some(false),
-            mptcp: Some(false),
-            // Defaults for the rest
-            password: None,
-            udp_over_tcp: None,
-            udp_over_tcp_version: None,
-            plugin: None,
-            plugin_opts: None,
-            flow: None,
-            encryption: None,
-            packet_encoding: None,
-            xudp: None,
-            packet_addr: None,
-            servername: None,
-            fingerprint: None,
-            certificate: None,
-            private_key: None,
-            reality_opts: None,
-            ech_opts: None,
-            ws_opts: None,
-            grpc_opts: None,
-            h2_opts: None,
-            http_opts: None,
-            xhttp_opts: None,
-            ss_opts: None,
-            interface_name: None,
-            routing_mark: None,
-            ip_version: None,
-            dialer_proxy: None,
-            extra: HashMap::new(),
-        }
-    }
-
-    #[test]
-    fn vmess_outbound_from_valid_config() {
-        let config = make_vmess_config();
-        let outbound = VmessOutbound::new(&config).unwrap();
-
-        assert_eq!(outbound.name, "vmess-test");
-        assert_eq!(outbound.uuid[..4], [0x12, 0x34, 0x56, 0x78]);
-        assert!(outbound.udp);
-    }
 
     /// mihomo compat: adapter/outbound/vmess.go NewVmess.
     #[test]
     fn the_packet_encoding_follows_the_options() {
         let encoding = |encoding: Option<&str>, xudp, packet_addr| {
-            let mut config = make_vmess_config();
+            let node = "{name: n, type: vmess, server: 1.2.3.4, port: 443, uuid: u}";
+            let mut config: ProxyConfig = serde_yaml::from_str(node).unwrap();
             config.packet_encoding = encoding.map(str::to_string);
             (config.xudp, config.packet_addr) = (xudp, packet_addr);
             VmessOutbound::new(&config).unwrap().packet_encoding
@@ -271,16 +211,16 @@ mod tests {
     }
 
     #[test]
-    fn vmess_missing_server_fails() {
-        let mut config = make_vmess_config();
-        config.server = None;
-        assert!(VmessOutbound::new(&config).is_err());
-    }
-
-    #[test]
-    fn vmess_missing_uuid_fails() {
-        let mut config = make_vmess_config();
-        config.uuid = None;
-        assert!(VmessOutbound::new(&config).is_err());
+    fn a_node_needs_a_server_and_a_uuid() {
+        let load = |options: &str| {
+            let node = format!("{{name: n, type: vmess, port: 443, {options}}}");
+            VmessOutbound::new(&serde_yaml::from_str(&node).unwrap())
+        };
+        for (options, missing) in [("uuid: u", "server"), ("server: 1.2.3.4", "uuid")] {
+            let error = load(options).err().unwrap().to_string();
+            assert_eq!(error, format!("VMess: missing '{missing}'"));
+        }
+        let node = load("server: 1.2.3.4, uuid: 12345678-1234-1234-1234-123456789abc").unwrap();
+        assert_eq!(hex::encode(node.uuid), "12345678123412341234123456789abc");
     }
 }

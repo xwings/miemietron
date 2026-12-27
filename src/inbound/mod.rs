@@ -280,6 +280,9 @@ mod tests {
     fn the_config_says_who_may_connect() {
         let everything = config("authentication: ['me:secret']\nskip-auth-prefixes: [127.0.0.0/8, 'fd00::/8']\nlan-allowed-ips: [127.0.0.1/32, 192.168.0.0/16, 'fd00::/8']\nlan-disallowed-ips: [192.168.1.0/24]\n");
         let defaults = config("authentication: ['me:secret']\n");
+        // mihomo compat: config.go parseAuthentication, auth.go NewAuthenticator.
+        let odd = config("authentication: ['', me, 'me:old', 'me:secret']\n");
+        let no_users = config("authentication: ['', me]\n");
         let (nobody, me) = (None, ["me:secret".to_string()]);
         for (config, client, users) in [
             (&everything, "127.0.0.1", Some(&[][..])),
@@ -290,6 +293,8 @@ mod tests {
             (&everything, "2001:db8::1", nobody),
             (&defaults, "127.0.0.1", Some(&me)),
             (&defaults, "2001:db8::1", Some(&me)),
+            (&odd, "127.0.0.3", Some(&me)),
+            (&no_users, "127.0.0.4", Some(&[])),
         ] {
             assert_eq!(admit(config, client.parse().unwrap()), users, "{client}");
         }
@@ -370,7 +375,8 @@ mod tests {
         let datagram = [&[0, 0, 0, 1, 127, 0, 0, 1][..], &port, b"x"].concat();
         let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         sender.send_to(&datagram, first).await.unwrap();
-        echo.recv_from(&mut [0; 8]).await.unwrap();
+        let arrived = timeout(Duration::from_secs(5), echo.recv_from(&mut [0; 8])).await;
+        arrived.expect("the datagram is lost").unwrap();
 
         // What was the mixed port is the HTTP port now, without UDP.
         let moved = format!("{{port: {}, mixed-port: {}}}", first.port(), second.port());

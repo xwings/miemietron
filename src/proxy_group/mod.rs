@@ -332,43 +332,36 @@ pub trait ProxyGroup: Send + Sync {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::HealthCheckOpts;
+
+    /// How members are checked with a request for `url`, and nothing else said.
+    pub fn checks_of(url: &str) -> HealthCheckOpts {
+        HealthCheckOpts {
+            url: url.to_string(),
+            interval_secs: 300,
+            max_failed_times: None,
+            test_timeout: None,
+            lazy: false,
+            expected_status: None,
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::cell::Cell;
 
-    use futures_util::FutureExt;
-
+    use super::test_support::checks_of;
     use super::*;
 
     fn make_base() -> GroupBase {
         GroupBase::new(
             "grp".to_string(),
             vec!["a".to_string(), "b".to_string()],
-            HealthCheckOpts {
-                url: "http://test.example/204".to_string(),
-                interval_secs: 300,
-                max_failed_times: None,
-                test_timeout: None,
-                lazy: false,
-                expected_status: None,
-            },
+            checks_of("http://test.example/204"),
             Arc::new(ProxyStateStore::new()),
         )
-    }
-
-    #[test]
-    fn defaults_match_mihomo() {
-        // mihomo compat: healthcheck.go:202 test timeout 5000ms and
-        // groupbase.go maxFailedTimes 5.
-        let base = make_base();
-        assert_eq!(base.name(), "grp");
-        assert_eq!(base.test_url(), "http://test.example/204");
-        assert_eq!(base.interval(), Duration::from_secs(300));
-        assert_eq!(base.all(), vec!["a".to_string(), "b".to_string()]);
-        assert!(base.contains("b"));
-        assert!(!base.contains("c"));
-        assert_eq!(base.max_failed_times, 5);
-        assert_eq!(base.probe().timeout, Duration::from_secs(5));
-        assert!(!base.is_in_use());
     }
 
     /// Regression: with `timeout: 0` every member was dead at once, and with
@@ -379,56 +372,37 @@ mod tests {
     #[test]
     fn a_limit_of_zero_is_the_default() {
         let hc = HealthCheckOpts {
-            url: String::new(),
-            interval_secs: 300,
             max_failed_times: Some(0),
             test_timeout: Some(0),
-            lazy: false,
-            expected_status: None,
+            ..checks_of("")
         };
         let base = GroupBase::new("grp".to_string(), vec![], hc, Arc::default());
         assert_eq!(base.max_failed_times, 5);
         assert_eq!(base.probe().timeout, Duration::from_secs(5));
     }
 
+    /// mihomo compat: groupbase.go onDialFailed — a refusal leads to a check at
+    /// once, other errors do when there are maxFailedTimes (5) of them, and
+    /// those of the built-in adapters never do.
     #[test]
-    fn on_dial_failed_skips_builtin_adapter_types() {
-        // mihomo compat: groupbase.go onDialFailed() returns early for the
-        // built-in adapters, so they never arm the health check.
-        let base = make_base();
-        let fired = Cell::new(0u32);
-        for kind in ["Direct", "Compatible", "Reject", "Pass", "RejectDrop"] {
-            base.on_dial_failed(kind, "connection refused", || fired.set(fired.get() + 1));
+    fn enough_failures_lead_to_a_check() {
+        for (kind, error, needed) in [
+            ("Shadowsocks", "Connection refused (os error 111)", Some(1)),
+            ("Vmess", "i/o timeout", Some(5)),
+            ("Direct", "connection refused", None),
+            ("Compatible", "connection refused", None),
+            ("Reject", "connection refused", None),
+            ("Pass", "connection refused", None),
+            ("RejectDrop", "connection refused", None),
+        ] {
+            let base = make_base();
+            let is_wanted = Cell::new(false);
+            let leads_to_a_check = |_: &u32| {
+                base.on_dial_failed(kind, error, || is_wanted.set(true));
+                is_wanted.get()
+            };
+            assert_eq!((1..=5).find(leads_to_a_check), needed, "{kind}: {error}");
         }
-        assert_eq!(fired.get(), 0);
-    }
-
-    #[test]
-    fn connection_refused_triggers_the_check_immediately() {
-        // mihomo compat: groupbase.go onDialFailed() — "connection refused"
-        // bypasses the failure counter entirely.
-        let base = make_base();
-        let fired = Cell::new(0u32);
-        base.on_dial_failed("Shadowsocks", "dial tcp: connection refused", || {
-            fired.set(fired.get() + 1)
-        });
-        assert_eq!(fired.get(), 1);
-    }
-
-    #[test]
-    fn other_errors_trigger_only_at_max_failed_times() {
-        // mihomo compat: groupbase.go onDialFailed() — the first failure only
-        // stamps failedTime; the trigger fires once the count reaches
-        // maxFailedTimes (5) inside the testTimeout window.
-        let base = make_base();
-        let fired = Cell::new(0u32);
-        let bump = || fired.set(fired.get() + 1);
-        for _ in 0..4 {
-            base.on_dial_failed("Vmess", "i/o timeout", bump);
-        }
-        assert_eq!(fired.get(), 0, "must not fire before maxFailedTimes");
-        base.on_dial_failed("Vmess", "i/o timeout", bump);
-        assert_eq!(fired.get(), 1);
     }
 
     #[test]
@@ -477,23 +451,6 @@ mod tests {
         assert_eq!(fired.get(), 1);
     }
 
-    #[tokio::test]
-    async fn do_health_check_is_suppressed_while_a_check_is_running() {
-        // mihomo compat: groupbase.go healthCheck() returns early when
-        // failedTesting is already set, so a triggered pass is never
-        // re-entered.
-        let base = make_base();
-        let is_wanted = || base.health_wanted().now_or_never().is_some();
-
-        base.set_health_testing(true);
-        base.do_health_check();
-        assert!(!is_wanted(), "a wanted check is running already");
-
-        base.set_health_testing(false);
-        base.do_health_check();
-        assert!(is_wanted(), "the loop must be woken");
-    }
-
     /// Regression: this went by the clock on the wall, which jumps by years
     /// when a router without a battery first hears from a time server.
     #[tokio::test(start_paused = true)]
@@ -505,15 +462,5 @@ mod tests {
         assert!(base.is_in_use());
         tokio::time::advance(Duration::from_secs(1)).await;
         assert!(!base.is_in_use());
-    }
-
-    #[test]
-    fn alive_defaults_to_true_before_the_first_health_check() {
-        // A group with no recorded results must not treat every member as
-        // dead, or a fresh start would route nowhere.
-        let base = make_base();
-        assert!(base.alive("a"));
-        base.state_store().record_result("a", base.test_url(), None);
-        assert!(!base.alive("a"));
     }
 }

@@ -93,30 +93,22 @@ pub fn set_selected(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
+    /// mihomo compat: cachefile SetSelected. The entry of an unpinned group
+    /// stays, so that the next start clears the pin.
     #[test]
-    fn records_one_group_at_a_time() {
+    fn the_file_has_the_last_choice_for_each_group() {
         let dir = tempfile::tempdir().unwrap();
-        set_selected(dir.path(), "group1", "proxy-a", |_| true).unwrap();
-        set_selected(dir.path(), "group2", "proxy-b", |_| true).unwrap();
-        set_selected(dir.path(), "group1", "proxy-c", |_| true).unwrap();
+        for (group, member) in [("a", "1"), ("b", "2"), ("a", "3"), ("b", "")] {
+            set_selected(dir.path(), group, member, |_| false).unwrap();
+        }
+        let file = std::fs::read(dir.path().join("cache.db")).unwrap();
+        let file: serde_json::Value = serde_json::from_slice(&file).unwrap();
+        assert_eq!(file, serde_json::json!({"selected": {"a": "3", "b": ""}}));
 
         let loaded = load_selected(dir.path());
         assert!(!loaded.legacy);
-        assert_eq!(loaded.selected.len(), 2);
-        assert_eq!(loaded.selected["group1"], "proxy-c");
-        assert_eq!(loaded.selected["group2"], "proxy-b");
-    }
-
-    #[test]
-    fn an_unpinned_group_is_recorded_as_empty() {
-        // cachefile.SetSelected(name, ""): the entry stays, so the next
-        // restore clears a pin instead of leaving whatever was there.
-        let dir = tempfile::tempdir().unwrap();
-        set_selected(dir.path(), "auto", "node", |_| true).unwrap();
-        set_selected(dir.path(), "auto", "", |_| true).unwrap();
-        assert_eq!(load_selected(dir.path()).selected["auto"], "");
+        assert_eq!(serde_json::json!(loaded.selected), file["selected"]);
     }
 
     #[test]
@@ -146,16 +138,10 @@ mod tests {
     }
 
     #[test]
-    fn load_selected_missing_file_returns_empty() {
-        let dir = PathBuf::from("/tmp/miemietron_test_nonexistent_dir_12345");
-        assert_eq!(load_selected(&dir), Selections::default());
-    }
-
-    #[test]
-    fn load_selected_corrupt_file_returns_empty() {
+    fn a_missing_or_broken_file_has_no_choices() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(CACHE_FILE);
-        std::fs::write(&path, "this is not valid JSON {{{").unwrap();
+        assert_eq!(load_selected(dir.path()), Selections::default());
+        std::fs::write(dir.path().join(CACHE_FILE), "{\"selected\": {").unwrap();
         assert_eq!(load_selected(dir.path()), Selections::default());
     }
 }

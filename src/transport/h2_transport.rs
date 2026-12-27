@@ -5,13 +5,16 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::task::{ready, Context, Poll};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use bytes::{Buf, Bytes};
 use h2::client::{ResponseFuture, SendRequest};
 use h2::{RecvStream, SendStream};
-use http::Request;
+use http::{Request, StatusCode};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::oneshot;
+use tokio::time::sleep;
 
 /// mihomo compat: metacubex/http http2 `transportDefaultStreamFlow`, the
 /// stream window Go's HTTP/2 transport announces in SETTINGS.
@@ -20,8 +23,14 @@ pub(super) const DEFAULT_STREAM_WINDOW: u32 = 4 << 20;
 /// grants the connection on top of its initial 65,535-byte window.
 const CONNECTION_WINDOW: u32 = (1 << 30) + 65_535;
 
-/// Start HTTP/2 on `stream`, which a task drives from here on.
-pub(super) async fn handshake<S>(stream: S, stream_window: u32) -> Result<SendRequest<Bytes>>
+/// Start HTTP/2 on `stream`, which a task drives from here on. Once the second value
+/// is dropped it goes on for no more than a second: a server may never take the rest.
+///
+/// mihomo compat: transport/xhttp/client.go PacketUpWriter.Close.
+pub(super) async fn handshake<S>(
+    stream: S,
+    stream_window: u32,
+) -> Result<(SendRequest<Bytes>, oneshot::Sender<()>)>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -37,55 +46,73 @@ where
         .handshake(stream)
         .await
         .context("HTTP/2 handshake failed")?;
+    let (open, is_open) = oneshot::channel();
     tokio::spawn(async move {
-        if let Err(error) = connection.await {
-            tracing::debug!("HTTP/2 connection ended: {error}");
+        let too_late = async {
+            let _ = is_open.await;
+            sleep(Duration::from_secs(1)).await;
+        };
+        tokio::select! {
+            ended = connection => if let Err(error) = ended {
+                tracing::debug!("HTTP/2 connection ended: {error}");
+            },
+            () = too_late => {}
         }
     });
-    Ok(sender)
+    Ok((sender, open))
 }
 
 /// A request that goes on for as long as the stream is written to.
 pub struct H2Stream {
     body: SendStream<Bytes>,
-    answer: Answer,
-    /// What arrived and did not fit into the reader's buffer.
-    unread: Bytes,
+    pub(super) answer: Answer,
     is_closed: bool,
 }
 
-enum Answer {
+/// The body of the answer to a request, for a reader who also waits for its
+/// header. If the server refuses, or the answer breaks off, that is an error and
+/// no end.
+pub struct Answer {
+    state: AnswerState,
+    /// What arrived and did not fit into the reader's buffer.
+    unread: Bytes,
+    /// Dropped with the stream, by which the connection learns of that.
+    _open: oneshot::Sender<()>,
+}
+
+enum AnswerState {
     /// Its header is still to come. Many a server sends that with its first
     /// data, which takes ours to have.
     Awaited(ResponseFuture),
+    Refused(StatusCode),
     Body(RecvStream),
 }
 
-impl H2Stream {
-    /// Send the header of `request`; the answer is waited for by the reader.
-    pub(super) fn open(mut sender: SendRequest<Bytes>, request: Request<()>) -> Result<Self> {
-        let (answer, body) = sender.send_request(request, false)?;
-        Ok(Self {
-            body,
-            answer: Answer::Awaited(answer),
+impl Answer {
+    pub(super) fn new(answer: ResponseFuture, open: oneshot::Sender<()>) -> Self {
+        Self {
+            state: AnswerState::Awaited(answer),
             unread: Bytes::new(),
-            is_closed: false,
-        })
+            _open: open,
+        }
     }
 
     /// The data that comes next, none at the end.
     pub(super) fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Bytes>> {
         loop {
-            match &mut self.answer {
-                Answer::Awaited(answer) => {
+            match &mut self.state {
+                AnswerState::Awaited(answer) => {
                     let answer = ready!(Pin::new(answer).poll(cx)).map_err(io::Error::other)?;
-                    if !answer.status().is_success() {
-                        let refused = format!("the server answered HTTP {}", answer.status());
-                        return Poll::Ready(Err(io::Error::other(refused)));
-                    }
-                    self.answer = Answer::Body(answer.into_body());
+                    self.state = match answer.status() {
+                        status if status.is_success() => AnswerState::Body(answer.into_body()),
+                        status => AnswerState::Refused(status),
+                    };
                 }
-                Answer::Body(body) => {
+                AnswerState::Refused(status) => {
+                    let refused = format!("the server answered HTTP {status}");
+                    return Poll::Ready(Err(io::Error::other(refused)));
+                }
+                AnswerState::Body(body) => {
                     let data = match ready!(body.poll_data(cx)) {
                         Some(Ok(data)) if data.is_empty() => continue,
                         Some(Ok(data)) => data,
@@ -97,6 +124,38 @@ impl H2Stream {
                 }
             }
         }
+    }
+}
+
+impl AsyncRead for Answer {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.unread.is_empty() {
+            this.unread = ready!(this.poll_data(cx))?;
+        }
+        let length = this.unread.len().min(buf.remaining());
+        buf.put_slice(&this.unread[..length]);
+        this.unread.advance(length);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl H2Stream {
+    /// Send the header of `request`; the answer is waited for by the reader.
+    pub(super) fn open(
+        (mut sender, open): (SendRequest<Bytes>, oneshot::Sender<()>),
+        request: Request<()>,
+    ) -> Result<Self> {
+        let (answer, body) = sender.send_request(request, false)?;
+        Ok(Self {
+            body,
+            answer: Answer::new(answer, open),
+            is_closed: false,
+        })
     }
 
     /// How much of `length` bytes the server is ready to take, at least one.
@@ -126,14 +185,7 @@ impl AsyncRead for H2Stream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if this.unread.is_empty() {
-            this.unread = ready!(this.poll_data(cx))?;
-        }
-        let length = this.unread.len().min(buf.remaining());
-        buf.put_slice(&this.unread[..length]);
-        this.unread.advance(length);
-        Poll::Ready(Ok(()))
+        Pin::new(&mut self.get_mut().answer).poll_read(cx, buf)
     }
 }
 
@@ -209,7 +261,7 @@ mod tests {
     }
 
     /// mihomo compat: transport/vmess/h2.go establishConn.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn both_directions_belong_to_one_request() {
         let data: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
         let (client, server) = duplex(16 * 1024);
@@ -231,6 +283,8 @@ mod tests {
         };
         let talk = async {
             let mut stream = connect_h2(client, "example.com", "/path").await.unwrap();
+            // As long as somebody has it, it may be idle.
+            sleep(Duration::from_secs(2)).await;
             stream.write_all(&data).await.unwrap();
             stream.shutdown().await.unwrap();
             let after_the_end = stream.write_all(b"more").await.unwrap_err();

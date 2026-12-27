@@ -62,45 +62,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_cached_within_window_is_shared() {
-        let single = SingleDo::new(Duration::from_millis(200));
-
-        let (val, shared) = single.do_sync(|| 1);
-        assert_eq!(val, 1);
-        assert!(!shared);
-
-        // Second call within the window returns the cached value.
-        let (val, shared) = single.do_sync(|| 2);
-        assert_eq!(val, 1);
-        assert!(shared);
-    }
-
-    #[test]
-    fn test_reset() {
-        let single = SingleDo::new(Duration::from_millis(200));
-
-        let (val, _) = single.do_sync(|| 1);
-        assert_eq!(val, 1);
-
+    fn a_result_is_shared_until_it_is_reset_or_old() {
+        let single = SingleDo::new(Duration::from_secs(60));
+        assert_eq!(single.do_sync(|| 1), (1, false));
+        assert_eq!(single.do_sync(|| 2), (1, true));
         single.reset();
+        assert_eq!(single.do_sync(|| 3), (3, false));
 
-        let (val, shared) = single.do_sync(|| 2);
-        assert_eq!(val, 2);
-        assert!(!shared);
-    }
-
-    #[test]
-    fn test_stale_result_re_executes() {
-        let single = SingleDo::new(Duration::from_millis(50));
-
-        let (val, _) = single.do_sync(|| 1);
-        assert_eq!(val, 1);
-
-        // Wait for the cache to expire
-        std::thread::sleep(Duration::from_millis(100));
-
-        let (val, shared) = single.do_sync(|| 2);
-        assert_eq!(val, 2);
-        assert!(!shared);
+        let single = SingleDo::new(Duration::from_millis(1));
+        single.do_sync(|| 1);
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(single.do_sync(|| 2), (2, false));
     }
 }

@@ -376,7 +376,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::net::SocketAddr;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpSocket};
     use tokio::time::timeout;
 
     const DIRECT: &str = "hosts: {a.test: 127.0.0.1, b.test: 127.0.0.1}\nrules: ['DOMAIN,nowhere.test,REJECT', 'MATCH,DIRECT']\n";
@@ -385,8 +385,12 @@ mod tests {
     struct Browser(SendRequest<Body>);
 
     impl Browser {
+        /// DIRECT has its sockets at 127.0.0.1. A client there may get the port
+        /// of one, and is then taken for the core.
         async fn connect(proxy: SocketAddr) -> Self {
-            let stream = TcpStream::connect(proxy).await.unwrap();
+            let socket = TcpSocket::new_v4().unwrap();
+            socket.bind(([127, 0, 0, 2], 0).into()).unwrap();
+            let stream = socket.connect(proxy).await.unwrap();
             let (requests, connection) = handshake(TokioIo::new(stream)).await.unwrap();
             tokio::spawn(connection);
             Self(requests)
@@ -421,6 +425,7 @@ mod tests {
             let headers = [
                 ("Host", host.as_str()),
                 ("Proxy-Connection", "keep-alive"),
+                ("Proxy-Authorization", "Basic bWU6c2VjcmV0"),
                 ("Connection", "X-Hop, keep-alive"),
                 ("X-Hop", "1"),
                 ("X-End", "1"),
@@ -445,7 +450,8 @@ mod tests {
     async fn a_client_logs_in_once_per_connection() {
         let server = Server::start("ok").await;
         let url = server.url("/");
-        let config = "authentication: ['me:secret']\nrules: ['IN-USER,me,DIRECT', 'IN-USER,you,REJECT', 'MATCH,DIRECT']\n";
+        // Regression: an empty entry let everyone in who had no credentials.
+        let config = "authentication: ['', 'me:secret']\nrules: ['IN-USER,me,DIRECT', 'IN-USER,you,REJECT', 'MATCH,DIRECT']\n";
         let (proxy, manager) = start(Listener::Http, config).await;
         let engine = base64::engine::general_purpose::STANDARD;
         let as_user = |login: &str| format!("basic {}", engine.encode(login));

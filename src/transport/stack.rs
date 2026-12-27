@@ -21,7 +21,7 @@ use rand::seq::SliceRandom;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
-use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_rustls::client::TlsStream;
 
 use super::grpc::{self, GrpcStream};
@@ -29,7 +29,7 @@ use super::h2_transport::{self, H2Stream};
 use super::reality::{self, RealityConfig, RealityStream};
 use super::tls::{self, TlsOptions};
 use super::ws::{self, WsOptions, WsStream};
-use super::xhttp::{self, XHttpConfig};
+use super::xhttp::{self, XHttpConfig, XHttpStream};
 
 /// Generate `AsyncRead` + `AsyncWrite` for an enum whose every variant holds
 /// one stream, by delegating to the active variant.
@@ -129,7 +129,7 @@ pub enum Layered<S> {
     Ws(WsStream<S>),
     Grpc(GrpcStream),
     H2(H2Stream),
-    Xhttp(DuplexStream),
+    Xhttp(XHttpStream),
 }
 
 delegate_io!(Layered, Plain, Ws, Grpc, H2, Xhttp);

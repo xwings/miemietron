@@ -1,5 +1,5 @@
 ---
-eatmycode_version: "2.0.0"
+eatmycode_version: "3.0.0"
 ---
 # Routing Task Routes
 
@@ -11,6 +11,6 @@ Read when: selecting the owner for routing source or behavior changes.
 
 | Source paths / task trigger | Responsibility | Read next |
 | --- | --- | --- |
-| `src/dns/`; answers/cache/FakeIP/bootstrap | Resolution and mappings | [DNS](../modules/dns.md) |
-| `src/conn/`; metadata/routing/retry/relay, including `conn/udp.rs` queues | Connection integration and relay | [Connection](../modules/conn.md) |
-| `src/rules/`; parsing/matching/providers/geodata, lists in DNS and sniffer options | Sequential rule engine | [Rules](../modules/rules.md) |
+| `src/dns/`; answers, cache, FakeIP, hosts, nameservers | Resolution and mappings | [DNS](../modules/dns.md) |
+| `src/conn/`; metadata, retry, relay, UDP sessions, `/connections` | From inbound to outbound | [Connection](../modules/conn.md) |
+| `src/rules/`; parsing, matching, lists, geo databases, lists in DNS and sniffer options | Rule engine | [Rules](../modules/rules.md) |

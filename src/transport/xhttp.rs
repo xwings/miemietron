@@ -19,12 +19,10 @@ use once_cell::sync::Lazy;
 use rand::{Rng, RngCore};
 use std::cmp::min;
 use std::time::Duration;
-use tokio::io::{
-    split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf,
-};
+use tokio::io::{duplex, join, AsyncRead, AsyncReadExt, AsyncWrite, DuplexStream, Join};
 use tokio::time::{sleep_until, Instant};
 
-use super::h2_transport::{handshake, DEFAULT_STREAM_WINDOW};
+use super::h2_transport::{handshake, Answer, DEFAULT_STREAM_WINDOW};
 use crate::config::proxy::XHttpOpts;
 
 const DEFAULT_MAX_POST_BYTES: usize = 1_000_000;
@@ -509,24 +507,27 @@ impl XHttpConfig {
     }
 }
 
+/// What is read is the answer to the request for the download. What is written
+/// goes to a task that makes requests of it; when that gives up, writes fail.
+pub type XHttpStream = Join<Answer, DuplexStream>;
+
 /// Establish a mihomo-compatible XHTTP stream over an existing HTTP/2-capable
 /// transport. The caller must perform TLS first with ALPN forced to `h2`.
-pub async fn connect_h2<S>(stream: S, config: XHttpConfig) -> Result<DuplexStream>
+pub async fn connect_h2<S>(stream: S, config: XHttpConfig) -> Result<XHttpStream>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mut sender = handshake(stream, config.h2_stream_window).await?;
+    let (mut sender, open) = handshake(stream, config.h2_stream_window).await?;
 
-    let (client_stream, worker_stream) = tokio::io::duplex(STREAM_BUFFER_BYTES);
-    let (worker_read, worker_write) = split(worker_stream);
+    let (writer, written) = duplex(STREAM_BUFFER_BYTES);
 
-    match config.mode {
+    let download = match config.mode {
         Mode::StreamOne => {
             wait_ready(&mut sender).await?;
             let request = config.stream_request(config.uplink_method.clone(), None)?;
             let (response, upload) = sender.send_request(request, false)?;
-            spawn_stream_upload(worker_read, upload);
-            spawn_download(worker_write, response, "stream-one");
+            spawn_stream_upload(written, upload);
+            response
         }
         Mode::StreamUp => {
             let session = config.generate_session_id()?;
@@ -542,25 +543,25 @@ where
             let upload_request =
                 config.stream_request(config.uplink_method.clone(), Some(&session))?;
             let (upload_response, upload) = sender.send_request(upload_request, false)?;
-            spawn_stream_upload(worker_read, upload);
+            spawn_stream_upload(written, upload);
             spawn_response_drain(upload_response, "stream-up upload");
-            spawn_download(worker_write, download_response, "stream-up download");
+            download_response
         }
         Mode::PacketUp => {
             let session = config.generate_session_id()?;
             wait_ready(&mut sender).await?;
             let download_request = config.stream_request(Method::GET, Some(&session))?;
-            let (download_response, _) = sender.send_request(download_request, true)?;
+            let (download_response, download) = sender.send_request(download_request, true)?;
 
-            spawn_packet_upload(worker_read, sender, config, session);
-            spawn_download(worker_write, download_response, "packet-up download");
+            spawn_packet_upload(written, sender, config, session, download);
+            download_response
         }
-    }
+    };
 
-    Ok(client_stream)
+    Ok(join(Answer::new(download, open), writer))
 }
 
-fn spawn_stream_upload(mut reader: ReadHalf<DuplexStream>, mut upload: h2::SendStream<Bytes>) {
+fn spawn_stream_upload(mut reader: DuplexStream, mut upload: h2::SendStream<Bytes>) {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 32 * 1024];
         loop {
@@ -584,11 +585,15 @@ fn spawn_stream_upload(mut reader: ReadHalf<DuplexStream>, mut upload: h2::SendS
     });
 }
 
+/// Send what is written, a request for each part. `download` is a handle of the
+/// request for the other direction, which h2 cancels when the last one goes. At
+/// that the server ends the session, so this keeps one until all is sent.
 fn spawn_packet_upload(
-    mut reader: ReadHalf<DuplexStream>,
+    mut reader: DuplexStream,
     mut sender: h2::client::SendRequest<Bytes>,
     config: XHttpConfig,
     session: String,
+    download: h2::SendStream<Bytes>,
 ) {
     tokio::spawn(async move {
         let mut input = vec![0u8; 32 * 1024];
@@ -640,33 +645,7 @@ fn spawn_packet_upload(
             }
             seq += 1;
         }
-    });
-}
-
-fn spawn_download(
-    mut writer: WriteHalf<DuplexStream>,
-    response: h2::client::ResponseFuture,
-    label: &'static str,
-) {
-    tokio::spawn(async move {
-        let result: Result<()> = async {
-            let response = response.await?;
-            if !response.status().is_success() {
-                bail!("XHTTP {label} returned HTTP {}", response.status());
-            }
-            let mut body = response.into_body();
-            while let Some(chunk) = body.data().await {
-                let chunk = chunk?;
-                body.flow_control().release_capacity(chunk.len())?;
-                writer.write_all(&chunk).await?;
-            }
-            writer.shutdown().await?;
-            Ok(())
-        }
-        .await;
-        if let Err(error) = result {
-            tracing::debug!("XHTTP {label} failed: {error:#}");
-        }
+        drop(download);
     });
 }
 
@@ -1001,30 +980,36 @@ static DEFAULT_CHROME_HEADERS: Lazy<ChromeHeaders> = Lazy::new(|| {
 mod tests {
     use super::*;
     use http::header::REFERER;
-    use tokio::sync::{mpsc, oneshot};
-    use tokio::time::timeout;
+    use std::sync::Arc;
+    use tokio::io::AsyncWriteExt;
+    use tokio::sync::{mpsc, Notify};
+    use tokio::time::{sleep, timeout};
 
-    fn generic_config() -> XHttpConfig {
-        XHttpConfig::from_options(
-            Some(&XHttpOpts {
-                host: Some("edge.example.com".to_string()),
-                path: Some("/tunnel".to_string()),
-                mode: Some("auto".to_string()),
-                x_padding_bytes: Some("100".to_string()),
-                sc_min_posts_interval_ms: Some("1".to_string()),
-                ..XHttpOpts::default()
-            }),
-            "proxy.example.com",
-            false,
-        )
-        .unwrap()
+    /// What the `xhttp-opts` of a node lead to.
+    fn load(opts: &str, has_reality: bool) -> Result<XHttpConfig> {
+        let opts = crate::config::yaml::parse(opts).unwrap();
+        XHttpConfig::from_options(Some(&opts), "proxy.example.com", has_reality)
     }
 
+    fn generic_config() -> XHttpConfig {
+        let opts = "{host: edge.example.com, path: /tunnel, x-padding-bytes: 100, sc-min-posts-interval-ms: 1}";
+        load(opts, false).unwrap()
+    }
+
+    /// mihomo compat: transport/xhttp/config.go EffectiveMode.
     #[test]
-    fn auto_without_reality_is_packet_up() {
-        let config = generic_config();
-        assert_eq!(config.mode, Mode::PacketUp);
-        assert_eq!(config.path, "/tunnel/");
+    fn the_mode_depends_on_reality_if_it_is_not_given() {
+        for (opts, has_reality, mode) in [
+            ("{}", false, Some(Mode::PacketUp)),
+            ("mode: auto", true, Some(Mode::StreamOne)),
+            ("mode: packet-up", true, Some(Mode::PacketUp)),
+            ("mode: stream-one", false, Some(Mode::StreamOne)),
+            ("mode: stream-up", false, Some(Mode::StreamUp)),
+            ("mode: other", false, None),
+        ] {
+            let config = load(opts, has_reality);
+            assert_eq!(config.ok().map(|config| config.mode), mode, "{opts}");
+        }
     }
 
     #[test]
@@ -1061,24 +1046,14 @@ mod tests {
         assert_eq!(chrome_version(0, 0), 144);
     }
 
-    /// An XHTTP config whose only option is `max-receive-buffer-per-stream`.
-    fn receive_window_config(value: Option<&str>) -> Result<XHttpConfig> {
-        XHttpConfig::from_options(
-            Some(&XHttpOpts {
-                max_receive_buffer_per_stream: value.map(str::to_string),
-                ..XHttpOpts::default()
-            }),
-            "proxy.example.com",
-            false,
-        )
-    }
-
     /// mihomo compat: vless.go NewVless — `max-receive-buffer-per-stream`
     /// is 0 (Go's default window) to 2147483647 bytes.
     #[test]
     fn receive_window_option_is_validated_like_mihomo() {
-        let window =
-            |value: &str| receive_window_config(Some(value)).map(|config| config.h2_stream_window);
+        let window = |value: &str| {
+            let opts = format!("max-receive-buffer-per-stream: {value}");
+            load(&opts, false).map(|config| config.h2_stream_window)
+        };
         assert_eq!(generic_config().h2_stream_window, 4 << 20);
         assert_eq!(window("0").unwrap(), 4 << 20);
         assert_eq!(window("8388608").unwrap(), 8 << 20);
@@ -1092,85 +1067,137 @@ mod tests {
         assert!(window("8MiB").is_err());
     }
 
-    #[tokio::test]
-    async fn packet_up_round_trip_over_h2() {
-        let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
-        let (request_tx, mut request_rx) = mpsc::unbounded_channel();
-        let (download_tx, download_rx) = oneshot::channel::<h2::SendStream<Bytes>>();
+    async fn within<F: std::future::Future>(future: F) -> F::Output {
+        timeout(Duration::from_secs(2), future)
+            .await
+            .expect("timed out")
+    }
 
-        tokio::spawn(async move {
-            let mut connection = h2::server::handshake(server_io).await.unwrap();
-            let mut download_tx = Some(download_tx);
-            while let Some(result) = connection.accept().await {
-                let (request, mut respond) = result.unwrap();
-                let method = request.method().clone();
-                let path = request.uri().path().to_string();
-                let referer = request
-                    .headers()
-                    .get(REFERER)
-                    .unwrap()
-                    .to_str()
-                    .unwrap()
-                    .to_string();
-                if method == Method::GET {
-                    let response = http::Response::builder().status(200).body(()).unwrap();
-                    let send = respond.send_response(response, false).unwrap();
-                    download_tx.take().unwrap().send(send).unwrap();
-                } else {
-                    let request_tx = request_tx.clone();
-                    tokio::spawn(async move {
-                        let mut body = request.into_body();
-                        let mut payload = Vec::new();
-                        while let Some(chunk) = body.data().await {
-                            let chunk = chunk.unwrap();
-                            body.flow_control().release_capacity(chunk.len()).unwrap();
-                            payload.extend_from_slice(&chunk);
+    /// The server of one stream, for as long as its connection lasts. It says `reply`,
+    /// with an error if the download is to be refused, and ends that once it is read.
+    /// Before it breaks one off, it refuses the upload; once stuck, it reads no more of
+    /// that. What it gets it passes on, with the path and `Referer`, and nothing in
+    /// place of that when the client cancels the download.
+    async fn serve(
+        io: DuplexStream,
+        end: &'static str,
+        uploads: mpsc::UnboundedSender<(String, String, Bytes)>,
+        is_read: Arc<Notify>,
+    ) {
+        let header = |is_refusal: bool| {
+            let status = if is_refusal { 404 } else { 200 };
+            http::Response::builder().status(status).body(()).unwrap()
+        };
+        let mut connection = h2::server::handshake(io).await.unwrap();
+        // Whatever the mode, the first request is the one for the download.
+        let mut is_download = true;
+        while let Some(Ok((request, mut respond))) = connection.accept().await {
+            if std::mem::take(&mut is_download) {
+                let header = header(end == "refused");
+                let mut download = respond.send_response(header, false).unwrap();
+                let (is_read, uploads) = (is_read.clone(), uploads.clone());
+                tokio::spawn(async move {
+                    download.send_data("reply".into(), false).unwrap();
+                    tokio::select! {
+                        () = is_read.notified() => {}
+                        _ = poll_fn(|cx| download.poll_reset(cx)) => {
+                            let _ = uploads.send(Default::default());
+                            return;
                         }
-                        request_tx.send((path, referer, payload)).unwrap();
-                        let response = http::Response::builder().status(200).body(()).unwrap();
-                        respond.send_response(response, true).unwrap();
-                    });
+                    }
+                    match end {
+                        "broken off" => download.send_reset(h2::Reason::INTERNAL_ERROR),
+                        _ => download.send_data(Bytes::new(), true).unwrap(),
+                    }
+                });
+            }
+            let uploads = uploads.clone();
+            tokio::spawn(async move {
+                let path = request.uri().path().to_string();
+                let referer = request.headers()[REFERER].to_str().unwrap().to_string();
+                let mut body = request.into_body();
+                while let Some(Ok(data)) = body.data().await {
+                    let _ = body.flow_control().release_capacity(data.len());
+                    let _ = uploads.send((path.clone(), referer.clone(), data));
+                    match end {
+                        "broken off" => break,
+                        "stuck" => std::future::pending().await,
+                        // An upload needs time at the end, too.
+                        "abandoned" => sleep(Duration::from_millis(50)).await,
+                        _ => {}
+                    }
+                }
+                let _ = respond.send_response(header(end == "broken off"), true);
+            });
+        }
+    }
+
+    /// Regression: after a download that was refused or broke off the reader
+    /// waited for more, and in the end took what had come for all of it.
+    #[tokio::test(start_paused = true)]
+    async fn every_mode_carries_data_and_tells_how_the_download_ends() {
+        for mode in ["stream-one", "stream-up", "packet-up"] {
+            for end in ["complete", "broken off", "refused", "abandoned", "stuck"] {
+                let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                let (uploads, mut uploaded) = mpsc::unbounded_channel();
+                let is_read = Arc::new(Notify::new());
+                let server = tokio::spawn(serve(server_io, end, uploads, is_read.clone()));
+                let opts = format!("{{mode: {mode}, path: /tunnel, sc-min-posts-interval-ms: 1}}");
+                let config = load(&opts, false).unwrap();
+                let mut stream = within(connect_h2(client_io, config)).await.unwrap();
+                // As long as somebody has it, it may be idle.
+                let idle = Duration::from_secs(2);
+                sleep(idle).await;
+
+                let mut reply = [0; 5];
+                if end != "refused" {
+                    within(stream.write_all(b"request")).await.unwrap();
+                    let (path, referer, data) = within(uploaded.recv()).await.unwrap();
+                    assert!(path.starts_with("/tunnel/"), "{mode}: {path}");
+                    assert_eq!(path.ends_with("/0"), mode == "packet-up", "{path}");
+                    assert!(referer.contains("?x_padding="));
+                    assert_eq!(&data[..], b"request", "{mode}");
+                    if ["abandoned", "stuck"].contains(&end) {
+                        within(stream.write_all(&[0; 100_000])).await.unwrap();
+                        drop(stream);
+                        // The connection goes with it, whatever the server does.
+                        within(server).await.unwrap();
+                        // mihomo compat: only PacketUpWriter sends what is left, and
+                        // server.go ends the session when the download is cancelled.
+                        if (mode, end) == ("packet-up", "abandoned") {
+                            let arrived = std::iter::from_fn(|| uploaded.try_recv().ok());
+                            let lengths = arrived.map(|(_, _, data)| data.len());
+                            let rest: usize = lengths.take_while(|length| *length > 0).sum();
+                            assert_eq!(rest, 100_000);
+                        }
+                        continue;
+                    }
+                    if end == "complete" {
+                        within(stream.shutdown()).await.unwrap();
+                        // `packet-up` has no way to tell the server.
+                        if mode != "packet-up" {
+                            let (_, _, data) = within(uploaded.recv()).await.unwrap();
+                            assert!(data.is_empty(), "{mode}: {data:?}");
+                        }
+                    }
+                    within(stream.read_exact(&mut reply)).await.unwrap();
+                    assert_eq!(&reply, b"reply", "{mode}");
+                    if end == "broken off" && mode != "stream-one" {
+                        // At the latest the next piece tells that the upload is refused.
+                        let _ = within(stream.write_all(b"more")).await;
+                        sleep(Duration::from_secs(1)).await;
+                        within(stream.write_all(b"more")).await.unwrap_err();
+                    }
+                    sleep(idle).await;
+                    is_read.notify_one();
+                }
+                // Reading again tells the same.
+                for _ in 0..2 {
+                    let read = within(stream.read(&mut reply)).await.ok();
+                    assert_eq!(read, (end == "complete").then_some(0), "{mode}, {end}");
                 }
             }
-        });
-
-        let mut stream = timeout(
-            Duration::from_secs(2),
-            connect_h2(client_io, generic_config()),
-        )
-        .await
-        .expect("XHTTP connect timed out")
-        .unwrap();
-        timeout(
-            Duration::from_secs(2),
-            stream.write_all(b"vless request and payload"),
-        )
-        .await
-        .expect("XHTTP write timed out")
-        .unwrap();
-
-        let (path, referer, payload) = timeout(Duration::from_secs(2), request_rx.recv())
-            .await
-            .expect("packet-up POST timed out")
-            .unwrap();
-        assert!(path.starts_with("/tunnel/"));
-        assert!(path.ends_with("/0"));
-        assert!(referer.contains("?x_padding="));
-        assert_eq!(payload, b"vless request and payload");
-
-        let mut download = timeout(Duration::from_secs(2), download_rx)
-            .await
-            .expect("download GET timed out")
-            .unwrap();
-        download
-            .send_data(Bytes::from_static(b"\x00\x00reply"), true)
-            .unwrap();
-        let mut response = [0u8; 7];
-        timeout(Duration::from_secs(2), stream.read_exact(&mut response))
-            .await
-            .expect("XHTTP download timed out")
-            .unwrap();
-        assert_eq!(&response, b"\x00\x00reply");
+        }
     }
 
     /// One raw HTTP/2 frame: type, stream ID, payload.
@@ -1189,16 +1216,16 @@ mod tests {
     /// Go's 4 MiB when unset; Go then grants the connection 1 GiB more.
     #[tokio::test]
     async fn h2_client_announces_go_receive_windows() {
-        for (configured, stream_window) in [(None, 4u32 << 20), (Some("16777216"), 16 << 20)] {
-            let config = receive_window_config(configured).unwrap();
+        for (configured, stream_window) in [
+            ("{}", 4u32 << 20),
+            ("max-receive-buffer-per-stream: 16777216", 16 << 20),
+        ] {
+            let config = load(configured, false).unwrap();
             let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
             let client = tokio::spawn(connect_h2(client_io, config));
 
             let mut preface = [0u8; 24];
-            timeout(Duration::from_secs(2), server_io.read_exact(&mut preface))
-                .await
-                .expect("client preface timed out")
-                .unwrap();
+            within(server_io.read_exact(&mut preface)).await.unwrap();
             assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
 
             let (kind, stream_id, settings) = read_frame(&mut server_io).await;
@@ -1209,7 +1236,7 @@ mod tests {
                 .map(|setting| u32::from_be_bytes(setting[2..].try_into().unwrap()));
             assert_eq!(initial_window, Some(stream_window), "{configured:?}");
 
-            let increment = timeout(Duration::from_secs(2), async {
+            let increment = within(async {
                 loop {
                     let (kind, stream_id, payload) = read_frame(&mut server_io).await;
                     if (kind, stream_id) == (0x8, 0) {
@@ -1217,8 +1244,7 @@ mod tests {
                     }
                 }
             })
-            .await
-            .expect("connection WINDOW_UPDATE timed out");
+            .await;
             assert_eq!(increment, 1 << 30);
             client.abort();
         }
@@ -1244,9 +1270,8 @@ mod tests {
             let mut download = respond
                 .send_response(http::Response::new(()), false)
                 .unwrap();
-            // 2.5 MiB of 64-byte frames. Past the 256 KiB the relay buffer
-            // takes, each unread frame is charged 192 bytes: the budget runs
-            // out after about 22,000 of them.
+            // 2.5 MiB of 64-byte frames. Each unread one is charged 192 bytes:
+            // the budget runs out after about 22,000 of them.
             for _ in 0..40_000 {
                 if download
                     .send_data(Bytes::from_static(&[0; 64]), false)

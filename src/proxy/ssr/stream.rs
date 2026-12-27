@@ -490,112 +490,29 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncWrite for SsrStream<T> {
 mod tests {
     use super::*;
 
+    /// The ciphertexts are from OpenSSL, whose key for `rc4-md5` is the MD5 of
+    /// key and IV.
     #[test]
-    fn cipher_from_name() {
-        assert_eq!(
-            SsrCipher::from_name("aes-256-cfb"),
-            Some(SsrCipher::Aes256Cfb)
-        );
-        assert_eq!(
-            SsrCipher::from_name("aes-128-cfb"),
-            Some(SsrCipher::Aes128Cfb)
-        );
-        assert_eq!(
-            SsrCipher::from_name("chacha20-ietf"),
-            Some(SsrCipher::ChaCha20Ietf)
-        );
-        assert_eq!(SsrCipher::from_name("rc4-md5"), Some(SsrCipher::Rc4Md5));
-        assert_eq!(SsrCipher::from_name("none"), Some(SsrCipher::None));
-        assert_eq!(SsrCipher::from_name("unknown"), None);
-    }
-
-    #[test]
-    fn cipher_key_iv_lengths() {
-        assert_eq!(SsrCipher::Aes256Cfb.key_len(), 32);
-        assert_eq!(SsrCipher::Aes256Cfb.iv_len(), 16);
-        assert_eq!(SsrCipher::Aes128Cfb.key_len(), 16);
-        assert_eq!(SsrCipher::Aes128Cfb.iv_len(), 16);
-        assert_eq!(SsrCipher::ChaCha20Ietf.key_len(), 32);
-        assert_eq!(SsrCipher::ChaCha20Ietf.iv_len(), 12);
-        assert_eq!(SsrCipher::Rc4Md5.key_len(), 16);
-        assert_eq!(SsrCipher::Rc4Md5.iv_len(), 16);
-        assert_eq!(SsrCipher::None.key_len(), 0);
-        assert_eq!(SsrCipher::None.iv_len(), 0);
-    }
-
-    #[test]
-    fn evp_bytes_to_key_works() {
-        let key = evp_bytes_to_key(b"password", 32);
-        assert_eq!(key.len(), 32);
-    }
-
-    #[test]
-    fn rc4_encrypt_decrypt() {
-        let key = b"test-key-12345";
-        let plaintext = b"Hello, world! This is a test of RC4 encryption.";
-
-        let mut data = plaintext.to_vec();
-        let mut rc4 = Rc4State::new(key);
-        rc4.apply(&mut data);
-        assert_ne!(&data, plaintext);
-
-        // Decrypt (apply again with a fresh cipher)
-        let mut rc4_dec = Rc4State::new(key);
-        rc4_dec.apply(&mut data);
-        assert_eq!(&data, plaintext);
-    }
-
-    #[test]
-    fn aes_cfb_encrypt_decrypt() {
-        let key = [0x42u8; 32];
-        let iv = [0x01u8; 16];
-        let plaintext = b"AES-256-CFB test data for SSR stream cipher";
-
-        let mut data = plaintext.to_vec();
-        let mut enc = CipherInstance::new_encrypt(SsrCipher::Aes256Cfb, &key, &iv);
-        enc.apply(&mut data);
-        assert_ne!(&data[..], &plaintext[..]);
-
-        let mut dec = CipherInstance::new_decrypt(SsrCipher::Aes256Cfb, &key, &iv);
-        dec.apply(&mut data);
-        assert_eq!(&data[..], &plaintext[..]);
-    }
-
-    #[test]
-    fn chacha20_ietf_encrypt_decrypt() {
-        let key = [0xABu8; 32];
-        let iv = [0x01u8; 12];
-        let plaintext = b"ChaCha20-IETF test data for SSR";
-
-        let mut data = plaintext.to_vec();
-        let mut enc = CipherInstance::new_encrypt(SsrCipher::ChaCha20Ietf, &key, &iv);
-        enc.apply(&mut data);
-        assert_ne!(&data[..], &plaintext[..]);
-
-        let mut dec = CipherInstance::new_decrypt(SsrCipher::ChaCha20Ietf, &key, &iv);
-        dec.apply(&mut data);
-        assert_eq!(&data[..], &plaintext[..]);
-    }
-
-    #[test]
-    fn none_cipher_passthrough() {
-        let plaintext = b"this should not change";
-        let mut data = plaintext.to_vec();
-        let mut enc = CipherInstance::new_encrypt(SsrCipher::None, &[], &[]);
-        enc.apply(&mut data);
-        assert_eq!(&data[..], &plaintext[..]);
-    }
-
-    #[test]
-    fn rc4_md5_key_derivation() {
-        let key = b"password";
-        let iv = [0x01u8; 16];
-        let derived = rc4_md5_key(key, &iv);
-        assert_eq!(derived.len(), 16);
-
-        // Different IV should give different key.
-        let iv2 = [0x02u8; 16];
-        let derived2 = rc4_md5_key(key, &iv2);
-        assert_ne!(derived, derived2);
+    fn known_answers_by_cipher_name() {
+        let text = b"twenty bytes of text";
+        let key: Vec<u8> = (0x10..0x30).collect();
+        let iv: Vec<u8> = (0xf0..=0xff).collect();
+        for (name, ciphertext) in [
+            ("none", "7477656e7479206279746573206f662074657874"),
+            ("plain", "7477656e7479206279746573206f662074657874"),
+            ("table", "7477656e7479206279746573206f662074657874"),
+            ("aes-128-cfb", "60c4b15a8fb6e3115774e37ec55ee600d08318ba"),
+            ("aes-256-cfb", "25022366b11d8b858783dc2f05788cc15a56cd79"),
+            ("chacha20-ietf", "c6dae930deaa16d396473952d96f70539cd5d1df"),
+            ("rc4-md5", "f5a3f960fd5082e97b13a2697644ef6982c23cdf"),
+        ] {
+            let cipher = SsrCipher::from_name(name).expect(name);
+            let (key, iv) = (&key[..cipher.key_len()], &iv[..cipher.iv_len()]);
+            let mut data = text.to_vec();
+            CipherInstance::new_encrypt(cipher, key, iv).apply(&mut data);
+            assert_eq!(hex::encode(&data), ciphertext, "{name}");
+            CipherInstance::new_decrypt(cipher, key, iv).apply(&mut data);
+            assert_eq!(data, text, "{name}");
+        }
     }
 }

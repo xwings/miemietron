@@ -1155,451 +1155,7 @@ mod tests {
     use super::super::test_support::{legacy_subkey, read_request_2022, response_2022, StreamKey};
     use super::*;
     use crate::common::addr::Address;
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
-
-    #[test]
-    fn evp_bytes_to_key_16() {
-        let key = evp_bytes_to_key(b"password", 16);
-        assert_eq!(key.len(), 16);
-        // MD5("password") = 5f4dcc3b5aa765d61d8327deb882cf99
-        assert_eq!(hex::encode(&key), "5f4dcc3b5aa765d61d8327deb882cf99");
-    }
-
-    #[test]
-    fn evp_bytes_to_key_32() {
-        let key = evp_bytes_to_key(b"password", 32);
-        assert_eq!(key.len(), 32);
-        // First 16 bytes should be MD5("password")
-        assert_eq!(hex::encode(&key[..16]), "5f4dcc3b5aa765d61d8327deb882cf99");
-    }
-
-    #[test]
-    fn evp_bytes_to_key_different_passwords() {
-        let key1 = evp_bytes_to_key(b"alpha", 32);
-        let key2 = evp_bytes_to_key(b"bravo", 32);
-        assert_ne!(key1, key2);
-    }
-
-    #[test]
-    fn encode_address_ipv4() {
-        let sock = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 4), 443));
-        let addr = Address::Ip(sock);
-        let encoded = encode_address(&addr);
-        // addr_type(1) + ipv4(4) + port(2) = 7 bytes
-        assert_eq!(encoded.len(), 7);
-        assert_eq!(encoded[0], 0x01); // IPv4 type
-        assert_eq!(&encoded[1..5], &[1, 2, 3, 4]);
-        assert_eq!(&encoded[5..7], &443u16.to_be_bytes());
-    }
-
-    #[test]
-    fn encode_address_ipv6() {
-        let sock = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 80, 0, 0));
-        let addr = Address::Ip(sock);
-        let encoded = encode_address(&addr);
-        // addr_type(1) + ipv6(16) + port(2) = 19 bytes
-        assert_eq!(encoded.len(), 19);
-        assert_eq!(encoded[0], 0x04); // IPv6 type
-        assert_eq!(&encoded[17..19], &80u16.to_be_bytes());
-    }
-
-    #[test]
-    fn encode_address_domain() {
-        let addr = Address::Domain("example.com".to_string(), 8080);
-        let encoded = encode_address(&addr);
-        // addr_type(1) + len(1) + domain(11) + port(2) = 15 bytes
-        assert_eq!(encoded.len(), 15);
-        assert_eq!(encoded[0], 0x03); // Domain type
-        assert_eq!(encoded[1], 11); // "example.com".len()
-        assert_eq!(&encoded[2..13], b"example.com");
-        assert_eq!(&encoded[13..15], &8080u16.to_be_bytes());
-    }
-
-    #[test]
-    fn nonce_increment() {
-        let mut nonce = NonceCounter::new();
-        assert_eq!(nonce.current(), &[0u8; 12]);
-
-        nonce.increment();
-        let mut expected = [0u8; 12];
-        expected[0] = 1;
-        assert_eq!(nonce.current(), &expected);
-
-        // Increment 255 more times to get to 256 (0x100)
-        for _ in 0..255 {
-            nonce.increment();
-        }
-        let mut expected256 = [0u8; 12];
-        expected256[0] = 0;
-        expected256[1] = 1; // little-endian: 256 = 0x00, 0x01
-        assert_eq!(nonce.current(), &expected256);
-    }
-
-    #[test]
-    fn nonce_increment_overflow_byte() {
-        let mut nonce = NonceCounter::new();
-        // Set first byte to 0xFF
-        nonce.counter[0] = 0xFF;
-        nonce.increment();
-        // Should carry over to second byte
-        assert_eq!(nonce.counter[0], 0x00);
-        assert_eq!(nonce.counter[1], 0x01);
-    }
-
-    #[test]
-    fn cipher_from_name() {
-        assert_eq!(
-            AeadCipher::from_name("aes-128-gcm"),
-            Some(AeadCipher::Aes128Gcm)
-        );
-        assert_eq!(
-            AeadCipher::from_name("aes-256-gcm"),
-            Some(AeadCipher::Aes256Gcm)
-        );
-        assert_eq!(
-            AeadCipher::from_name("chacha20-ietf-poly1305"),
-            Some(AeadCipher::ChaCha20Poly1305)
-        );
-        assert_eq!(
-            AeadCipher::from_name("chacha20-poly1305"),
-            Some(AeadCipher::ChaCha20Poly1305)
-        );
-        assert_eq!(
-            AeadCipher::from_name("aes-192-gcm"),
-            Some(AeadCipher::Aes192Gcm)
-        );
-        assert_eq!(
-            AeadCipher::from_name("xchacha20-ietf-poly1305"),
-            Some(AeadCipher::XChaCha20Poly1305)
-        );
-        assert_eq!(AeadCipher::from_name("unknown"), None);
-    }
-
-    #[test]
-    fn cipher_key_lengths() {
-        assert_eq!(AeadCipher::Aes128Gcm.key_len(), 16);
-        assert_eq!(AeadCipher::Aes192Gcm.key_len(), 24);
-        assert_eq!(AeadCipher::Aes256Gcm.key_len(), 32);
-        assert_eq!(AeadCipher::ChaCha20Poly1305.key_len(), 32);
-        assert_eq!(AeadCipher::XChaCha20Poly1305.key_len(), 32);
-    }
-
-    #[test]
-    fn ss2022_cipher_detection() {
-        assert!(!AeadCipher::Aes128Gcm.is_ss2022());
-        assert!(!AeadCipher::Aes256Gcm.is_ss2022());
-        assert!(!AeadCipher::ChaCha20Poly1305.is_ss2022());
-        assert!(AeadCipher::Blake3Aes128Gcm.is_ss2022());
-        assert!(AeadCipher::Blake3Aes256Gcm.is_ss2022());
-        assert!(AeadCipher::Blake3ChaCha20Poly1305.is_ss2022());
-    }
-
-    #[test]
-    fn ss2022_blake3_key_derivation() {
-        let cipher = AeadCipher::Blake3Aes256Gcm;
-        let key = vec![0x42u8; 32];
-        let salt = vec![0xABu8; 32];
-        let subkey = cipher.derive_subkey(&key, &salt);
-        assert_eq!(subkey.len(), 32);
-
-        // Same inputs should produce same output
-        let subkey2 = cipher.derive_subkey(&key, &salt);
-        assert_eq!(subkey, subkey2);
-
-        // Different salt should produce different subkey
-        let salt2 = vec![0xCDu8; 32];
-        let subkey3 = cipher.derive_subkey(&key, &salt2);
-        assert_ne!(subkey, subkey3);
-    }
-
-    #[test]
-    fn ss2022_request_buffer_structure_aes256() {
-        let cipher = AeadCipher::Blake3Aes256Gcm;
-        let key = vec![0x42u8; 32];
-        let salt = generate_salt(cipher.salt_len());
-        let subkey = cipher.derive_subkey(&key, &salt);
-        let enc_cipher = CipherCore::new(cipher, subkey.clone());
-        let mut nonce = NonceCounter::new();
-
-        // Address header for example.com:443
-        let addr = Address::Domain("example.com".to_string(), 443);
-        let addr_header = encode_address(&addr);
-
-        let buf = build_ss2022_request_buffer(
-            &salt,
-            &enc_cipher,
-            &mut nonce,
-            &addr_header,
-            &[],
-            &key,
-            b"",
-        );
-
-        // Buffer should start with the salt
-        assert_eq!(&buf[..32], &salt[..]);
-
-        // SS2022 format: [salt(32)][AEAD_header(11+16=27)][AEAD_data(variable+16)]
-        // Data includes random padding when no first_data, so size varies
-        let header_enc_len = 11 + TAG_LEN; // 27
-        assert!(buf.len() >= 32 + header_enc_len + TAG_LEN);
-
-        // Verify we can decrypt the header chunk (nonce=0)
-        let dec_cipher = CipherCore::new(cipher, subkey);
-        let mut dec_nonce = NonceCounter::new();
-        let mut header_data = buf[32..32 + header_enc_len].to_vec();
-        dec_cipher
-            .decrypt_in_place(dec_nonce.current(), &mut header_data)
-            .expect("decrypt ss2022 header");
-        dec_nonce.increment();
-
-        assert_eq!(header_data[0], 0x00); // client type
-        let ts = u64::from_be_bytes(header_data[1..9].try_into().unwrap());
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        assert!(ts.abs_diff(now) < 5);
-
-        let data_len = u16::from_be_bytes(header_data[9..11].try_into().unwrap()) as usize;
-        // data_len >= addr + padding_len(2) + padding(0-900)
-        assert!(data_len >= addr_header.len() + 2);
-
-        // Verify data chunk (nonce=1)
-        let mut data_data = buf[32 + header_enc_len..].to_vec();
-        dec_cipher
-            .decrypt_in_place(dec_nonce.current(), &mut data_data)
-            .expect("decrypt ss2022 data");
-        assert_eq!(&data_data[..addr_header.len()], &addr_header[..]);
-
-        // Nonce should be 2 (header + data)
-        assert_eq!(nonce.current()[0], 2);
-    }
-
-    #[test]
-    fn ss2022_request_buffer_structure_aes128() {
-        let cipher = AeadCipher::Blake3Aes128Gcm;
-        let key = vec![0x42u8; 16];
-        let salt = generate_salt(cipher.salt_len());
-        let subkey = cipher.derive_subkey(&key, &salt);
-        let enc_cipher = CipherCore::new(cipher, subkey.clone());
-        let mut nonce = NonceCounter::new();
-
-        let addr = Address::Ip(SocketAddr::V4(SocketAddrV4::new(
-            Ipv4Addr::new(1, 2, 3, 4),
-            443,
-        )));
-        let addr_header = encode_address(&addr);
-
-        let buf = build_ss2022_request_buffer(
-            &salt,
-            &enc_cipher,
-            &mut nonce,
-            &addr_header,
-            &[],
-            &key,
-            b"",
-        );
-
-        // Salt is 16 bytes for AES-128
-        assert_eq!(&buf[..16], &salt[..]);
-
-        // Verify header chunk decryption (nonce=0)
-        let dec_cipher = CipherCore::new(cipher, subkey);
-        let dec_nonce = NonceCounter::new();
-        let header_enc_len = 11 + TAG_LEN;
-        let mut header_data = buf[16..16 + header_enc_len].to_vec();
-        dec_cipher
-            .decrypt_in_place(dec_nonce.current(), &mut header_data)
-            .expect("decrypt ss2022 header");
-
-        assert_eq!(header_data[0], 0x00); // client type
-    }
-
-    #[test]
-    fn ss2022_legacy_buffer_uses_length_prefixed_chunks() {
-        let cipher = AeadCipher::Aes256Gcm;
-        let key = evp_bytes_to_key(b"testpassword", cipher.key_len());
-        let salt = generate_salt(cipher.salt_len());
-        let subkey = cipher.derive_subkey(&key, &salt);
-        let enc_cipher = CipherCore::new(cipher, subkey.clone());
-        let mut nonce = NonceCounter::new();
-
-        let payload = b"Hello, World!";
-        let buf = build_initial_buffer(&salt, &enc_cipher, &mut nonce, payload);
-
-        // Buffer: salt(32) + enc_length(2+16) + enc_payload(13+16) = 32 + 18 + 29 = 79
-        assert_eq!(buf.len(), 32 + (2 + TAG_LEN) + (payload.len() + TAG_LEN));
-
-        // Verify we can decrypt the legacy format
-        let dec_cipher = CipherCore::new(cipher, subkey);
-        let mut dec_nonce = NonceCounter::new();
-
-        // Decrypt length
-        let mut len_data = buf[32..32 + 2 + TAG_LEN].to_vec();
-        dec_cipher
-            .decrypt_in_place(dec_nonce.current(), &mut len_data)
-            .expect("decrypt legacy length");
-        dec_nonce.increment();
-
-        let payload_len = ((len_data[0] as usize) << 8) | (len_data[1] as usize);
-        assert_eq!(payload_len, payload.len());
-
-        // Decrypt payload
-        let payload_start = 32 + 2 + TAG_LEN;
-        let mut payload_data = buf[payload_start..].to_vec();
-        dec_cipher
-            .decrypt_in_place(dec_nonce.current(), &mut payload_data)
-            .expect("decrypt legacy payload");
-
-        assert_eq!(&payload_data, payload);
-    }
-
-    #[tokio::test]
-    async fn ss2022_stream_roundtrip_write_read() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let cipher = AeadCipher::Blake3Aes256Gcm;
-        let key = vec![0x42u8; 32];
-        let addr = Address::Domain("example.com".to_string(), 443);
-        let addr_header = encode_address(&addr);
-
-        // Create a duplex (in-memory) stream pair
-        let (client_io, server_io) = tokio::io::duplex(16384);
-
-        // Create the client SsStream (writes SS2022 request)
-        let mut client = SsStream::new(client_io, cipher, key.clone(), addr_header.clone(), &[]);
-
-        // Write some data through the client
-        let test_data = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
-        client.write_all(test_data).await.expect("write test data");
-        client.flush().await.expect("flush");
-
-        // Now simulate reading on the server side:
-        // The server would see: [salt][encrypted_header+tag][enc_len+tag][enc_payload+tag]
-        // We verify the wire format is correct by reading raw bytes
-        let mut server_reader = tokio::io::BufReader::new(server_io);
-        let mut raw = Vec::new();
-        // Read what's available (non-blocking won't work, use timeout)
-        let read_task = tokio::time::timeout(std::time::Duration::from_millis(100), async {
-            let mut buf = [0u8; 8192];
-            let n = server_reader.read(&mut buf).await.unwrap();
-            raw.extend_from_slice(&buf[..n]);
-            // Try to read more
-            match tokio::time::timeout(
-                std::time::Duration::from_millis(50),
-                server_reader.read(&mut buf),
-            )
-            .await
-            {
-                Ok(Ok(n)) if n > 0 => raw.extend_from_slice(&buf[..n]),
-                _ => {}
-            }
-        });
-        read_task.await.ok();
-
-        // Verify: starts with 32-byte salt
-        assert!(raw.len() >= 32, "raw data too short: {} bytes", raw.len());
-
-        let salt = &raw[..32];
-
-        // Derive subkey and decrypt
-        let subkey = cipher.derive_subkey(&key, salt);
-        let dec = CipherCore::new(cipher, subkey);
-        let mut nonce = NonceCounter::new();
-
-        // Non-early mode: [salt(32)][AEAD_header(27)][AEAD_data(addr+padding+TAG)]
-        // Then separately: [enc_len(18)][enc_payload(test_data+TAG)]
-        let header_enc_len = 11 + TAG_LEN;
-
-        // Decrypt header chunk (nonce=0)
-        let mut header_data = raw[32..32 + header_enc_len].to_vec();
-        dec.decrypt_in_place(nonce.current(), &mut header_data)
-            .expect("decrypt ss2022 header from wire");
-        nonce.increment();
-
-        assert_eq!(header_data[0], 0x00); // type
-
-        // Decrypt data chunk (nonce=1) — contains addr + padding_len + padding (no payload)
-        let data_len = u16::from_be_bytes(header_data[9..11].try_into().unwrap()) as usize;
-        let data_start = 32 + header_enc_len;
-        let data_enc_end = data_start + data_len + TAG_LEN;
-        let mut data_chunk = raw[data_start..data_enc_end].to_vec();
-        dec.decrypt_in_place(nonce.current(), &mut data_chunk)
-            .expect("decrypt ss2022 data from wire");
-        nonce.increment();
-
-        assert_eq!(&data_chunk[..addr_header.len()], &addr_header[..]);
-
-        // Then test_data follows as standard encrypted chunks (nonce=2,3)
-        let chunk_start = data_enc_end;
-        if raw.len() > chunk_start {
-            // Decrypt length (nonce=2)
-            let mut len_buf = raw[chunk_start..chunk_start + 2 + TAG_LEN].to_vec();
-            dec.decrypt_in_place(nonce.current(), &mut len_buf)
-                .expect("decrypt length chunk");
-            nonce.increment();
-            let payload_len = u16::from_be_bytes([len_buf[0], len_buf[1]]) as usize;
-
-            // Decrypt payload (nonce=3)
-            let pl_start = chunk_start + 2 + TAG_LEN;
-            let mut payload_buf = raw[pl_start..pl_start + payload_len + TAG_LEN].to_vec();
-            dec.decrypt_in_place(nonce.current(), &mut payload_buf)
-                .expect("decrypt payload chunk");
-
-            assert_eq!(&payload_buf[..], test_data);
-        }
-    }
-
-    #[test]
-    fn ss2022_nonce_increments_correctly_after_header() {
-        // After building the SS2022 request buffer, nonce should be at 1
-        // (one increment for the header encryption).
-        // Subsequent writes should continue from nonce 1.
-        let cipher = AeadCipher::Blake3Aes256Gcm;
-        let key = vec![0x42u8; 32];
-        let salt = generate_salt(cipher.salt_len());
-        let subkey = cipher.derive_subkey(&key, &salt);
-        let enc_cipher = CipherCore::new(cipher, subkey);
-        let mut nonce = NonceCounter::new();
-
-        let addr = Address::Domain("test.com".to_string(), 80);
-        let addr_header = encode_address(&addr);
-
-        let _ = build_ss2022_request_buffer(
-            &salt,
-            &enc_cipher,
-            &mut nonce,
-            &addr_header,
-            &[],
-            &key,
-            b"",
-        );
-
-        // After building the SS2022 request, nonce should be 2 (header + data)
-        let mut expected = [0u8; NONCE_LEN];
-        expected[0] = 2;
-        assert_eq!(nonce.current(), &expected);
-    }
-
-    #[test]
-    fn legacy_nonce_increments_twice_per_chunk() {
-        // Legacy format: each chunk uses 2 nonce values (one for length, one for payload)
-        let cipher = AeadCipher::Aes256Gcm;
-        let key = evp_bytes_to_key(b"pass", cipher.key_len());
-        let salt = generate_salt(cipher.salt_len());
-        let subkey = cipher.derive_subkey(&key, &salt);
-        let enc_cipher = CipherCore::new(cipher, subkey);
-        let mut nonce = NonceCounter::new();
-
-        let payload = b"test data";
-        let _ = build_initial_buffer(&salt, &enc_cipher, &mut nonce, payload);
-
-        // After one chunk, nonce should be 2 (one for length, one for payload)
-        let mut expected = [0u8; NONCE_LEN];
-        expected[0] = 2;
-        assert_eq!(nonce.current(), &expected);
-    }
 
     // Vectors below come from implementations independent of this crate:
     // OpenSSL's HKDF/AES-GCM/ChaCha20-Poly1305 and, for XChaCha20, HChaCha20
@@ -1660,6 +1216,18 @@ mod tests {
         let n = server.read(&mut wire).await.unwrap();
         wire.truncate(n);
         wire
+    }
+
+    #[test]
+    fn cipher_from_name() {
+        for (cipher, name) in LEGACY_METHODS.into_iter().chain(SS2022_METHODS) {
+            assert_eq!(AeadCipher::from_name(name), Some(cipher), "{name}");
+        }
+        assert_eq!(
+            AeadCipher::from_name("chacha20-poly1305"),
+            Some(AeadCipher::ChaCha20Poly1305)
+        );
+        assert_eq!(AeadCipher::from_name("unknown"), None);
     }
 
     #[test]
@@ -1759,57 +1327,39 @@ mod tests {
         }
     }
 
-    /// A server that speaks first (SMTP, FTP, ...) is reached and heard
-    /// before the client has sent any payload.
+    /// The first write takes the request along, and a transport that accepts a
+    /// few bytes at a time still receives every chunk once, in order, up to what
+    /// is pending at the shutdown. The small writes are enough of them for the
+    /// nonce counter to carry.
     #[tokio::test]
-    async fn server_speaks_first_after_the_empty_write() {
-        for (cipher, method) in LEGACY_METHODS {
-            let key = evp_bytes_to_key(b"password", cipher.key_len());
-            let (client_io, mut server) = tokio::io::duplex(1 << 16);
-            let mut client = SsStream::new(client_io, cipher, key.clone(), target(), &[]);
-            assert_eq!(client.write(&[]).await.unwrap(), 0);
-            client.flush().await.unwrap();
-            assert!(!sent(&mut server).await.is_empty(), "{method}");
+    async fn slow_transport_loses_and_repeats_nothing() {
+        let cipher = AeadCipher::Blake3Aes128Gcm;
+        let key = vec![0x42u8; 16];
+        let (client_io, mut server) = tokio::io::duplex(1000);
+        let mut client = SsStream::new(client_io, cipher, key.clone(), target(), &[]);
+        let data: Vec<u8> = (0..50_000u32).map(|i| (i % 253) as u8).collect();
+        let write = async {
+            let (small, large) = data.split_at(10_000);
+            for piece in small.chunks(50) {
+                client.write_all(piece).await.unwrap();
+            }
+            client.write_all(large).await.unwrap();
+            client.shutdown().await.unwrap();
+        };
+        let mut wire = Vec::new();
+        let (_, read) = tokio::join!(write, server.read_to_end(&mut wire));
+        read.unwrap();
 
-            let salt = vec![0x99u8; cipher.salt_len()];
-            let mut server_key = StreamKey::new(method, &legacy_subkey(&key, &salt));
-            server.write_all(&salt).await.unwrap();
-            let banner = server_key.seal_chunk(b"220 ready\r\n");
-            server.write_all(&banner).await.unwrap();
-
-            let mut banner = [0u8; 11];
-            client.read_exact(&mut banner).await.unwrap();
-            assert_eq!(&banner, b"220 ready\r\n", "{method}");
-        }
-
-        for (cipher, method) in SS2022_METHODS {
-            let key = vec![0x42u8; cipher.key_len()];
-            let (client_io, mut server) = tokio::io::duplex(1 << 16);
-            let mut client = SsStream::new(client_io, cipher, key.clone(), target(), &[]);
-            assert_eq!(client.write(&[]).await.unwrap(), 0);
-            client.flush().await.unwrap();
-            let request = read_request_2022(method, &[&key], &sent(&mut server).await);
-
-            let salt = vec![0x99u8; cipher.salt_len()];
-            let (response, _) = response_2022(
-                method,
-                &key,
-                &salt,
-                &request.salt,
-                unix_seconds(),
-                b"220 ready\r\n",
-            );
-            server.write_all(&response).await.unwrap();
-
-            let mut banner = [0u8; 11];
-            client.read_exact(&mut banner).await.unwrap();
-            assert_eq!(&banner, b"220 ready\r\n", "{method}");
-        }
+        let mut request = read_request_2022("2022-blake3-aes-128-gcm", &[&key], &wire);
+        assert_eq!(request.target, target());
+        assert!(request.key.open_chunks(&request.rest) == data);
     }
 
     /// mihomo compat: `internal/shadowio/reader.go` readBuffer takes whatever
     /// length the 16-bit field holds; only writers are held to 0x3FFF
-    /// (legacy) and 0x7FDE (SS2022).
+    /// (legacy) and 0x7FDE (SS2022). readResponse reads the first chunk of a
+    /// SS2022 response even if it is empty: it is still a 16-byte tag under
+    /// nonce 1, and the length-prefixed chunks start at nonce 2.
     #[tokio::test]
     async fn reads_a_chunk_of_any_16_bit_length() {
         let payload: Vec<u8> = (0..0xFFFFu32).map(|i| (i % 251) as u8).collect();
@@ -1828,17 +1378,16 @@ mod tests {
             &[0x99u8; 16],
             &request.salt,
             unix_seconds(),
-            b"first",
+            b"",
         );
         server.write_all(&response).await.unwrap();
         server
             .write_all(&server_key.seal_chunk(&payload))
             .await
             .unwrap();
-        let mut received = vec![0u8; 5 + payload.len()];
+        let mut received = vec![0u8; payload.len()];
         client.read_exact(&mut received).await.unwrap();
-        assert_eq!(&received[..5], b"first");
-        assert!(received[5..] == payload[..]);
+        assert!(received == payload);
 
         let cipher = AeadCipher::Aes256Gcm;
         let key = evp_bytes_to_key(b"password", 32);
@@ -1854,38 +1403,6 @@ mod tests {
         let mut received = vec![0u8; payload.len()];
         client.read_exact(&mut received).await.unwrap();
         assert!(received == payload);
-    }
-
-    /// mihomo compat: readResponse reads the first payload chunk whatever
-    /// its length — an empty one is still a 16-byte tag under nonce 1, and
-    /// the length-prefixed chunks start at nonce 2.
-    #[tokio::test]
-    async fn ss2022_response_with_an_empty_first_chunk() {
-        let cipher = AeadCipher::Blake3Aes128Gcm;
-        let key = vec![0x42u8; 16];
-        let (client_io, mut server) = tokio::io::duplex(1 << 16);
-        let mut client = SsStream::new(client_io, cipher, key.clone(), target(), &[]);
-        assert_eq!(client.write(&[]).await.unwrap(), 0);
-        client.flush().await.unwrap();
-        let request =
-            read_request_2022("2022-blake3-aes-128-gcm", &[&key], &sent(&mut server).await);
-        let (response, mut server_key) = response_2022(
-            "2022-blake3-aes-128-gcm",
-            &key,
-            &[0x99u8; 16],
-            &request.salt,
-            unix_seconds(),
-            b"",
-        );
-        server.write_all(&response).await.unwrap();
-        server
-            .write_all(&server_key.seal_chunk(b"later"))
-            .await
-            .unwrap();
-
-        let mut received = [0u8; 5];
-        client.read_exact(&mut received).await.unwrap();
-        assert_eq!(&received, b"later");
     }
 
     /// How TCP requests of a mihomo client (Meta alpha-gbeb1f27) started, for

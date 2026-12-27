@@ -322,6 +322,13 @@ mod tests {
                 "GET http://127.0.0.1/a HTTP/1.1\r\nHost: fallback.example\r\n",
                 "fallback.example",
             ),
+            ("POST / HTTP/1.1\r\nhost: a.example\r\n", "a.example"),
+            ("HEAD / HTTP/1.1\r\nHost: b.example:8080\r\n", "b.example"),
+            ("PUT / HTTP/1.1\r\nHost:   c.example  \r\n", "c.example"),
+            ("DELETE / HTTP/1.1\r\nHost: d.example\r\n", "d.example"),
+            ("OPTIONS * HTTP/1.1\r\nHost: e.example\r\n", "e.example"),
+            ("PATCH / HTTP/1.1\r\nHost: f.example\r\n", "f.example"),
+            ("TRACE / HTTP/1.1\r\nHost: g.example\r\n", "g.example"),
         ] {
             assert_eq!(host(request.as_bytes()).as_deref(), Some(expected));
         }
@@ -330,10 +337,16 @@ mod tests {
             assert!(matches!(sniff_http(&request[..len]), SniffAttempt::NeedMore(n) if n > len));
         }
         assert_eq!(host(request).as_deref(), Some("split.example"));
-        assert!(matches!(
-            sniff_http(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n"),
-            SniffAttempt::Fail
-        ));
+        for request in [
+            "GET / HTTP/1.1\r\nHost: [::1]:80\r\n",
+            "GET / HTTP/1.1\r\nAccept: */*\r\n\r\n",
+            "INVALID / HTTP/1.1\r\nHost: a.example\r\n",
+            "POST  HTTP/1.1\r\nHost: a.example\r\n",
+            "\0\x01\x02\x03",
+        ] {
+            let verdict = sniff_http(request.as_bytes());
+            assert!(matches!(verdict, SniffAttempt::Fail), "{request:?}");
+        }
     }
 
     #[test]

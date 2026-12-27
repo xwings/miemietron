@@ -174,88 +174,15 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TrojanStream<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
+    /// mihomo compat: adapter/outbound/util.go serializesSocksAddr. The type of
+    /// a domain is the 3 of SOCKS5, not the 2 of VLESS.
     #[test]
-    fn sha224_known_value() {
-        // SHA-224("password") is a known hash
-        let hash = hex_sha224("password");
-        assert_eq!(hash.len(), 56); // SHA-224 = 224 bits = 28 bytes = 56 hex chars
-                                    // Verify against known SHA-224 hash of "password"
-        assert_eq!(
-            hash,
-            "d63dc919e201d7bc4c825630d2cf25fdc93d4b2f0d46706d29038d01"
-        );
-    }
-
-    #[test]
-    fn sha224_different_passwords() {
-        let h1 = hex_sha224("alpha");
-        let h2 = hex_sha224("bravo");
-        assert_ne!(h1, h2);
-        assert_eq!(h1.len(), 56);
-        assert_eq!(h2.len(), 56);
-    }
-
-    #[test]
-    fn sha224_empty_string() {
-        let hash = hex_sha224("");
-        assert_eq!(hash.len(), 56);
-    }
-
-    #[test]
-    fn encode_request_header_structure() {
-        let password_hash = hex_sha224("test-password");
-        let addr = Address::Domain("example.com".to_string(), 443);
-        let header = encode_request(&password_hash, CMD_TCP, &addr);
-
-        // First 56 bytes: password hash
-        assert_eq!(&header[..56], password_hash.as_bytes());
-        // Next 2 bytes: CRLF
-        assert_eq!(&header[56..58], b"\r\n");
-        // Command byte
-        assert_eq!(header[58], CMD_TCP);
-        // Address starts at byte 59. mihomo compat: socks5.AtypDomainName == 3
-        // (adapter/outbound/util.go serializesSocksAddr). We used to emit
-        // VLESS's 0x02 here, which a compliant Trojan server reads as IPv6.
-        assert_eq!(header[59], 0x03);
-        assert_eq!(header[60], 11); // "example.com".len()
-        assert_eq!(&header[61..72], b"example.com");
-        assert_eq!(&header[72..74], &443u16.to_be_bytes());
-        // Trailing CRLF
-        let len = header.len();
-        assert_eq!(&header[len - 2..], b"\r\n");
-        assert_eq!(len, 74 + 2);
-    }
-
-    #[test]
-    fn encode_request_with_ip() {
-        let password_hash = hex_sha224("pw");
-        let sock = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 53));
-        let addr = Address::Ip(sock);
-        let header = encode_request(&password_hash, CMD_TCP, &addr);
-
-        assert_eq!(&header[..56], password_hash.as_bytes());
-        assert_eq!(header[58], CMD_TCP);
-        // socks5.AtypIPv4 == 1
-        assert_eq!(header[59], 0x01);
-        assert_eq!(&header[60..64], &[8, 8, 8, 8]);
-        assert_eq!(&header[64..66], &53u16.to_be_bytes());
-    }
-
-    #[test]
-    fn encode_request_with_ipv6() {
-        let password_hash = hex_sha224("pw");
-        let sock = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 443, 0, 0));
-        let addr = Address::Ip(sock);
-        let header = encode_request(&password_hash, CMD_TCP, &addr);
-
-        assert_eq!(header[58], CMD_TCP);
-        // mihomo compat: socks5.AtypIPv6 == 4. We used to emit VLESS's 0x03,
-        // which is SOCKS5's *domain* tag — the server then read the first
-        // address octet as a domain length.
-        assert_eq!(header[59], 0x04);
-        assert_eq!(&header[60..76], &Ipv6Addr::LOCALHOST.octets());
-        assert_eq!(&header[76..78], &443u16.to_be_bytes());
+    fn a_request_has_the_hash_of_the_password_and_a_socks5_address() {
+        let target = Address::domain("example.com", 443);
+        let request = encode_request(&hex_sha224("password"), CMD_TCP, &target);
+        let hash = b"d63dc919e201d7bc4c825630d2cf25fdc93d4b2f0d46706d29038d01";
+        let expected = [&hash[..], b"\r\n\x01\x03\x0bexample.com\x01\xbb\r\n"].concat();
+        assert_eq!(request, expected);
     }
 }

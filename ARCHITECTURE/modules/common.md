@@ -1,5 +1,5 @@
 ---
-eatmycode_version: "2.0.0"
+eatmycode_version: "3.0.0"
 ---
 # Common Primitives
 
@@ -9,85 +9,65 @@ Read when: changing src/common/, destination encoding, domain/network/number set
 
 ## Responsibility and Status
 
-Owns leaf utilities shared by routing, outbounds, listeners and controller. Status: `in progress` toward full parity; implemented; source-level contracts below supersede broader upstream APIs.
+Owns the leaf types and utilities that routing, outbounds, listeners and the
+controller share. Status: `in progress` toward full parity.
 
 ## Code Map
 
 | Path / symbol | Role |
 | --- | --- |
-| `src/common/addr.rs` / `Address`, `encode_*`, `decode_*` | Destination with port; canonical protocol encodings |
-| `src/common/addr.rs` / `any_of`, `is_global_unicast`, `interface_addresses` | Go's idea of which address to use |
-| `src/common/{domain_set,trie}.rs` | Domain patterns as a set; as keys of values |
-| `src/common/{cidr,ranges,pattern}.rs` | Sets of networks and of numbers; users' regular expressions |
-| `src/common/cycle.rs` / `find` | Names that lead back to themselves |
-| `src/common/listen.rs` / `tcp`, `accept`, `UdpServer` | Every socket the core listens on |
-| `src/common/{delay_history,singledo,mem}.rs` | Bounded history; cached computation; process memory |
+| `src/common/addr.rs` / `Address` | Destination with port, its wire encodings, which address to use |
+| `src/common/{domain_set,trie}.rs` / `DomainSet`, `DomainTrie` | Domain patterns as a set; as keys of values |
+| `src/common/{cidr,ranges,pattern}.rs` | Sets of networks and numbers; users' regular expressions |
+| `src/common/listen.rs` / `UdpServer` | Every TCP and UDP socket the core listens on; `test_support` has free ports |
+| `src/common/{cycle,delay_history,singledo,mem}.rs` | Name loops; bounded history; cached computation; memory |
 
 ## Local Conventions
 
-Root conventions suffice; tests live beside their owning implementation.
-`listen::test_support` has free ports for the tests of all modules.
+[Root conventions](../../ARCHITECTURE.md#code-conventions) suffice.
 
 ## Contracts and Invariants
 
-Preserve domain names through routing; resolve only at the responsible DNS
-boundary. SOCKS5 encoding is `atyp·address·port` with domain tag 3/IPv6 tag 4;
-VMess/VLESS is `port·atyp·address` with domain tag 2/IPv6 tag 3. Do not copy
-encoders or decoders into each protocol: Trojan/SS/SOCKS use the SOCKS order.
-`any_of` prefers IPv4, as mihomo does wherever one address is enough.
-
-What users write is read as Go reads it, and in one place: a second parser of
-domains, networks, numbers or patterns would disagree with the first.
-
-- `DomainSet` and `DomainTrie` share `pattern_paths`: case-insensitive, `*` is
-  exactly one label, `+.x` is x and its subdomains, `.x` subdomains only. The
-  set answers from a compact trie without recursion, since lists come from
-  others and may be hostile; the trie returns the value of the most specific
-  pattern.
-- `cidr::parse_prefix` wants an address and a number of bits; `IpCidrSet` merges
-  networks and ranges and is searched by halving.
-- `ranges` holds ports, status codes and the like: `80/443,8000-8100`, no range
-  for everything, ends in either order, too large numbers wrap.
-- `Pattern` may look ahead and behind (regexp2). One that takes too many steps
-  does not match.
-
-Listeners follow Go: `:port` and wildcard addresses take both families. `accept`
-survives a system out of files without spinning. `UdpServer` replies from the
-address the client asked, else NAT drops the reply.
-
-`DelayQueue` is thread-safe, evicts oldest and holds at most 10 samples. A delay
-of zero represents failed/timeout state (`delay_history.rs`).
-
-`SingleDo` is synchronous, not an async singleflight API. `do_sync` holds its
-mutex across the closure, caches for `wait`, and returns `(value, shared)`;
-callers must not block or await within the closure. `reset` forces recompute.
-DNS uses its own async deduplication mechanism.
+- Keep a domain name a name: only the responsible DNS boundary resolves it.
+- Protocols share two framings of a destination (`addr.rs`) and do not encode
+  them themselves. SOCKS5, Trojan and Shadowsocks use `type·address·port` with
+  domain 3 and IPv6 4; VMess and VLESS `port·type·address` with domain 2 and
+  IPv6 3. UoT, packetaddr, Snell and the SOCKS inbound have code of their own.
+- `any_of` prefers IPv4, as mihomo does wherever one address is enough.
+- What users write is to be read as Go reads it, and in one place
+  (`pattern_paths`, `cidr::parse_prefix`, `ranges::parse`, `Pattern`): a second
+  parser disagrees with the first, as it does for the networks of Known Gaps.
+- Lists come from others and may be hostile: `DomainSet` answers without
+  recursion, and a `Pattern` that takes too many steps does not match.
+- `UdpServer` replies from the address the client asked, else NAT drops the
+  reply. `listen::accept` survives a system that is out of files without
+  spinning.
+- A delay of zero stands for a failed test (`DelayQueue`).
+- `SingleDo::do_sync` holds its mutex across the closure, which must neither
+  block nor await. DNS shares lookups by a mechanism of its own.
 
 ## Dependencies and Boundaries
 
-[Outbounds](outbounds.md) consume address encoders; [conn](conn.md) and
-[inbound](inbound.md) exchange `Address`. [Rules](rules.md), [DNS](dns.md) and
-[sniffer](sniffer.md) match with the sets. [Groups](proxy-groups.md) own how
-history/SingleDo influence selection, and [API](api.md) exposes history/memory.
-Do not introduce upward protocol/state dependencies into shared primitives.
+Nothing here may depend on a protocol, on rules or on `AppState`. Nearly all
+modules use `Address`; [rules](rules.md), [DNS](dns.md), [sniffer](sniffer.md) and
+[groups](proxy-groups.md) the sets; groups and [API](api.md) the history.
 
 ## Change Guide
 
 | Change trigger | Inspect / extend | Required docs / checks |
 | --- | --- | --- |
-| Address layout | `addr.rs` encoders + dependent protocol header tests | `cargo test common`; affected outbound tests |
-| Patterns/sets/ranges | Owning file, upstream's parser of the same option | `cargo test common`; `cargo test rules`, `cargo test dns` |
+| Address layout | Encoders and decoders of `addr.rs` | `cargo test common`; tests of the protocols that use it |
+| Patterns, sets, ranges | Owning file, upstream's parser of the option | `cargo test common`, `cargo test rules`, `cargo test dns` |
 | Listening sockets | `listen.rs` | `cargo test listen`; IPv4, IPv6 and a machine without IPv6 |
-| History/cache semantics | `delay_history.rs`, `singledo.rs` tests | Group/API tests for public behavior changes |
+| History, SingleDo | `delay_history.rs`, `singledo.rs` | `cargo test proxy_group`, `cargo test api` |
 
 ## Verification
 
-`cargo test common` at root covers encodings both ways, patterns, sets, ranges,
-listening sockets and replies, history bounding/eviction, and SingleDo caching,
-expiration and reset. Aggregate build/tests are in root Verification.
+`cargo test common` and the [root checks](../../ARCHITECTURE.md#verification).
 
 ## Known Gaps
 
-No dedicated common error module; errors live with owners. Some helpers are
-allowed dead code to preserve currently unused utility surface. Delay history
-capacity is fixed to mihomo's 10 samples, not a configurable setting.
+Only `src/rules/` reads networks with `parse_prefix`. The fake-IP ranges,
+`fallback-filter`, `skip-auth-prefixes`, `lan-(dis)allowed-ips` and
+`route-exclude-address` leave them to `ipnet`, which takes `10.0.0.01/8`, where
+mihomo fails the load.

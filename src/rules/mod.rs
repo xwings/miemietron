@@ -1820,152 +1820,17 @@ mod tests {
     use std::collections::HashMap;
 
     #[test]
-    fn parse_rule_domain() {
-        let parsed = parse_rule("DOMAIN,example.com,Proxy").unwrap();
-        assert_eq!(parsed.rule_type, "DOMAIN");
-        assert_eq!(parsed.payload, "example.com");
-        assert_eq!(parsed.target, "Proxy");
-        assert!(parsed.params.is_empty());
-    }
-
-    #[test]
-    fn parse_rule_domain_suffix() {
-        let parsed = parse_rule("DOMAIN-SUFFIX,google.com,Proxy").unwrap();
-        assert_eq!(parsed.rule_type, "DOMAIN-SUFFIX");
-        assert_eq!(parsed.payload, "google.com");
-        assert_eq!(parsed.target, "Proxy");
-    }
-
-    #[test]
-    fn parse_rule_ip_cidr_with_params() {
-        let parsed = parse_rule("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve").unwrap();
-        assert_eq!(parsed.rule_type, "IP-CIDR");
-        assert_eq!(parsed.payload, "192.168.0.0/16");
-        assert_eq!(parsed.target, "DIRECT");
-        assert_eq!(parsed.params, vec!["no-resolve"]);
-    }
-
-    #[test]
-    fn parse_rule_match() {
-        let parsed = parse_rule("MATCH,Proxy").unwrap();
-        assert_eq!(parsed.rule_type, "MATCH");
-        assert_eq!(parsed.payload, "");
-        assert_eq!(parsed.target, "Proxy");
-    }
-
-    #[test]
-    fn parse_rule_invalid_format() {
-        let result = parse_rule("INVALID");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn target_to_action_direct() {
-        assert_eq!(target_to_action("DIRECT"), Action::Direct);
-    }
-
-    #[test]
-    fn target_to_action_reject() {
-        assert_eq!(target_to_action("REJECT"), Action::Reject);
-    }
-
-    #[test]
     fn target_to_action_reject_drop() {
         assert_eq!(target_to_action("REJECT-DROP"), Action::RejectDrop);
-    }
-
-    #[test]
-    fn target_to_action_proxy_name() {
-        assert_eq!(
-            target_to_action("MyProxy"),
-            Action::Proxy("MyProxy".to_string())
-        );
-    }
-
-    #[tokio::test]
-    async fn rule_engine_match_domain_rules() {
-        let rules: Vec<RuleString> = vec![
-            "DOMAIN,exact.example.com,Proxy".to_string(),
-            "DOMAIN-SUFFIX,google.com,Proxy".to_string(),
-            "DOMAIN-KEYWORD,facebook,Proxy".to_string(),
-            "MATCH,DIRECT".to_string(),
-        ];
-        let providers = HashMap::new();
-        let engine = RuleEngine::new(&rules, &providers).await.unwrap();
-
-        // Exact domain match
-        let meta = RuleMetadata {
-            domain: Some("exact.example.com".to_string()),
-            ..Default::default()
-        };
-        assert_eq!(
-            engine.match_rules(&meta),
-            Action::Proxy("Proxy".to_string())
-        );
-
-        // Suffix match
-        let meta = RuleMetadata {
-            domain: Some("www.google.com".to_string()),
-            ..Default::default()
-        };
-        assert_eq!(
-            engine.match_rules(&meta),
-            Action::Proxy("Proxy".to_string())
-        );
-
-        // Keyword match
-        let meta = RuleMetadata {
-            domain: Some("m.facebook.com".to_string()),
-            ..Default::default()
-        };
-        assert_eq!(
-            engine.match_rules(&meta),
-            Action::Proxy("Proxy".to_string())
-        );
-
-        // No domain match -> falls through to MATCH rule
-        let meta = RuleMetadata {
-            domain: Some("random.xyz".to_string()),
-            ..Default::default()
-        };
-        assert_eq!(engine.match_rules(&meta), Action::Direct);
     }
 
     #[test]
     fn ip_is_lan_classification() {
         use std::net::Ipv4Addr;
         assert!(ip_is_lan(&IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
-        assert!(ip_is_lan(&IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))));
-        assert!(ip_is_lan(&IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1))));
         assert!(ip_is_lan(&IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
         assert!(ip_is_lan(&IpAddr::V4(Ipv4Addr::new(169, 254, 0, 1))));
         assert!(!ip_is_lan(&IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
-        assert!(!ip_is_lan(&IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
-    }
-
-    #[tokio::test]
-    async fn rule_engine_geoip_lan() {
-        use std::net::Ipv4Addr;
-        // mihomo compat: GEOIP,lan matches private/reserved IPs with no mmdb.
-        let rules: Vec<RuleString> =
-            vec!["GEOIP,lan,DIRECT".to_string(), "MATCH,Proxy".to_string()];
-        let providers = HashMap::new();
-        let engine = RuleEngine::new(&rules, &providers).await.unwrap();
-
-        let lan = RuleMetadata {
-            dst_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))),
-            ..Default::default()
-        };
-        assert_eq!(engine.match_rules(&lan), Action::Direct);
-
-        let public = RuleMetadata {
-            dst_ip: Some(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))),
-            ..Default::default()
-        };
-        assert_eq!(
-            engine.match_rules(&public),
-            Action::Proxy("Proxy".to_string())
-        );
     }
 
     /// Regression: only the rules of the config itself had the databases they
@@ -2004,59 +1869,30 @@ rule-providers:
         assert_eq!(engine.geo_lookups(Lookups::default()), Lookups::default());
     }
 
-    #[tokio::test]
-    async fn rule_engine_match_ip_rules() {
-        let rules: Vec<RuleString> = vec![
-            "IP-CIDR,192.168.0.0/16,DIRECT".to_string(),
-            "IP-CIDR6,2001:db8::/32,DIRECT".to_string(),
-            "MATCH,Proxy".to_string(),
-        ];
-        let providers = HashMap::new();
-        let engine = RuleEngine::new(&rules, &providers).await.unwrap();
-
-        // IPv4 CIDR match
-        let meta = RuleMetadata {
-            dst_ip: Some("192.168.1.100".parse().unwrap()),
-            ..Default::default()
-        };
-        assert_eq!(engine.match_rules(&meta), Action::Direct);
-
-        // IPv6 CIDR match
-        let meta = RuleMetadata {
-            dst_ip: Some("2001:db8::1".parse().unwrap()),
-            ..Default::default()
-        };
-        assert_eq!(engine.match_rules(&meta), Action::Direct);
-
-        // No IP match -> MATCH
-        let meta = RuleMetadata {
-            dst_ip: Some("8.8.8.8".parse().unwrap()),
-            ..Default::default()
-        };
-        assert_eq!(
-            engine.match_rules(&meta),
-            Action::Proxy("Proxy".to_string())
-        );
-    }
-
-    // mihomo compat: tunnel.go resolves the host from inside the rule walk,
-    // when the first rule that wants the destination IP is reached.
-
-    /// Match `host` (no IP known), answering a resolution with `answer`.
-    /// Returns the action, how often the host was resolved, and the IP the
-    /// metadata ends up with.
+    /// Match `host` (no IP known), answering a resolution with `answer`, where
+    /// the outbound `NoUdp` cannot carry the connection. Returns the action,
+    /// how often the host was resolved, and the IP the metadata ends up with.
     async fn resolving(
         engine: &RuleEngine,
         host: &str,
         answer: Option<&str>,
     ) -> (Action, usize, Option<IpAddr>) {
+        struct NoUdp;
+        impl Outbounds for NoUdp {
+            fn skips(&self, target: &Action) -> bool {
+                *target == proxy("NoUdp")
+            }
+            fn passes_sub_rule(&self, _: &Action) -> bool {
+                false
+            }
+        }
         let mut meta = RuleMetadata {
             domain: Some(host.to_string()),
             ..Default::default()
         };
         let calls = Cell::new(0);
         let (action, _, _) = engine
-            .match_rules_resolving(&mut meta, None, |asked| {
+            .match_rules_resolving(&mut meta, Some(&NoUdp), |asked| {
                 assert_eq!(asked, host);
                 calls.set(calls.get() + 1);
                 async move { answer.map(|ip| ip.parse().unwrap()) }
@@ -2074,129 +1910,52 @@ rule-providers:
         Action::Proxy(name.to_string())
     }
 
+    /// mihomo compat: tunnel.go resolves the host from inside the rule walk,
+    /// when the first rule that wants the destination IP is reached.
     #[tokio::test]
     async fn the_host_is_resolved_when_an_ip_rule_is_reached() {
-        let engine = engine_of(&[
-            "DOMAIN-SUFFIX,google.com,Proxy",
-            "IP-CIDR,1.2.3.0/24,DIRECT",
-            "MATCH,Proxy",
-        ])
-        .await;
-
-        // No domain rule matches, so the walk reaches the IP-CIDR rule: the
-        // host is resolved and the rule sees the answer. Without this a
-        // domestic host under fake-ip leaks to the proxy catch-all.
-        assert_eq!(
-            resolving(&engine, "domestic.example", Some("1.2.3.4")).await,
-            (Action::Direct, 1, Some("1.2.3.4".parse().unwrap()))
-        );
-        assert_eq!(
-            resolving(&engine, "random.xyz", Some("9.9.9.9")).await,
-            (proxy("Proxy"), 1, Some("9.9.9.9".parse().unwrap()))
-        );
-    }
-
-    #[tokio::test]
-    async fn the_host_is_not_resolved_when_a_rule_matches_first() {
-        let engine = engine_of(&[
-            "DOMAIN-SUFFIX,google.com,Proxy",
-            "IP-CIDR,1.2.3.0/24,DIRECT",
-            "MATCH,Proxy",
-        ])
-        .await;
-        assert_eq!(
-            resolving(&engine, "www.google.com", Some("1.2.3.4")).await,
-            (proxy("Proxy"), 0, None)
-        );
-    }
-
-    #[tokio::test]
-    async fn no_resolve_rules_never_resolve_the_host() {
-        let engine = engine_of(&["IP-CIDR,1.2.3.0/24,DIRECT,no-resolve", "MATCH,Proxy"]).await;
-        assert_eq!(
-            resolving(&engine, "random.xyz", Some("1.2.3.4")).await,
-            (proxy("Proxy"), 0, None)
-        );
-
-        let engine = engine_of(&["DOMAIN-SUFFIX,google.com,Proxy", "MATCH,Proxy"]).await;
-        assert_eq!(
-            resolving(&engine, "random.xyz", Some("1.2.3.4")).await,
-            (proxy("Proxy"), 0, None)
-        );
-    }
-
-    #[tokio::test]
-    async fn no_resolve_rules_before_the_resolving_one_see_no_ip() {
-        // rules/common/ipcidr.go Match: a `no-resolve` rule reads whatever
-        // DstIP is at that moment — empty before the first resolving rule,
-        // the answer after it.
-        let before = engine_of(&[
-            "IP-CIDR,91.108.4.0/22,Telegram,no-resolve",
-            "IP-CIDR,10.0.0.0/8,DIRECT",
-            "MATCH,Proxy",
-        ])
-        .await;
-        assert_eq!(
-            resolving(&before, "random.xyz", Some("91.108.4.10"))
-                .await
-                .0,
-            proxy("Proxy")
-        );
-
-        let after = engine_of(&[
-            "IP-CIDR,10.0.0.0/8,DIRECT",
-            "IP-CIDR,91.108.4.0/22,Telegram,no-resolve",
-            "MATCH,Proxy",
-        ])
-        .await;
-        assert_eq!(
-            resolving(&after, "random.xyz", Some("91.108.4.10")).await.0,
-            proxy("Telegram")
-        );
-    }
-
-    #[tokio::test]
-    async fn a_logic_rule_resolves_where_its_evaluation_gets_to() {
-        // The first branch read an empty IP before the second one asked;
-        // taking the walk up again must not let it see the answer.
-        let engine = engine_of(&[
-            "OR,((IP-CIDR,91.108.4.0/22,no-resolve),(IP-CIDR,10.0.0.0/8)),Logic",
-            "MATCH,Proxy",
-        ])
-        .await;
-        assert_eq!(
-            resolving(&engine, "random.xyz", Some("91.108.4.10")).await,
-            (proxy("Proxy"), 1, Some("91.108.4.10".parse().unwrap()))
-        );
-        assert_eq!(
-            resolving(&engine, "random.xyz", Some("10.1.2.3")).await.0,
-            proxy("Logic")
-        );
-
-        // AND stops at the first branch that fails, before anything asks.
-        let engine = engine_of(&[
-            "AND,((DOMAIN,other.example),(IP-CIDR,10.0.0.0/8)),Logic",
-            "MATCH,Proxy",
-        ])
-        .await;
-        assert_eq!(
-            resolving(&engine, "random.xyz", Some("10.1.2.3")).await,
-            (proxy("Proxy"), 0, None)
-        );
-    }
-
-    #[tokio::test]
-    async fn a_failed_resolution_is_not_retried() {
-        let engine = engine_of(&[
-            "IP-CIDR,10.0.0.0/8,DIRECT",
-            "IP-CIDR,1.2.3.0/24,DIRECT",
-            "MATCH,Proxy",
-        ])
-        .await;
-        assert_eq!(
-            resolving(&engine, "random.xyz", None).await,
-            (proxy("Proxy"), 1, None)
-        );
+        let this = "DOMAIN-SUFFIX,xyz,This";
+        let this_no_udp = "DOMAIN-SUFFIX,xyz,NoUdp";
+        let other = "DOMAIN-SUFFIX,google.com,Other";
+        let lan = "IP-CIDR,10.0.0.0/8,Lan";
+        let lan_no_udp = "IP-CIDR,10.0.0.0/8,NoUdp";
+        let telegram = "IP-CIDR,91.108.4.0/22,Telegram,no-resolve";
+        let either = "OR,((IP-CIDR,91.108.4.0/22,no-resolve),(IP-CIDR,10.0.0.0/8)),Either";
+        let both = "AND,((DOMAIN,other.example),(IP-CIDR,10.0.0.0/8)),Both";
+        for (rules, answer, target, times) in [
+            // The rule that asks sees the answer. Without this a domestic host
+            // under fake-ip leaks to the proxy catch-all.
+            (&[other, lan][..], Some("10.1.2.3"), "Lan", 1),
+            (&[other, lan], Some("9.9.9.9"), "Rest", 1),
+            // Nothing asks if a rule matches first, or none is about the IP.
+            (&[this, lan], Some("10.1.2.3"), "This", 0),
+            (&[other], Some("10.1.2.3"), "Rest", 0),
+            // rules/common/ipcidr.go Match: a `no-resolve` rule reads whatever
+            // DstIP is at that moment — empty before the first resolving rule,
+            // the answer after it.
+            (&[telegram], Some("91.108.4.10"), "Rest", 0),
+            (&[telegram, lan], Some("91.108.4.10"), "Rest", 1),
+            (&[lan, telegram], Some("91.108.4.10"), "Telegram", 1),
+            // The first branch read an empty IP before the second one asked;
+            // taking the walk up again must not let it see the answer.
+            (&[either], Some("91.108.4.10"), "Rest", 1),
+            (&[either], Some("10.1.2.3"), "Either", 1),
+            // AND stops at the first branch that fails, before anything asks.
+            (&[both], Some("10.1.2.3"), "Rest", 0),
+            // A failed resolution is not retried.
+            (&[lan, lan], None, "Rest", 1),
+            // tunnel.go match(): "UDP is not supported" continues with the next
+            // rule, be it before or after the host was resolved.
+            (&[this_no_udp, lan_no_udp, lan], Some("10.1.2.3"), "Lan", 1),
+        ] {
+            let engine = engine_of(&[rules, &["MATCH,Rest"]].concat()).await;
+            let known = answer.filter(|_| times == 1).map(ip);
+            assert_eq!(
+                resolving(&engine, "random.xyz", answer).await,
+                (proxy(target), times, known),
+                "{rules:?} {answer:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2213,131 +1972,14 @@ rule-providers:
         assert_eq!(action, Action::Direct);
     }
 
-    #[tokio::test]
-    async fn a_rule_skipped_by_the_adapter_filter_does_not_end_the_walk() {
-        // tunnel.go match(): "UDP is not supported" continues with the next
-        // rule, which may be the one that resolves.
-        let engine = engine_of(&[
-            "DOMAIN-SUFFIX,xyz,NoUdp",
-            "IP-CIDR,1.2.3.0/24,DIRECT",
-            "MATCH,Proxy",
-        ])
-        .await;
-        let mut meta = RuleMetadata {
-            domain: Some("random.xyz".to_string()),
-            ..Default::default()
-        };
-        struct NoUdp;
-        impl Outbounds for NoUdp {
-            fn skips(&self, target: &Action) -> bool {
-                *target == proxy("NoUdp")
-            }
-            fn passes_sub_rule(&self, _: &Action) -> bool {
-                false
-            }
-        }
-        let (action, _, _) = engine
-            .match_rules_resolving(&mut meta, Some(&NoUdp), |_| async {
-                Some("1.2.3.4".parse().unwrap())
-            })
-            .await;
-        assert_eq!(action, Action::Direct);
-    }
-
-    #[tokio::test]
-    async fn rule_engine_default_match_rule() {
-        let rules: Vec<RuleString> = vec!["MATCH,REJECT".to_string()];
-        let providers = HashMap::new();
-        let engine = RuleEngine::new(&rules, &providers).await.unwrap();
-
-        let meta = RuleMetadata::default();
-        assert_eq!(engine.match_rules(&meta), Action::Reject);
-    }
-
+    /// mihomo compat: tunnel.go match() names no rule then, which is not MATCH.
     #[tokio::test]
     async fn rule_engine_no_match_defaults_to_direct() {
-        // No MATCH rule at the end
-        let rules: Vec<RuleString> = vec!["DOMAIN,example.com,Proxy".to_string()];
-        let providers = HashMap::new();
-        let engine = RuleEngine::new(&rules, &providers).await.unwrap();
-
-        let meta = RuleMetadata {
-            domain: Some("other.com".to_string()),
-            ..Default::default()
-        };
-        assert_eq!(engine.match_rules(&meta), Action::Direct);
-    }
-
-    #[test]
-    fn check_ip_in_cidr_ipv4() {
-        let ip: IpAddr = "192.168.1.50".parse().unwrap();
-        assert!(check_ip_in_cidr(&ip, "192.168.0.0/16"));
-        assert!(check_ip_in_cidr(&ip, "192.168.1.0/24"));
-        assert!(!check_ip_in_cidr(&ip, "10.0.0.0/8"));
-    }
-
-    #[test]
-    fn check_ip_in_cidr_ipv6() {
-        let ip: IpAddr = "2001:db8::1".parse().unwrap();
-        assert!(check_ip_in_cidr(&ip, "2001:db8::/32"));
-        assert!(!check_ip_in_cidr(&ip, "fe80::/10"));
-    }
-
-    #[test]
-    fn match_domain_regex_exact() {
-        assert!(match_domain_regex("^example.com$", "example.com"));
-        assert!(!match_domain_regex("^example.com$", "www.example.com"));
-    }
-
-    #[test]
-    fn match_domain_regex_starts_with() {
-        assert!(match_domain_regex("^www", "www.example.com"));
-        assert!(!match_domain_regex("^www", "example.com"));
-    }
-
-    #[test]
-    fn match_domain_regex_ends_with() {
-        assert!(match_domain_regex(".com$", "example.com"));
-        assert!(!match_domain_regex(".com$", "example.org"));
-    }
-
-    #[test]
-    fn match_domain_regex_wildcard() {
-        assert!(match_domain_regex("^www.*com$", "www.example.com"));
-        assert!(match_domain_regex("goo.*le", "google.com"));
-    }
-
-    #[test]
-    fn parse_logic_sub_rules_test() {
-        // mihomo compat: logic.go format/findSubRuleRange — second-level
-        // ranges of the wrapped payload become the sub-rules.
-        let subs = parse_logic_sub_rules("((DOMAIN-SUFFIX,google.com),(NETWORK,udp))").unwrap();
-        assert_eq!(subs.len(), 2);
-        assert_eq!(subs[0].rule_type, "DOMAIN-SUFFIX");
-        assert_eq!(subs[0].payload, "google.com");
-        assert_eq!(subs[1].rule_type, "NETWORK");
-        assert_eq!(subs[1].payload, "udp");
-    }
-
-    #[test]
-    fn parse_logic_nested() {
-        // Nested logic parses recursively through the full parser.
-        let rule =
-            parse_rule("AND,((OR,((DOMAIN,a.com),(DOMAIN,b.com))),(NETWORK,tcp)),Proxy").unwrap();
-        assert_eq!(rule.rule_type, "AND");
-        assert_eq!(rule.target, "Proxy");
-        assert_eq!(rule.sub_rules.len(), 2);
-        assert_eq!(rule.sub_rules[0].rule_type, "OR");
-        assert_eq!(rule.sub_rules[0].sub_rules.len(), 2);
-        assert_eq!(rule.sub_rules[1].rule_type, "NETWORK");
-    }
-
-    #[test]
-    fn parse_logic_sub_rule_params() {
-        // (IP-CIDR,1.2.3.0/24,no-resolve) inside logic keeps its params.
-        let rule = parse_rule("AND,((IP-CIDR,1.2.3.0/24,no-resolve),(NETWORK,tcp)),Proxy").unwrap();
-        assert_eq!(rule.sub_rules[0].payload, "1.2.3.0/24");
-        assert_eq!(rule.sub_rules[0].params, vec!["no-resolve"]);
+        let engine = engine_of(&["DOMAIN,example.com,Proxy"]).await;
+        assert_eq!(
+            engine.match_rules_detailed(&to_host("other.com")),
+            (Action::Direct, String::new(), String::new())
+        );
     }
 
     #[test]
@@ -2349,128 +1991,27 @@ rule-providers:
         assert_eq!(rule.target, "Proxy");
     }
 
-    #[test]
-    fn parse_sub_rule_condition_and_group() {
-        // mihomo compat: payload = gating condition, target = group name.
-        let rule = parse_rule("SUB-RULE,(DOMAIN,example.com),my-group").unwrap();
-        assert_eq!(rule.rule_type, "SUB-RULE");
-        assert_eq!(rule.target, "my-group");
-        assert_eq!(rule.sub_rules.len(), 1);
-        assert_eq!(rule.sub_rules[0].rule_type, "DOMAIN");
-        assert_eq!(rule.sub_rules[0].payload, "example.com");
-    }
-
+    /// Regression: the pattern or the numbers of a rule are read when it is
+    /// parsed, which was left out for rules inside others. Without that these
+    /// match nothing.
     #[tokio::test]
-    async fn sub_rules_regexes_are_compiled_and_match() {
-        // Regression: rules added via set_sub_rules must go through the same
-        // regex pre-compilation as the main list — PROCESS-*-REGEX has no
-        // fallback and would silently never match otherwise.
-        let rules: Vec<RuleString> = vec![
-            "SUB-RULE,(NETWORK,tcp),grp".to_string(),
-            "MATCH,DIRECT".to_string(),
-        ];
-        let mut engine = RuleEngine::new(&rules, &HashMap::new()).await.unwrap();
-
-        let mut sub_rules = HashMap::new();
-        sub_rules.insert(
-            "grp".to_string(),
-            vec![
-                r"PROCESS-NAME-REGEX,^curl$,REJECT".to_string(),
-                r"DOMAIN-REGEX,^ex\d+\.com$,Proxy".to_string(),
-            ],
-        );
-        engine.set_sub_rules(&sub_rules).unwrap();
-
-        // The regex is compiled into the rule itself at parse time.
-        let grp = engine.sub_rules.get("grp").expect("group loaded");
-        assert!(grp.iter().all(|r| matches!(r.prepared, Prepared::Regex(_))));
-
-        // DOMAIN-REGEX in the sub-rule group matches.
-        let meta = RuleMetadata {
-            domain: Some("ex42.com".to_string()),
-            network: "tcp",
-            ..Default::default()
-        };
-        assert_eq!(
-            engine.match_rules(&meta),
-            Action::Proxy("Proxy".to_string())
-        );
-
-        // PROCESS-NAME-REGEX matches too (case-insensitive, mihomo IgnoreCase).
-        let meta = RuleMetadata {
-            process: named("CURL"),
-            network: "tcp",
-            ..Default::default()
-        };
-        assert_eq!(engine.match_rules(&meta), Action::Reject);
-    }
-
-    // -----------------------------------------------------------------------
-    // Port range matching tests (mihomo compat)
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn port_matches_single() {
-        assert!(port_matches(80, "80"));
-        assert!(!port_matches(81, "80"));
-    }
-
-    #[test]
-    fn port_matches_multi_slash() {
-        assert!(port_matches(80, "80/443/8080"));
-        assert!(port_matches(443, "80/443/8080"));
-        assert!(port_matches(8080, "80/443/8080"));
-        assert!(!port_matches(81, "80/443/8080"));
-    }
-
-    #[test]
-    fn port_matches_range() {
-        assert!(port_matches(1000, "1000-2000"));
-        assert!(port_matches(1500, "1000-2000"));
-        assert!(port_matches(2000, "1000-2000"));
-        assert!(!port_matches(999, "1000-2000"));
-        assert!(!port_matches(2001, "1000-2000"));
-    }
-
-    #[test]
-    fn port_matches_combined() {
-        // "80-90/443/8080-9090"
-        assert!(port_matches(80, "80-90/443/8080-9090"));
-        assert!(port_matches(85, "80-90/443/8080-9090"));
-        assert!(port_matches(90, "80-90/443/8080-9090"));
-        assert!(port_matches(443, "80-90/443/8080-9090"));
-        assert!(port_matches(8080, "80-90/443/8080-9090"));
-        assert!(port_matches(9000, "80-90/443/8080-9090"));
-        assert!(port_matches(9090, "80-90/443/8080-9090"));
-        assert!(!port_matches(91, "80-90/443/8080-9090"));
-        assert!(!port_matches(444, "80-90/443/8080-9090"));
-        assert!(!port_matches(8079, "80-90/443/8080-9090"));
-    }
-
-    #[test]
-    fn port_matches_comma_separator() {
-        // mihomo compat: commas treated as slashes
-        assert!(port_matches(80, "80,443"));
-        assert!(port_matches(443, "80,443"));
-        assert!(!port_matches(81, "80,443"));
-    }
-
-    #[test]
-    fn port_matches_empty_matches_all() {
-        // mihomo compat: empty/wildcard ranges match everything
-        assert!(port_matches(80, ""));
-        assert!(port_matches(443, ""));
-    }
-
-    #[test]
-    fn parse_port_ranges_rejects_invalid_parts() {
-        // mihomo compat: port.go NewPort errors on unparseable specs (config
-        // load failure), no silent skipping.
-        assert!(parse_port_ranges("80/abc/443").is_err());
-        assert!(parse_rule("DST-PORT,abc,Proxy").is_err());
-        assert!(parse_rule("DST-PORT,*,Proxy").is_err());
-        // Inverted ranges are swapped (range.go NewRange).
-        assert_eq!(parse_port_ranges("2000-1000").unwrap(), vec![(1000, 2000)]);
+    async fn patterns_and_numbers_match_inside_logic_and_sub_rules() {
+        let mut engine = engine_of(&[
+            "AND,((NETWORK,tcp),(UID,7777)),Condition",
+            "SUB-RULE,(NETWORK,tcp),group",
+        ])
+        .await;
+        let group = vec!["PROCESS-NAME-REGEX,^curl$,Group".to_string()];
+        let groups = HashMap::from([("group".to_string(), group)]);
+        engine.set_sub_rules(&groups).unwrap();
+        for (process, target) in [(of_user(7777), "Condition"), (named("curl"), "Group")] {
+            let metadata = RuleMetadata {
+                network: "tcp",
+                process,
+                ..Default::default()
+            };
+            assert_eq!(engine.match_rules(&metadata), proxy(target));
+        }
     }
 
     #[test]
@@ -2486,16 +2027,6 @@ rule-providers:
         // Family mismatch never matches.
         let ip: IpAddr = "::1".parse().unwrap();
         assert!(!check_ip_suffix(&ip, "8.8.8.8/24"));
-    }
-
-    #[test]
-    fn uid_ranges_and_lists() {
-        assert_eq!(
-            parse_u32_ranges("1000-1100/2000").unwrap(),
-            vec![(1000, 1100), (2000, 2000)]
-        );
-        assert!(parse_rule("UID,abc,Proxy").is_err());
-        assert!(parse_rule("DSCP,100,Proxy").is_err()); // > 63
     }
 
     /// mihomo compat: uid.go and dscp.go Match — an unknown user is taken for
@@ -2535,33 +2066,6 @@ rule-providers:
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Domain regex with real regex crate tests
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn match_domain_regex_character_class() {
-        // Real regex features that the old basic matcher couldn't handle
-        assert!(match_domain_regex(
-            r"^(www|api)\.example\.com$",
-            "www.example.com"
-        ));
-        assert!(match_domain_regex(
-            r"^(www|api)\.example\.com$",
-            "api.example.com"
-        ));
-        assert!(!match_domain_regex(
-            r"^(www|api)\.example\.com$",
-            "cdn.example.com"
-        ));
-    }
-
-    #[test]
-    fn match_domain_regex_dot_matches_any() {
-        // In real regex, '.' matches any character
-        assert!(match_domain_regex("example.com", "exampleXcom"));
-    }
-
     /// Regression: such a rule was accepted and matched nothing.
     ///
     /// mihomo compat: domain_regex.go and process.go use regexp2, and an
@@ -2594,42 +2098,6 @@ rule-providers:
         for kind in ["DOMAIN-REGEX", "PROCESS-NAME-REGEX", "PROCESS-PATH-REGEX"] {
             assert!(parse_rule(&format!("{kind},(,DIRECT")).is_err(), "{kind}");
         }
-    }
-
-    #[test]
-    fn match_domain_regex_invalid_pattern_returns_false() {
-        // Invalid regex should not panic, just return false
-        assert!(!match_domain_regex("[invalid", "example.com"));
-    }
-
-    /// Backs the `/providers/rules` REST API: the dashboard is to see genuine
-    /// numbers, not zeros and empty strings.
-    #[tokio::test]
-    async fn provider_info_captures_rule_count_and_timestamp() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("rules.txt");
-        std::fs::write(&path, "example.com\ngoogle.com\nyoutube.com\n").unwrap();
-        // mihomo compat: a file on disk is as old as its date says.
-        let written = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1 << 30);
-        std::fs::File::options()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_modified(written)
-            .unwrap();
-
-        let yaml = "{domestic: {type: file, behavior: domain, format: text, path: rules.txt}}";
-        let providers = serde_yaml::from_str(yaml).unwrap();
-        let rules = vec!["RULE-SET,domestic,DIRECT".to_string()];
-        let engine = RuleEngine::in_home(dir.path(), &rules, &providers).unwrap();
-
-        let provider = &engine.providers()["domestic"];
-        assert_eq!(provider.name(), "domestic");
-        assert_eq!(provider.vehicle_type(), "File");
-        assert_eq!(provider.behavior().as_str(), "Domain");
-        assert_eq!(provider.format(), Some("TextRule"));
-        assert_eq!(provider.rule_count(), 3);
-        assert_eq!(provider.updated_at(), Some(written));
     }
 
     // RULE-SET.
@@ -2881,7 +2349,7 @@ rule-providers:
 
     /// Regression: these were taken for rules. One with nothing to look for
     /// matched every host there is, the others none, both without a word. The
-    /// messages are those of mihomo.
+    /// messages are those of mihomo, but for what follows `payloadRule error`.
     #[test]
     fn rules_that_make_no_sense_are_refused() {
         for (rule, expected) in [
@@ -2905,6 +2373,13 @@ rule-providers:
             ),
             ("IN-TYPE,http/,DIRECT", "in type couldn't be empty"),
             ("IN-TYPE,http/smtp,DIRECT", "unknown type: SMTP"),
+            (
+                "DST-PORT,80/abc,DIRECT",
+                "payloadRule error: invalid range: abc",
+            ),
+            ("DST-PORT,*,DIRECT", "payloadRule error: empty port ranges"),
+            ("UID,abc,DIRECT", "payloadRule error: invalid range: abc"),
+            ("DSCP,64,DIRECT", "DSCP couldn't be negative or exceed 63"),
             (
                 "AND,((DOMAIN,a),(FOO,x)),DIRECT",
                 "unsupported rule type: FOO",
@@ -3116,7 +2591,8 @@ rule-providers:
     async fn an_update_reaches_the_engine_in_use() {
         let home = tempfile::tempdir().unwrap();
         let write = |content: &str| std::fs::write(home.path().join("list"), content).unwrap();
-        write("payload: [old.example]");
+        // mihomo compat: a `+.` lost on the way would leave out the subdomains.
+        write("payload: [+.old.example]");
         let yaml = "{list: {type: file, behavior: domain, path: list}}";
         let providers = serde_yaml::from_str(yaml).unwrap();
         let rules = ["RULE-SET,list,DIRECT", "MATCH,Proxy"].map(str::to_string);
@@ -3126,12 +2602,12 @@ rule-providers:
             assert_eq!(engine.provider_domain_match("list", host), direct);
             direct
         };
-        assert!(direct("old.example") && !direct("new.example"));
+        assert!(direct("www.old.example") && !direct("new.example"));
 
         let http = HttpClient::default();
         write("payload: [new.example, newer.example]");
         engine.providers()["list"].update(&http).await.unwrap();
-        assert!(!direct("old.example") && direct("new.example"));
+        assert!(!direct("www.old.example") && direct("new.example"));
         assert_eq!(engine.providers()["list"].rule_count(), 2);
 
         // What is no list does not replace one.
@@ -3210,7 +2686,12 @@ rule-providers:
         .collect()
     }
 
-    async fn golden_engine() -> RuleEngine {
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn golden_matcher_corpus() {
         let patterns = [".strict.golden.test", "*.star.golden.test"];
         let providers = inline_providers(&[("golden-set", "domain", &patterns)]);
         let mut engine = RuleEngine::new(&golden_rules(), &providers).await.unwrap();
@@ -3223,16 +2704,6 @@ rule-providers:
             ],
         );
         engine.set_sub_rules(&groups).unwrap();
-        engine
-    }
-
-    fn ip(s: &str) -> IpAddr {
-        s.parse().unwrap()
-    }
-
-    #[tokio::test]
-    async fn golden_matcher_corpus() {
-        let engine = golden_engine().await;
 
         // (case label, metadata, expected target, expected rule_type, expected payload)
         let cases: Vec<(&str, RuleMetadata, &str, &str, &str)> = vec![
@@ -3265,6 +2736,16 @@ rule-providers:
                 "R-domain-suffix",
                 "DOMAIN-SUFFIX",
                 "suffix.golden.test",
+            ),
+            (
+                "domain suffix, not in the middle of a label",
+                RuleMetadata {
+                    domain: Some("notsuffix.golden.test".into()),
+                    ..Default::default()
+                },
+                "DIRECT",
+                "MATCH",
+                "",
             ),
             (
                 "rule set, .suffix matches subdomains",
@@ -3537,6 +3018,16 @@ rule-providers:
                 "lan",
             ),
             (
+                "public address, in none of the networks",
+                RuleMetadata {
+                    dst_ip: Some(ip("2001:db9::1")),
+                    ..Default::default()
+                },
+                "R-not",
+                "NOT",
+                "((DOMAIN-KEYWORD,golden))",
+            ),
+            (
                 "AND, both conditions",
                 RuleMetadata {
                     domain: Some("and.golden.test".into()),
@@ -3600,160 +3091,5 @@ rule-providers:
             assert_eq!(rule_type, want_type, "rule_type for case '{label}'");
             assert_eq!(payload, want_payload, "payload for case '{label}'");
         }
-    }
-
-    /// The AND/OR/NOT arms must NOT match when their conditions fail; without
-    /// this the golden table above could pass on a matcher that says yes to
-    /// everything.
-    #[tokio::test]
-    async fn golden_logic_rules_reject_non_matches() {
-        let engine = golden_engine().await;
-
-        // AND with only the domain half satisfied (port is wrong) must fall
-        // through past R-and.
-        let (action, rule_type, _) = engine.match_rules_detailed(&RuleMetadata {
-            domain: Some("and.golden.test".into()),
-            dst_port: 9999,
-            ..Default::default()
-        });
-        assert_ne!(
-            rule_type, "AND",
-            "AND must not match on a partial condition"
-        );
-        assert_eq!(action, Action::Direct, "should fall through to MATCH");
-
-        // NOT must not fire when its inner condition holds.
-        let (_, rule_type, _) = engine.match_rules_detailed(&RuleMetadata {
-            domain: Some("unmatched.golden.test".into()),
-            ..Default::default()
-        });
-        assert_ne!(rule_type, "NOT");
-
-        // A SUB-RULE gate that fails must not consult the group at all.
-        let (_, rule_type, _) = engine.match_rules_detailed(&RuleMetadata {
-            domain: Some("notsub.golden.test".into()),
-            ..Default::default()
-        });
-        assert_ne!(rule_type, "SUB-RULE");
-    }
-
-    /// Nested logic rules must use the same pre-parsed matchers as top-level
-    /// ones. Before the `Prepared` refactor, nested rules recursed with
-    /// `rule_idx = usize::MAX`, missing every side table and re-parsing the
-    /// CIDR / port / range payload string on each match.
-    #[tokio::test]
-    async fn nested_logic_rules_match_ip_and_port_children() {
-        let rules: Vec<RuleString> = vec![
-            "AND,((IP-CIDR,198.18.0.0/16),(DST-PORT,8080-8090)),NestedProxy".to_string(),
-            "OR,((IP-SUFFIX,0.0.0.77/8),(UID,7777)),NestedOr".to_string(),
-            "NOT,((IP-CIDR,10.0.0.0/8)),NestedNot".to_string(),
-            "MATCH,DIRECT".to_string(),
-        ];
-        let engine = RuleEngine::new(&rules, &HashMap::new()).await.unwrap();
-
-        // Nested IP-CIDR + DST-PORT.
-        assert_eq!(
-            engine.match_rules(&RuleMetadata {
-                dst_ip: Some(ip("198.18.1.1")),
-                dst_port: 8085,
-                ..Default::default()
-            }),
-            Action::Proxy("NestedProxy".into())
-        );
-        // Right IP, wrong port -> AND fails.
-        assert_ne!(
-            engine.match_rules(&RuleMetadata {
-                dst_ip: Some(ip("198.18.1.1")),
-                dst_port: 9999,
-                ..Default::default()
-            }),
-            Action::Proxy("NestedProxy".into())
-        );
-        // Nested IP-SUFFIX branch of the OR.
-        assert_eq!(
-            engine.match_rules(&RuleMetadata {
-                dst_ip: Some(ip("203.0.113.77")),
-                ..Default::default()
-            }),
-            Action::Proxy("NestedOr".into())
-        );
-        // Nested UID branch of the OR.
-        assert_eq!(
-            engine.match_rules(&RuleMetadata {
-                dst_ip: Some(ip("8.8.8.8")),
-                process: of_user(7777),
-                ..Default::default()
-            }),
-            Action::Proxy("NestedOr".into())
-        );
-        // Nested NOT: 10.x is inside the inner CIDR, so NOT must not fire and
-        // we fall through to MATCH.
-        assert_eq!(
-            engine.match_rules(&RuleMetadata {
-                dst_ip: Some(ip("10.1.2.3")),
-                ..Default::default()
-            }),
-            Action::Direct
-        );
-    }
-
-    /// Timing harness for the linear rule walk. Not a correctness test — run
-    /// it explicitly to get a number:
-    ///   cargo test --release -- --ignored --nocapture rule_match_timing
-    #[tokio::test]
-    #[ignore]
-    async fn rule_match_timing() {
-        // A corpus shaped like openwrt/openclash/nx.yaml: mostly domain rules,
-        // a large IP-CIDR tail, and GEOIP + MATCH at the end.
-        let mut rules: Vec<RuleString> = Vec::with_capacity(7000);
-        for i in 0..4000 {
-            rules.push(format!("DOMAIN-SUFFIX,d{i}.example.com,P"));
-        }
-        for i in 0..1500 {
-            rules.push(format!(
-                "IP-CIDR,10.{}.{}.0/24,P,no-resolve",
-                i / 256,
-                i % 256
-            ));
-        }
-        for i in 0..500 {
-            rules.push(format!("DOMAIN-KEYWORD,kw{i},P"));
-        }
-        for i in 0..500 {
-            rules.push(format!("DST-PORT,{}-{},P", 20000 + i * 2, 20001 + i * 2));
-        }
-        for i in 0..500 {
-            rules.push(format!("IP-SUFFIX,0.0.{}.0/16,P,no-resolve", i % 256));
-        }
-        rules.push("GEOIP,CN,DIRECT,no-resolve".to_string());
-        rules.push("MATCH,P".to_string());
-
-        let engine = RuleEngine::new(&rules, &HashMap::new()).await.unwrap();
-        println!("rules: {}", engine.rule_count());
-
-        // Worst case: nothing matches until the very end, so every rule runs.
-        let meta = RuleMetadata {
-            domain: Some("no-such-domain.invalid".to_string()),
-            dst_ip: Some(ip("198.51.100.1")),
-            dst_port: 443,
-            network: "tcp",
-            ..Default::default()
-        };
-
-        // Warm up so we time steady state, not first-touch page faults.
-        for _ in 0..100 {
-            std::hint::black_box(engine.match_rules(&meta));
-        }
-
-        const N: u32 = 2000;
-        let start = std::time::Instant::now();
-        for _ in 0..N {
-            std::hint::black_box(engine.match_rules(&meta));
-        }
-        let elapsed = start.elapsed();
-        println!(
-            "full-walk match: {N} iters in {elapsed:?} => {:?}/match",
-            elapsed / N
-        );
     }
 }

@@ -103,59 +103,16 @@ impl ProxyGroup for FallbackGroup {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
+    use super::super::test_support::checks_of;
     use super::*;
-
-    fn make_store() -> Arc<ProxyStateStore> {
-        Arc::new(ProxyStateStore::new())
-    }
-
-    fn make_hc(url: &str, interval: u64) -> HealthCheckOpts {
-        HealthCheckOpts {
-            url: url.to_string(),
-            interval_secs: interval,
-            max_failed_times: None,
-            test_timeout: None,
-            lazy: false,
-            expected_status: None,
-        }
-    }
-
-    #[test]
-    fn defaults_are_correct() {
-        let group = FallbackGroup::new(
-            "fb".to_string(),
-            vec!["a".to_string(), "b".to_string()],
-            make_hc("http://test.example/204", 600),
-            make_store(),
-        );
-        assert_eq!(group.name(), "fb");
-        assert_eq!(group.group_type(), "Fallback");
-        assert_eq!(group.base().interval(), Duration::from_secs(600));
-        assert_eq!(group.base().test_url(), "http://test.example/204");
-        assert_eq!(group.all(), vec!["a".to_string(), "b".to_string()]);
-    }
-
-    #[test]
-    fn now_before_health_check_returns_first_proxy() {
-        let group = FallbackGroup::new(
-            "fb".to_string(),
-            vec!["primary".to_string(), "backup".to_string()],
-            make_hc("http://test.example/204", 300),
-            make_store(),
-        );
-        // No health check has run, alive map is empty.
-        assert_eq!(group.now(), "primary");
-    }
 
     #[test]
     fn select_force_pins_proxy() {
         let group = FallbackGroup::new(
             "fb".to_string(),
             vec!["a".to_string(), "b".to_string()],
-            make_hc("http://test.example/204", 300),
-            make_store(),
+            checks_of("http://test.example/204"),
+            Arc::default(),
         );
         assert!(group.select("b"));
         assert_eq!(group.now(), "b");
@@ -165,21 +122,10 @@ mod tests {
     }
 
     #[test]
-    fn empty_proxies_now_returns_empty_string() {
-        let group = FallbackGroup::new(
-            "empty".to_string(),
-            vec![],
-            make_hc("http://test.example/204", 300),
-            make_store(),
-        );
-        assert_eq!(group.now(), "");
-    }
-
-    #[test]
     fn dead_pin_is_cleared_and_first_alive_wins() {
         // mihomo compat: fallback.go findAliveProxy — a dead pinned proxy
         // clears `selected`; now() and routing then agree on first-alive.
-        let store = make_store();
+        let store = Arc::new(ProxyStateStore::new());
         let url = "http://test.example/204";
         store.record_result("a", url, Some(100));
         store.record_result("b", url, None);
@@ -187,7 +133,7 @@ mod tests {
         let group = FallbackGroup::new(
             "fb".to_string(),
             vec!["a".to_string(), "b".to_string()],
-            make_hc(url, 300),
+            checks_of(url),
             store.clone(),
         );
         assert!(group.select("b"));
@@ -200,22 +146,5 @@ mod tests {
         // "b" comes back alive: pin stays cleared, first alive still wins.
         store.record_result("b", url, Some(50));
         assert_eq!(group.now(), "a");
-    }
-
-    #[test]
-    fn now_picks_first_alive() {
-        let store = make_store();
-        let url = "http://test.example/204";
-        // Mark "primary" as dead, "backup" as alive
-        store.record_result("primary", url, None);
-        store.record_result("backup", url, Some(200));
-
-        let group = FallbackGroup::new(
-            "fb".to_string(),
-            vec!["primary".to_string(), "backup".to_string()],
-            make_hc(url, 300),
-            store,
-        );
-        assert_eq!(group.now(), "backup");
     }
 }

@@ -22,8 +22,8 @@
 //! Datagrams (v3) follow the header `[Version=1][CommandUDP=6][0]` and the same
 //! reply, each in a chunk of its own, see [`SnellPackets`].
 //!
-//! v4/v5 (newV4Conn) and the `reuse` v2 session pool are NOT ported: such nodes
-//! are refused when the config is loaded.
+//! v4/v5 (newV4Conn), v6 and the `reuse` v2 session pool are NOT ported: such
+//! nodes are refused when the config is loaded.
 
 use std::io;
 use std::net::IpAddr;
@@ -57,6 +57,7 @@ const SNELL_VERSION2: u8 = 2;
 const SNELL_VERSION3: u8 = 3;
 const SNELL_VERSION4: u8 = 4;
 const SNELL_VERSION5: u8 = 5;
+const SNELL_VERSION6: u8 = 6;
 const DEFAULT_SNELL_VERSION: u8 = SNELL_VERSION1;
 
 /// The `Version` byte written at the head of every request (mihomo `Version byte = 1`).
@@ -776,8 +777,12 @@ impl SnellOutbound {
         let obfs = config.option::<ObfsOption>("obfs-opts")?;
         let obfs = obfs.filter(|obfs| !obfs.mode.is_empty());
         if let Some(ObfsOption { mode, .. }) = &obfs {
-            if mode != "tls" && mode != "http" {
-                return Err(anyhow!("snell {addr} obfs mode error: {mode}"));
+            match mode.as_str() {
+                "tls" | "http" => {}
+                "shadow-tls" | "restls" | "jls" => bail!(Unsupported(format!(
+                    "snell {addr}: obfs mode {mode} not supported yet"
+                ))),
+                _ => return Err(anyhow!("snell {addr} obfs mode error: {mode}")),
             }
         }
 
@@ -807,6 +812,11 @@ impl SnellOutbound {
                 // mihomo compat: v4/v5 use newV4Conn framing, which is not ported here.
                 bail!(Unsupported(format!(
                     "snell {addr}: version {version} (v4/v5) not supported yet"
+                )));
+            }
+            SNELL_VERSION6 => {
+                bail!(Unsupported(format!(
+                    "snell {addr}: version {version} not supported yet"
                 )));
             }
             other => return Err(anyhow!("snell version error: {other}")),
@@ -1028,135 +1038,69 @@ mod tests {
         assert!(SnellPackets.encode(&vec![0; most + 1], &target).is_err());
     }
 
-    #[test]
-    fn argon2id_kdf_matches_reference() {
-        // mihomo compat: argon2.IDKey(psk, salt, 3, 8, 1, 32)[:key_size].
-        // Compute the reference independently via the argon2 crate and assert
-        // snell_kdf agrees for both cipher key sizes.
-        let psk = b"my-secret-psk";
-        let salt = [0x11u8; SALT_SIZE];
+    /// Sealed by OpenSSL, under ChaCha20-Poly1305 for version 1 and AES-128-GCM
+    /// for version 3, with the key from its Argon2id.
+    ///
+    /// mihomo compat: cipher.go snellKDF, snell.go StreamConn.
+    #[tokio::test]
+    async fn chunk_known_answers_by_version() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        use argon2::{Algorithm, Argon2, Params, Version};
-        let params = Params::new(8, 3, 1, Some(32)).unwrap();
-        let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-        let mut reference = [0u8; 32];
-        argon2
-            .hash_password_into(psk, &salt, &mut reference)
-            .unwrap();
+        for (version, sealed) in [
+            (
+                1,
+                "69e3d57a8892879c3d758614e968b026b235f5548e6cf2f5f8ffaf7c6767dbabdbb3517048b2664d",
+            ),
+            (
+                3,
+                "552346bae99508ffd03caaf3629176e01201ef57e99546cb49194cd72bd10ccce602931e61bb87d9",
+            ),
+        ] {
+            let cipher = SnellCipher::for_version(version);
+            let (psk, salt) = (b"my-secret-psk", [0x11; SALT_SIZE]);
+            let sealer = CachedCipher::new(cipher, &snell_kdf(psk, &salt, cipher.key_size()));
+            let chunk = build_initial_buffer(&salt, &sealer, &mut NonceCounter::new(), b"\0hello");
+            assert_eq!(
+                hex::encode(&chunk[SALT_SIZE..]),
+                sealed,
+                "version {version}"
+            );
 
-        // 32-byte key (ChaCha20, version 1)
-        let k32 = snell_kdf(psk, &salt, 32);
-        assert_eq!(k32.len(), 32);
-        assert_eq!(&k32[..], &reference[..]);
-
-        // 16-byte key (AES-128-GCM, version >= 2) is a prefix of the full output
-        let k16 = snell_kdf(psk, &salt, 16);
-        assert_eq!(k16.len(), 16);
-        assert_eq!(&k16[..], &reference[..16]);
-
-        // Different salt -> different key
-        let salt2 = [0x22u8; SALT_SIZE];
-        let other = snell_kdf(psk, &salt2, 32);
-        assert_ne!(k32, other);
+            // The server's chunks are no different; its first starts with the reply.
+            let (client, mut server) = tokio::io::duplex(1024);
+            server.write_all(&chunk).await.unwrap();
+            let mut client = SnellStream::new(client, cipher, psk.to_vec(), Vec::new());
+            let mut data = [0; 5];
+            let read = client.read_exact(&mut data).await;
+            assert!(read.is_ok(), "version {version}: {read:?}");
+            assert_eq!(&data, b"hello", "version {version}");
+        }
     }
 
+    /// mihomo compat: snell.go WriteHeaderWithReuse.
     #[test]
-    fn cipher_selection_by_version() {
-        assert_eq!(SnellCipher::for_version(1), SnellCipher::ChaCha20Poly1305);
-        assert_eq!(SnellCipher::for_version(2), SnellCipher::Aes128Gcm);
-        assert_eq!(SnellCipher::for_version(3), SnellCipher::Aes128Gcm);
-        assert_eq!(SnellCipher::for_version(4), SnellCipher::Aes128Gcm);
-        assert_eq!(SnellCipher::ChaCha20Poly1305.key_size(), 32);
-        assert_eq!(SnellCipher::Aes128Gcm.key_size(), 16);
+    fn request_header_by_version_and_reuse() {
+        for (version, reuse, command) in [(1, false, 1), (2, false, 5), (4, true, 5)] {
+            let expected = [&[1, command, 0, 11], &b"example.com\x01\xbb"[..]].concat();
+            let header = build_header("example.com", 443, version, reuse);
+            assert_eq!(header, expected, "version {version}, reuse {reuse}");
+        }
     }
 
+    /// mihomo compat: snell.go ReadReply.
     #[test]
-    fn header_encoding_connect() {
-        // version 1, no reuse -> CommandConnect
-        let h = build_header("example.com", 443, 1, false);
-        // [Version=1][cmd=1][clientID=0][hostlen=11]["example.com"][port BE]
-        assert_eq!(h[0], HEADER_VERSION);
-        assert_eq!(h[1], COMMAND_CONNECT);
-        assert_eq!(h[2], 0);
-        assert_eq!(h[3], 11);
-        assert_eq!(&h[4..15], b"example.com");
-        assert_eq!(&h[15..17], &443u16.to_be_bytes());
-        assert_eq!(h.len(), 17);
-    }
-
-    #[test]
-    fn header_encoding_connect_v2_for_version2() {
-        let h = build_header("a.com", 80, 2, false);
-        assert_eq!(h[1], COMMAND_CONNECT_V2);
-    }
-
-    #[test]
-    fn header_encoding_connect_v2_for_reuse() {
-        let h = build_header("a.com", 80, 4, true);
-        assert_eq!(h[1], COMMAND_CONNECT_V2);
-    }
-
-    #[test]
-    fn reply_tunnel_ok() {
-        assert!(parse_reply(&[COMMAND_TUNNEL]).is_ok());
-        // trailing data after the tunnel byte is fine
-        assert!(parse_reply(&[COMMAND_TUNNEL, 0xAB, 0xCD]).is_ok());
-    }
-
-    #[test]
-    fn reply_error_with_message() {
-        // [cmd=2][code=7]["oops"] -> len=4
-        let mut frame = vec![COMMAND_ERROR, 7, 4];
-        frame.extend_from_slice(b"oops");
-        let err = parse_reply(&frame).unwrap_err();
-        let s = err.to_string();
-        assert!(s.contains("code: 7"), "got: {s}");
-        assert!(s.contains("message: oops"), "got: {s}");
-    }
-
-    #[test]
-    fn reply_unknown_command() {
-        let err = parse_reply(&[0x7F]).unwrap_err();
-        assert!(err.to_string().contains("command not support"));
-    }
-
-    #[test]
-    fn reply_error_truncated() {
-        // cmd=2 but no code/len bytes
-        assert!(parse_reply(&[COMMAND_ERROR]).is_err());
-        // has code+len but message shorter than declared
-        assert!(parse_reply(&[COMMAND_ERROR, 1, 10, b'x']).is_err());
-    }
-
-    #[test]
-    fn initial_buffer_roundtrips_header_through_aead() {
-        // Encrypt a header with a fresh salt, then decrypt it back using a
-        // second cipher derived from the same salt+psk (as the server would).
-        let psk = b"psk-abc";
-        let salt = generate_salt();
-        let cipher = SnellCipher::ChaCha20Poly1305;
-        let subkey = snell_kdf(psk, &salt, cipher.key_size());
-        let enc = CachedCipher::new(cipher, &subkey);
-        let mut nonce = NonceCounter::new();
-
-        let header = build_header("example.org", 8443, 1, false);
-        let buf = build_initial_buffer(&salt, &enc, &mut nonce, &header);
-
-        // starts with the salt
-        assert_eq!(&buf[..SALT_SIZE], &salt[..]);
-
-        // decrypt length (nonce 0) then payload (nonce 1)
-        let dec = CachedCipher::new(cipher, &subkey);
-        let mut dn = NonceCounter::new();
-        let mut len_chunk = buf[SALT_SIZE..SALT_SIZE + 2 + TAG_LEN].to_vec();
-        dec.decrypt_in_place(dn.current(), &mut len_chunk).unwrap();
-        dn.increment();
-        let plen = ((len_chunk[0] as usize) << 8) | (len_chunk[1] as usize);
-        assert_eq!(plen, header.len());
-
-        let start = SALT_SIZE + 2 + TAG_LEN;
-        let mut payload = buf[start..start + plen + TAG_LEN].to_vec();
-        dec.decrypt_in_place(dn.current(), &mut payload).unwrap();
-        assert_eq!(&payload, &header);
+    fn a_reply_may_be_an_error() {
+        for (reply, expected) in [
+            (
+                &b"\x02\x07\x04oops"[..],
+                "server reported code: 7, message: oops",
+            ),
+            (b"\x02", "snell: truncated error reply"),
+            (b"\x02\x01\x0ax", "snell: truncated error message"),
+            (b"\x7f", "snell: command not support (127)"),
+        ] {
+            let error = parse_reply(reply).expect_err(expected);
+            assert_eq!(error.to_string(), expected);
+        }
     }
 }

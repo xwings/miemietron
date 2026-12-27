@@ -226,95 +226,43 @@ pub fn default_alpn_for(fingerprint: TlsFingerprint) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kx_group::{SECP256R1, X25519};
+    use TlsFingerprint::{Android, Chrome, Firefox, Ios, Random, Safari};
 
     #[test]
-    fn parse_fingerprint_variants() {
-        assert_eq!(
-            TlsFingerprint::from_str_opt(Some("chrome")),
-            TlsFingerprint::Chrome
-        );
-        assert_eq!(
-            TlsFingerprint::from_str_opt(Some("Chrome")),
-            TlsFingerprint::Chrome
-        );
-        assert_eq!(
-            TlsFingerprint::from_str_opt(Some("FIREFOX")),
-            TlsFingerprint::Firefox
-        );
-        assert_eq!(
-            TlsFingerprint::from_str_opt(Some("safari")),
-            TlsFingerprint::Safari
-        );
-        assert_eq!(
-            TlsFingerprint::from_str_opt(Some("ios")),
-            TlsFingerprint::Ios
-        );
-        assert_eq!(
-            TlsFingerprint::from_str_opt(Some("android")),
-            TlsFingerprint::Android
-        );
-        assert_eq!(
-            TlsFingerprint::from_str_opt(Some("random")),
-            TlsFingerprint::Random
-        );
-        assert_eq!(
-            TlsFingerprint::from_str_opt(Some("randomized")),
-            TlsFingerprint::Random
-        );
-        assert_eq!(
-            TlsFingerprint::from_str_opt(Some("none")),
-            TlsFingerprint::None
-        );
-        assert_eq!(TlsFingerprint::from_str_opt(Some("")), TlsFingerprint::None);
-        assert_eq!(
-            TlsFingerprint::from_str_opt(Some("unknown")),
-            TlsFingerprint::None
-        );
-        assert_eq!(TlsFingerprint::from_str_opt(None), TlsFingerprint::None);
+    fn a_name_stands_for_a_browser() {
+        for (name, fingerprint) in [
+            (Some("chrome"), Chrome),
+            (Some("FIREFOX"), Firefox),
+            (Some("safari"), Safari),
+            (Some("ios"), Ios),
+            (Some("android"), Android),
+            (Some("random"), Random),
+            (Some("randomized"), Random),
+            (Some("none"), TlsFingerprint::None),
+            (Some(""), TlsFingerprint::None),
+            (Some("unknown"), TlsFingerprint::None),
+            (None, TlsFingerprint::None),
+        ] {
+            assert_eq!(TlsFingerprint::from_str_opt(name), fingerprint, "{name:?}");
+        }
     }
 
     #[test]
-    fn chrome_provider_has_correct_suite_count() {
-        let provider = make_crypto_provider(TlsFingerprint::Chrome);
-        // 3 TLS 1.3 + 6 TLS 1.2 = 9
-        assert_eq!(provider.cipher_suites.len(), 9);
-    }
-
-    #[test]
-    fn chrome_first_suite_is_aes128() {
-        let provider = make_crypto_provider(TlsFingerprint::Chrome);
-        // Chrome prefers TLS13_AES_128_GCM_SHA256 first
-        assert_eq!(provider.cipher_suites[0], TLS13_AES_128_GCM_SHA256,);
-    }
-
-    #[test]
-    fn firefox_chacha20_before_aes256_in_tls13() {
-        let provider = make_crypto_provider(TlsFingerprint::Firefox);
-        // Firefox: AES128, CHACHA20, AES256 in TLS 1.3
-        assert_eq!(provider.cipher_suites[0], TLS13_AES_128_GCM_SHA256);
-        assert_eq!(provider.cipher_suites[1], TLS13_CHACHA20_POLY1305_SHA256);
-        assert_eq!(provider.cipher_suites[2], TLS13_AES_256_GCM_SHA384);
-    }
-
-    #[test]
-    fn safari_kx_starts_with_p256() {
-        let provider = make_crypto_provider(TlsFingerprint::Safari);
-        // Safari / Apple prefers P-256 over X25519
-        assert_eq!(provider.kx_groups[0].name(), kx_group::SECP256R1.name());
-    }
-
-    #[test]
-    fn none_returns_default_provider() {
-        let provider = make_crypto_provider(TlsFingerprint::None);
-        let default = ring_provider::default_provider();
-        assert_eq!(provider.cipher_suites.len(), default.cipher_suites.len());
-    }
-
-    #[test]
-    fn random_shuffles_suites() {
-        // Just verify it doesn't panic and returns the right count
-        let provider = make_crypto_provider(TlsFingerprint::Random);
-        let default = ring_provider::default_provider();
-        assert_eq!(provider.cipher_suites.len(), default.cipher_suites.len());
+    fn browsers_differ_in_the_order_of_what_they_offer() {
+        let aes_128 = TLS13_AES_128_GCM_SHA256;
+        let aes_256 = TLS13_AES_256_GCM_SHA384;
+        let chacha = TLS13_CHACHA20_POLY1305_SHA256;
+        for (browser, tls13_suites, group) in [
+            (Chrome, [aes_128, aes_256, chacha], X25519),
+            (Firefox, [aes_128, chacha, aes_256], X25519),
+            (Safari, [aes_128, aes_256, chacha], SECP256R1),
+        ] {
+            let provider = make_crypto_provider(browser);
+            assert_eq!(provider.cipher_suites[..3], tls13_suites, "{browser}");
+            // Six more are for TLS 1.2.
+            assert_eq!(provider.cipher_suites.len(), 9, "{browser}");
+            assert_eq!(provider.kx_groups[0].name(), group.name(), "{browser}");
+        }
     }
 }

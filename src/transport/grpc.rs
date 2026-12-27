@@ -118,7 +118,7 @@ impl AsyncRead for GrpcStream {
             if buf.filled().len() > before || buf.remaining() == 0 {
                 return Poll::Ready(Ok(()));
             }
-            this.incoming = ready!(this.inner.poll_data(cx))?;
+            this.incoming = ready!(this.inner.answer.poll_data(cx))?;
             if this.incoming.is_empty() {
                 return Poll::Ready(Ok(()));
             }
@@ -184,9 +184,9 @@ where
         .header("user-agent", user_agent.unwrap_or("grpc-go/1.36.0"))
         .body(())
         .context("invalid grpc-opts")?;
-    let sender = handshake(stream, DEFAULT_STREAM_WINDOW).await?;
+    let connection = handshake(stream, DEFAULT_STREAM_WINDOW).await?;
     Ok(GrpcStream {
-        inner: H2Stream::open(sender, request)?,
+        inner: H2Stream::open(connection, request)?,
         incoming: Bytes::new(),
         next: Next::Header(HEADER),
     })

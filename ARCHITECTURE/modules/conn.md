@@ -1,5 +1,5 @@
 ---
-eatmycode_version: "2.0.0"
+eatmycode_version: "3.0.0"
 ---
 # Connection Routing and Relay
 
@@ -9,111 +9,84 @@ Read when: changing src/conn/, retry, domain recovery, per-connection routing, c
 
 ## Responsibility and Status
 
-Owns inbound-to-outbound coordination and byte-counted TCP/UDP relay.
-Status: `in progress` toward full parity; implemented; real-config checks remain necessary for routing changes.
+Owns the way of a connection from an inbound to an outbound: recovering the
+host, sniffing, matching, dialing and the counted relay of TCP and UDP.
+Status: `in progress` toward full parity.
 
 ## Code Map
 
 | Path / symbol | Role |
 | --- | --- |
-| `src/conn/mod.rs` / `handle_tcp`, `handle_inner`, `carry` | A client's or the core's own stream: recovery, sniffing, route, dial, relay |
-| `src/conn/mod.rs` / `resolve_route`, `Ways` | Mode/rule match with in-walk host resolution; targets the walk passes over |
-| `src/conn/mod.rs` / `dial_with_retry`, `Retry` | Per-attempt group path, early handshake, retry budget |
-| `src/conn/mod.rs` / `relay_bidirectional`, `pump` | Pooled 16 KiB copy buffers, flush while there is nothing to read |
-| `src/conn/mod.rs` / `Traffic`, `CountingStream`, `Tracked` | Byte counts; entry in `/connections` for as long as it exists |
-| `src/conn/inbound.rs` / `Inbound` | Who opened a connection and how it came in |
-| `src/conn/destination.rs` / `Destination`, `DnsMode` | Host, address and what the outbound is told of them |
-| `src/conn/nameserver.rs` / `dial_nameserver` | Connections to nameservers that rules or an outbound carry |
-| `src/conn/udp.rs` / `handle_udp`, `enqueue` | One session per client socket: sniff, route, dial, relay |
-| `src/conn/udp.rs` / `Targets` | Destination mapping per session, both directions |
+| `src/conn/mod.rs` / `carry`, `resolve_route`, `dial_with_retry` | The way of a stream |
+| `src/conn/mod.rs` / `relay_bidirectional`, `Traffic` | Relay; byte counts and `/connections` |
+| `src/conn/destination.rs`, `inbound.rs` / `Destination`, `Inbound` | Where to, and what the outbound is told; who and through what |
+| `src/conn/udp.rs` / `handle_udp`, `Targets` | One session per client socket |
+| `src/conn/nameserver.rs` | Connections to nameservers that rules or an outbound carry |
 
 ## Local Conventions
 
-Root conventions suffice; tests live beside their owning implementation.
+[Root conventions](../../ARCHITECTURE.md#code-conventions) suffice.
 
 ## Contracts and Invariants
 
-One generation of resolver, rules and proxies serves a connection from start to
-end. While the first lists of providers or geo databases are missing
-(`is_loading`), clients are turned away: rules without their lists would send
-them where they must not go. The core's own connections go ahead, since they
-fetch the lists; through an empty group they go DIRECT.
-
-`Destination` is recovered before matching. Host and real address belong
-together: a fake IP goes, one found by sniffing that replaces the host blanks
-the address, `hosts` sets it. The sniffed host always counts for domain rules.
-The host is resolved inside the rule walk
-(`RuleEngine::match_rules_resolving`), by the first rule that asks for the
-destination IP: rules before it, `no-resolve` ones included, saw none. One
-5 s resolution at most; an error continues with no real IP. Rules that lead to
-PASS, or for UDP to an adapter without it, leave the connection to the next one
-(`Ways`). Preserve first-match and mode semantics.
-
-Dialing mirrors mihomo's `retry`: at most ten attempts inside 5 s with jittered
-backoff, ended early by the `shouldStopRetry` errors and by
-`proxy::Unsupported`. Every attempt resolves the rule's target again with the
-connection's `Flow`, so each group on the path selects afresh, is touched and
-hears the result; each failure is one `[TCP] dial ...` / `[UDP] dial ...`
-warning. A TCP outbound that owes its server a request header
-(`OutboundHandler::handshake`) is written to inside the attempt, with the
-client bytes that arrived within 200 ms. `/connections` chains list the
-outbound and every group on the path. The process of a client is only looked up
-if a rule asks for it (`find-process-mode: strict`), in `spawn_blocking` for at
-most 100 ms; unknown is empty, uid 0.
-
-The end of one direction is passed on and the other goes on; a connection that
-breaks ends both at once. While a side has nothing to say, what was written to
-the other is flushed: an encrypted stream may hold on to it.
-
-UDP has one session per client socket, as mihomo's NAT table: inbounds key
-their queue (128 datagrams, overflow dropped) by the source address and pass
-each datagram with its destination. The first datagram is sniffed, matched and
-dialed (`connect_datagram_from`, 5 s retry budget); later ones use the same
-outbound packet connection whatever their destination. `Targets` maps each
-destination the client used to the address dialed (hosts, mapped real
-addresses dialed as they are, names resolved once) and maps reply sources
-back, so a reply reaches the client from the address it wrote to and an
-unsolicited peer from its own. A failed write is dropped; a read error, 60 s
-without traffic, a closed queue or a controller close end the session. The
-queue closes before the outbound does (5 s at most), so that the client's next
-datagram begins a new session. Forward and reverse run concurrently, including
-replay of collected packets. Sniffer collection bounds belong to
-[sniffer](sniffer.md).
-
-Exact info-log strings are tested because OpenClash consumes them
-(`format_metadata_log`, `chain_display`, `format_dial_error`).
+- One generation of resolver, rules and proxies serves a connection to its end:
+  take each from `AppState` once (`carry`).
+- Until the first attempt to fetch missing lists and databases is over
+  (`is_loading`), clients are turned away, as rules without lists misroute them.
+  The core's own connections pass: they fetch the lists.
+- Host and address of a `Destination` belong together: a fake IP is dropped, a
+  sniffed host that replaces the host blanks the address, `hosts` sets it. A
+  sniffed host counts for domain rules even if it does not replace.
+- The first rule that needs the address has it resolved, inside the walk
+  ([rules](rules.md)); a failure goes on without one.
+- A rule that leads to PASS, or for UDP to an outbound without it, leaves the
+  connection to the next rule (`Ways`).
+- Each attempt to dial resolves the path of groups again, so that every group
+  selects afresh and hears the result. `Retry` bounds attempts and time;
+  `Unsupported` ends it (`dial_with_retry`).
+- An outbound that owes its server a header is written to inside the attempt,
+  VMess and VLESS with what the client sent within 200 ms (`EarlyData`).
+- A relay flushes whenever there is nothing to read, as encrypted streams hold on
+  to what was written (`pump`).
+- The end of one direction, `UnexpectedEof` included, leaves the other, and so
+  does a failed write, unlike in mihomo; any other failed read ends both. Streams
+  must keep the two apart, or a server takes a part of an upload for all of it.
+- A UDP session belongs to a client socket, not to a destination, and keeps the
+  outbound of its first datagram. `Targets` maps replies back to the address the
+  client wrote to. Its queue closes before the outbound, so that the next
+  datagram begins a new session.
+- Replay of sniffed datagrams must not hold up replies (`udp.rs`).
+- The log lines of connections are mihomo's word for word, as OpenClash and
+  dashboards show them: `format_metadata_log`, `chain_display`, `format_dial_error`.
 
 ## Dependencies and Boundaries
 
-Read [DNS](dns.md) and [rules](rules.md) when metadata/resolution changes;
-[outbounds](outbounds.md)/[groups](proxy-groups.md) for dial/selection changes;
-[sniffer](sniffer.md) for its policy and read-ahead/replay and [inbound](inbound.md) or
-[TUN](tun.md) for accepted-flow contracts. `resource::http` downloads through
-`handle_inner`.
+Inbounds ([inbound](inbound.md), [TUN](tun.md)) hand over accepted flows. Read
+[DNS](dns.md) and [rules](rules.md) when metadata or resolution change,
+[outbounds](outbounds.md) and [groups](proxy-groups.md) for dialing, and
+[sniffer](sniffer.md) for collecting and replay. `resource::http` downloads
+through `handle_inner`.
 
 ## Change Guide
 
 | Change trigger | Inspect / extend | Required docs / checks |
 | --- | --- | --- |
-| Metadata/rules/retry | `carry`, `Destination`, UDP route, route/retry tests | DNS/rules + root real-config checks |
-| Relay/queues | `pump`, `udp.rs` | `cargo test conn`; cancellation/backpressure coverage |
-| Info logging, `/connections` | `format_metadata_log`, `chain_display`, `ConnectionMetadata` | Exact-string tests, field names of upstream |
+| Metadata, rules, retry | `carry`, `Destination`, `Retry` | [DNS](dns.md), [rules](rules.md); real-config check |
+| Relay, queues | `pump`, `udp.rs` | `cargo test conn`; cancellation and backpressure |
+| Log lines, `/connections` | `format_metadata_log`, `ConnectionMetadata` | Exact strings and field names of upstream |
 
 ## Verification
 
-`cargo test conn` at root covers relay/counting stress, log formatting, the
-retry budget, early handshake and group path. `cargo test conn::udp` covers
-fragmented QUIC, sniff policy, multi-destination sessions with reply sources,
-listing/closing and backpressure; `cargo test rules::tests` covers in-walk
-resolution. Run the root real-config smoke check for every connection change
-and inspect controller chains, rule and upload/download counters. For UDP,
-compare with mihomo through a SOCKS5 UDP client sending to several destinations
-from one socket: one egress port, each reply from its own address.
+`cargo test conn` and always the real-config check of the
+[root](../../ARCHITECTURE.md#verification): chains, rule, byte counts. For UDP,
+send to several destinations from one socket through SOCKS5: one egress port, each
+reply from its own address. Tests know the wording of the log lines, not that they
+are logged (`log_connection`).
 
 ## Known Gaps
 
-`remoteDestination`, `sourceGeoIP`, `destinationGeoIP`, `sourceIPASN` and
-`destinationIPASN` of `/connections` are not filled in as upstream, and log
-lines name neither process nor user. DIRECT UDP resolves names with the default
-resolver rather than a separate direct one. TCP sniff failure cache is an
-approximation (see sniffer).
+Missing in `/connections`: `sourceGeoIP`, `destinationGeoIP`, `sourceIPASN`,
+`destinationIPASN`, `providerChains` and `rematchName`. `remoteDestination` repeats
+the destination instead of naming the server dialed. Log lines name neither
+process nor user. Totals include connections to nameservers, which mihomo leaves
+out.

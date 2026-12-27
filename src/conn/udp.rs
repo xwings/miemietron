@@ -613,7 +613,7 @@ mod tests {
         assert!(sink.try_recv(&mut [0; 16]).is_err());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn incomplete_quic_times_out_and_replays_original_datagram() {
         let (tx, mut rx) = mpsc::channel(UDP_QUEUE_SIZE);
         let first = UdpPacket::new(

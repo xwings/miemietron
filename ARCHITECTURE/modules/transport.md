@@ -1,5 +1,5 @@
 ---
-eatmycode_version: "2.0.0"
+eatmycode_version: "3.0.0"
 ---
 # Stream Transports
 
@@ -9,99 +9,82 @@ Read when: changing src/transport/, socket options, TLS verification, Reality, b
 
 ## Responsibility and Status
 
-Owns protocol-independent TCP/security/wrapper composition. Status: `in progress` toward full parity; implemented for TCP, TLS, WS (with early data and `v2ray-http-upgrade`), gRPC, H2, H2-XHTTP and Reality. Reality sends
-mihomo's uTLS ClientHellos; plain TLS does not. Protocol interoperation needs the targeted checks below.
+Owns outgoing sockets and what is layered on them: TLS or Reality, then WebSocket,
+gRPC, H2 or XHTTP. Status: `in progress` toward full parity; interoperation needs
+the live checks below.
 
 ## Code Map
 
 | Path / symbol | Role |
 | --- | --- |
-| `src/transport/tcp.rs` / `configure`, `connect_any`, `ConnectOpts` | Process-wide socket settings; TCP, UDP and ICMP sockets |
-| `src/transport/tcp.rs` / `configure_accepted` | Options of a client's connection |
-| `src/transport/egress.rs` / `Finder` | The interface to a destination while a TUN runs |
-| `src/transport/stack.rs` / `wrap_transport` | Shared security then transport layering |
-| `src/transport/tls.rs`, `fingerprint.rs` | rustls config cache, connectors, verification, pins, cipher/group ordering |
-| `src/transport/http.rs` / `HttpConnection` | Connections for hyper's HTTP client (DoH, HTTP proxy) |
-| `src/transport/reality.rs`, `reality/{hello,tls13,cert,fallback}.rs`, `x25519mlkem768.rs` | Reality: uTLS-preset hello, session-ID auth, its own TLS 1.3 client, fallback fetch |
-| `src/transport/{ws,grpc,h2_transport,xhttp}.rs` | Async wrappers and framing |
+| `src/transport/tcp.rs` / `connect_any`, `ConnectOpts` | Settings of the process; TCP, UDP and ICMP sockets |
+| `src/transport/egress.rs` / `Finder` | The interface to a destination, for `auto-detect-interface` |
+| `src/transport/stack.rs` / `wrap_transport` | Security, then transport |
+| `src/transport/{tls,fingerprint}.rs` / `TlsConfigKey` | rustls: verification, pins, cached configs |
+| `src/transport/reality.rs`, `reality/`, `x25519mlkem768.rs` | Reality and its own TLS 1.3 client |
+| `src/transport/{ws,grpc,h2_transport,xhttp,http}.rs` | Wrappers; connections of hyper's client |
 
 ## Local Conventions
 
-Root conventions suffice; tests live beside their owning implementation.
+[Root conventions](../../ARCHITECTURE.md#code-conventions) suffice.
 
 ## Contracts and Invariants
 
-Each wrapper accepts AsyncRead/AsyncWrite; `proxy::carrier` chooses spec/ALPN.
-`Secured`/`Layered` enums keep composition statically dispatched. Security wraps
-TCP before WS/gRPC/H2/XHTTP. Unsupported paths error rather than degrade.
-
-TCP uses configured SO_MARK only. OpenClash bypass is a process-GID contract;
-TUN loop avoidance uses physical-interface binding. Per-proxy interface wins,
-then explicit global interface, then the one `Finder` sees leading to the
-destination: a neighbour's own interface, else that of the default route,
-looked up again after a second. Loopback destinations are never bound. Apply
-configured keepalive to outbound and accepted sockets; disable when requested.
-Outbound and accepted sockets enable TCP_NODELAY as Go does: small records and
-the end of an answer must not wait for Nagle/delayed-ACK interactions.
-
-`connect_any` dials the first address of each family at once and goes on to
-the next of a family when one fails; `tcp-concurrent` dials all.
-
-gRPC, H2 and XHTTP announce Go's receive windows (4 MiB per stream), which is
-the rate a long way allows, and set h2's budget for small unread frames to the
-same: its default closes the connection of a slow reader. No wrapper waits for
-the server unless its protocol does: `connect_grpc` returns before the
-response header, which servers send with their first message. Each stream has a
-connection of its own; nothing is shared or pooled.
-
-`fingerprint` of a node pins the SHA-256 of a certificate; a browser's name in
-it is let through and pins nothing. Normal TLS config is cached process-wide by
-verification mode, pin, fingerprint and effective ALPN. ServerName remains per
-dial. Certificate validity is judged by
-`ntp::now()`. Reality shares none of this: it does not use rustls, and every
-connection builds its own hello and keys.
-
-Read [Reality contract](../topics/reality.md) for any Reality hello, preset,
-TLS 1.3 client, certificate or key-exchange change. Authentication is inside
-the TLS 1.3 ClientHello session ID, not an application header. An ordinary
-camouflage certificate must fail proxy authentication. A stream may hold
-written data until flushed: relays must flush before waiting on a read. Read
-[XHTTP contract](../topics/xhttp.md) when editing XHTTP modes/options or H2
-request framing; it owns that expanded wrapper contract.
+- SO_MARK is set only if configured: the way past OpenClash's rules is the GID
+  ([runtime](runtime.md)), the way past the TUN is the interface.
+- The interface of the node wins, then the global one, then the one `Finder`
+  sees leading to the destination. Loopback is never bound.
+- Listeners for proxy clients call `configure_accepted`: TCP_NODELAY and the
+  configured keepalive, as in Go. The controller and the DNS server do not yet.
+- A stream may hold written data until it is flushed. Whoever waits for an
+  answer flushes first.
+- No wrapper waits for the server unless its protocol does: `connect_grpc`
+  returns before the response header, which servers send with their first
+  message.
+- gRPC, H2 and XHTTP announce Go's windows (`h2_transport::handshake`).
+- TLS configs are cached for the process: whatever goes into one must be part of
+  `TlsConfigKey`, or a node gets the verification of another.
+- `fingerprint` pins a certificate; a browser's name in it pins nothing, where
+  mihomo refuses it (`server_pin`). Validity is judged by `ntp::now()`.
+- Reality has neither the cache nor the pin. Read the
+  [Reality contract](../topics/reality.md) before changing its hello, presets, TLS
+  client, certificates or key exchange: TLS success alone never means
+  authenticated.
+- What is not supported is an error, never a weaker layer, but for what Known Gaps
+  say. An unknown `network` is plain TCP, as in mihomo.
+- Read the [XHTTP contract](../topics/xhttp.md) before changing XHTTP modes,
+  options or framing.
 
 ## Dependencies and Boundaries
 
-[Outbounds](outbounds.md) own protocol headers and which options make a node
-unusable, [DNS](dns.md) owns proxy host resolution, [runtime](runtime.md) sets
-global options and GID, [TUN](tun.md) says when to stay clear of its device.
-Transport must not depend on rule evaluation or concrete outbound types.
+This module knows neither rules nor outbounds. [Outbounds](outbounds.md) choose
+layers, ALPN and what makes a node unusable, [DNS](dns.md) resolves servers,
+[runtime](runtime.md) sets the global options, [TUN](tun.md) says which device to
+stay clear of.
 
 ## Change Guide
 
 | Change trigger | Inspect / extend | Required docs / checks |
 | --- | --- | --- |
-| TCP/interface/keepalive | `tcp.rs`, `egress.rs`, runtime/TUN setters, socket tests | `cargo test transport`; inbound/TUN partner tests |
-| TLS/browser/Reality | TLS config keys, fingerprint, Reality hello/verifier | Reality topic and offline/live auth checks |
-| WS/gRPC/H2/XHTTP | Wrapper read/write/flow control and adapter ALPN | Transport tests + matching real endpoint |
+| Sockets, interface | `tcp.rs`, `egress.rs` | `cargo test transport`; [TUN](tun.md) in a namespace |
+| TLS, browsers, Reality | `TlsConfigKey`, `fingerprint.rs`, `reality/` | [Reality](../topics/reality.md); offline and live authentication |
+| Wrappers | The file of the wrapper, `Carrier` | `cargo test transport`; a matching real server |
 
 ## Verification
 
-`cargo test transport` at root covers the wrappers and TLS config behavior.
-`cargo test transport::reality` verifies preset layouts, session-ID auth, full
-handshakes against a rustls server on every suite and the hybrid group, and
-rejection of a wrong authentication key. These do not prove a remote server.
-Live Reality checks must show successful authentication, a proxied download
-and a proxied upload; a hello comparison against a current mihomo binary
-guards the presets. See topic for exact invariants.
+`cargo test transport` and the [root checks](../../ARCHITECTURE.md#verification).
+Offline tests prove nothing about a remote server: a live Reality node must
+authenticate, download and upload.
+
+Not tested: the trust anchors and the clock that certificates are judged by, a
+pinned authority, and that windows are given back (`release_capacity`), without
+which a long stream stalls.
 
 ## Known Gaps
 
-Outside Reality, browser fingerprints are a rustls crypto/ALPN shim rather
-than uTLS wire presets, and Edge/360/QQ and the historical preset names are
-unrecognized there. Reality lacks only uTLS `randomized`. QUIC/h3 transport is
-out of scope. XHTTP restrictions are documented in its topic.
-Do not claim XTLS-Vision from this layer; VLESS currently lacks its framing.
-Certificates are checked against webpki-roots; neither the system's store nor
-`name-cert-verify` is used. A new connection per stream costs gRPC and H2 a
-handshake each that upstream saves; `max-connections`, `min-streams`,
-`max-streams`, `ping-interval` and `h-keep-alive-period` are ignored.
+Outside Reality, browser fingerprints only order ciphers and key-exchange groups
+and give a default ALPN; Edge, 360, QQ and versioned names are unknown there.
+Certificates are checked against webpki-roots, never the system's store;
+`name-cert-verify` is ignored. Every stream has a connection of its own, so
+`max-connections`, `min-streams`, `max-streams`, `ping-interval` and
+`h-keep-alive-period` are ignored.

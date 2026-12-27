@@ -345,121 +345,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_text_domain_one_per_line() {
-        let content = "example.com\ngoogle.com\nyoutube.com\n";
-        let rules = text_entries(content);
-        assert_eq!(rules, vec!["example.com", "google.com", "youtube.com"]);
-    }
-
-    #[test]
-    fn parse_text_ignores_comments_and_blank_lines() {
-        let content = "# This is a comment\n\nexample.com\n  \n# Another comment\ngoogle.com\n";
-        let rules = text_entries(content);
-        assert_eq!(rules, vec!["example.com", "google.com"]);
-    }
-
-    #[test]
-    fn parse_text_trims_whitespace() {
-        let content = "  example.com  \n\tgoogle.com\t\n";
-        let rules = text_entries(content);
-        assert_eq!(rules, vec!["example.com", "google.com"]);
-    }
-
-    #[test]
-    fn parse_text_empty_content() {
-        let content = "";
-        let rules = text_entries(content);
-        assert!(rules.is_empty());
-    }
-
-    #[test]
-    fn parse_text_only_comments() {
-        let content = "# comment 1\n# comment 2\n";
-        let rules = text_entries(content);
-        assert!(rules.is_empty());
-    }
-
-    #[test]
-    fn parse_text_ipcidr_behavior() {
-        let content = "192.168.0.0/16\n10.0.0.0/8\n172.16.0.0/12\n";
-        let rules = text_entries(content);
-        assert_eq!(rules, vec!["192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12"]);
-    }
-
-    #[test]
-    fn parse_text_ipcidr_with_ipv6() {
-        let content = "fc00::/7\n::1/128\n";
-        let rules = text_entries(content);
-        assert_eq!(rules, vec!["fc00::/7", "::1/128"]);
-    }
-
-    #[test]
-    fn parse_text_classical_full_rule_strings() {
-        let content = "\
-DOMAIN-SUFFIX,google.com
-DOMAIN-KEYWORD,youtube
-IP-CIDR,192.168.0.0/16
-DOMAIN,exact.example.com
-";
-        let rules = text_entries(content);
-        assert_eq!(
-            rules,
-            vec![
-                "DOMAIN-SUFFIX,google.com",
-                "DOMAIN-KEYWORD,youtube",
-                "IP-CIDR,192.168.0.0/16",
-                "DOMAIN,exact.example.com",
-            ]
-        );
-    }
-
-    #[test]
-    fn parse_text_classical_with_comments() {
-        let content = "\
-# Ad blocking rules
-DOMAIN-SUFFIX,ads.example.com
-# Tracking domains
-DOMAIN-KEYWORD,tracker
-";
-        let rules = text_entries(content);
-        assert_eq!(
-            rules,
-            vec!["DOMAIN-SUFFIX,ads.example.com", "DOMAIN-KEYWORD,tracker"]
-        );
-    }
-
-    #[test]
-    fn parse_yaml_domain_payload() {
-        let content = r#"
-payload:
-  - "example.com"
-  - "google.com"
-  - "youtube.com"
-"#;
-        let rules = yaml_entries(content).unwrap();
-        assert_eq!(rules, vec!["example.com", "google.com", "youtube.com"]);
-    }
-
-    #[test]
-    fn parse_yaml_with_plus_dot_prefix() {
-        // mihomo compat: `+.`/`.` suffix markers are preserved verbatim; the
-        // behavior handler interprets them (DOMAIN-SUFFIX vs DOMAIN). Stripping
-        // them here would silently downgrade suffix rules to exact matches.
-        let content = r#"
-payload:
-  - "+.example.com"
-  - "+.google.com"
-  - "plain.com"
-"#;
-        let rules = yaml_entries(content).unwrap();
-        assert_eq!(rules, vec!["+.example.com", "+.google.com", "plain.com"]);
-    }
-
-    #[test]
-    fn parse_yaml_empty_payload() {
-        let content = "payload: []\n";
-        let rules = yaml_entries(content).unwrap();
-        assert!(rules.is_empty());
+    fn a_text_list_has_an_entry_per_line() {
+        let content = "# a comment\n\na.example\n \t\n  // another\n\tDOMAIN,b.example \n";
+        assert_eq!(text_entries(content), ["a.example", "DOMAIN,b.example"]);
     }
 
     /// mihomo compat: provider.go ErrNoPayload. Taken for an empty list, the
@@ -471,10 +359,13 @@ payload:
             "<html>\n<p>login</p>\n",
             "",
             "a.com\n",
+            "this is: [not: valid yaml: {{",
         ] {
             let error = yaml_entries(content).unwrap_err().to_string();
             assert_eq!(error, "file must have a `payload` field", "{content:?}");
         }
+        // An empty list is one all the same.
+        assert!(yaml_entries("payload: []\n").unwrap().is_empty());
     }
 
     /// mihomo compat: rulesParse unmarshals each entry on its own. In YAML an
@@ -483,43 +374,6 @@ payload:
     fn parse_yaml_skips_only_the_entries_that_are_not_yaml() {
         let content = "# a list\npayload:\n  - a.example\n  - *.b.example\n  - '*.c.example'\n";
         assert_eq!(yaml_entries(content).unwrap(), ["a.example", "*.c.example"]);
-    }
-
-    #[test]
-    fn parse_yaml_ipcidr_payload() {
-        let content = r#"
-payload:
-  - "192.168.0.0/16"
-  - "10.0.0.0/8"
-  - "fc00::/7"
-"#;
-        let rules = yaml_entries(content).unwrap();
-        assert_eq!(rules, vec!["192.168.0.0/16", "10.0.0.0/8", "fc00::/7"]);
-    }
-
-    #[test]
-    fn parse_yaml_classical_payload() {
-        let content = r#"
-payload:
-  - "DOMAIN-SUFFIX,google.com"
-  - "IP-CIDR,192.168.0.0/16"
-  - "DOMAIN-KEYWORD,ads"
-"#;
-        let rules = yaml_entries(content).unwrap();
-        assert_eq!(
-            rules,
-            vec![
-                "DOMAIN-SUFFIX,google.com",
-                "IP-CIDR,192.168.0.0/16",
-                "DOMAIN-KEYWORD,ads",
-            ]
-        );
-    }
-
-    #[test]
-    fn parse_yaml_invalid_yaml() {
-        let content = "this is: [not: valid yaml: {{";
-        assert!(yaml_entries(content).is_err());
     }
 
     /// A provider set up from this config, in `home`.
@@ -559,19 +413,6 @@ payload:
         std::fs::remove_file(home.path().join("rules.yaml")).unwrap();
         let list = provider(home.path(), yaml).unwrap();
         assert!(list.rule_count() == 0 && !list.is_pending());
-    }
-
-    /// mihomo compat: ParseRuleFormat takes no format for YAML. There is no
-    /// falling back to text, see `parse_yaml_missing_payload_key`.
-    #[test]
-    fn rule_provider_default_format_is_yaml() {
-        let home = tempfile::tempdir().unwrap();
-        let list = provider(home.path(), "{type: file, path: list, behavior: domain}").unwrap();
-        assert_eq!(list.format(), Some("YamlRule"));
-        assert!(list.load(b"example.com\ngoogle.com").is_err());
-        list.load(b"payload:\n- example.com\n- google.com\n")
-            .unwrap();
-        assert_eq!(list.rule_count(), 2);
     }
 
     /// mihomo compat: provider.go NewInlineProvider, and the `payload` that

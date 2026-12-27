@@ -196,254 +196,90 @@ impl OutboundHandler for SsrOutbound {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::proxy::ProxyConfig;
-    use std::collections::HashMap;
 
-    fn make_ssr_config() -> ProxyConfig {
-        let mut extra = HashMap::new();
-        // Use implemented obfs/protocol so the base config loads successfully;
-        // rejection of unimplemented plugins is covered by dedicated tests.
-        extra.insert(
-            "obfs".to_string(),
-            serde_yaml::Value::String("plain".to_string()),
-        );
-        extra.insert(
-            "obfs-param".to_string(),
-            serde_yaml::Value::String("cdn.example.com".to_string()),
-        );
-        extra.insert(
-            "protocol".to_string(),
-            serde_yaml::Value::String("origin".to_string()),
-        );
-        extra.insert(
-            "protocol-param".to_string(),
-            serde_yaml::Value::String("12345:abcdef".to_string()),
-        );
+    const NODE: &str = "server: 1.2.3.4, cipher: rc4-md5";
 
-        ProxyConfig {
-            name: "ssr-test".to_string(),
-            proxy_type: "ssr".to_string(),
-            server: Some("1.2.3.4".to_string()),
-            port: Some(8388),
-            cipher: Some("aes-256-cfb".to_string()),
-            password: Some("test-password".to_string()),
-            udp: Some(true),
-            tfo: Some(false),
-            mptcp: Some(false),
-            // Defaults for the rest
-            uuid: None,
-            alter_id: None,
-            flow: None,
-            encryption: None,
-            packet_encoding: None,
-            xudp: None,
-            packet_addr: None,
-            tls: None,
-            sni: None,
-            servername: None,
-            skip_cert_verify: None,
-            fingerprint: None,
-            client_fingerprint: None,
-            alpn: None,
-            certificate: None,
-            private_key: None,
-            reality_opts: None,
-            ech_opts: None,
-            network: None,
-            ws_opts: None,
-            grpc_opts: None,
-            h2_opts: None,
-            http_opts: None,
-            xhttp_opts: None,
-            ss_opts: None,
-            udp_over_tcp: None,
-            udp_over_tcp_version: None,
-            plugin: None,
-            plugin_opts: None,
-            interface_name: None,
-            routing_mark: None,
-            ip_version: None,
-            dialer_proxy: None,
-            extra,
+    fn load(options: &str) -> Result<SsrOutbound> {
+        let node = format!("{{name: n, type: ssr, port: 8388, password: p, {options}}}");
+        SsrOutbound::from_config(&crate::config::yaml::parse(&node).unwrap())
+    }
+
+    fn load_error(options: &str) -> String {
+        match load(options) {
+            Ok(_) => panic!("{options} must not load"),
+            Err(e) => e.to_string(),
         }
     }
 
+    /// mihomo compat: the errors of PickObfs and PickProtocol. A parameter has
+    /// to be a string (structure.go decodeString), even if nothing here uses it.
     #[test]
-    fn ssr_outbound_from_valid_config() {
-        let config = make_ssr_config();
-        let outbound = SsrOutbound::from_config(&config).unwrap();
-
-        assert_eq!(outbound.name, "ssr-test");
-        assert_eq!(outbound.server, "1.2.3.4");
-        assert_eq!(outbound.port, 8388);
-        assert_eq!(outbound.cipher, SsrCipher::Aes256Cfb);
-        assert_eq!(outbound.password, "test-password");
-        assert_eq!(outbound.obfs, SsrObfs::Plain);
-        assert_eq!(outbound.obfs_param, "cdn.example.com");
-        assert_eq!(outbound.protocol, SsrProtocol::Origin);
-        assert_eq!(outbound.protocol_param, "12345:abcdef");
-        assert!(outbound.udp);
-    }
-
-    #[test]
-    fn ssr_cipher_name_mapping() {
-        assert_eq!(
-            SsrCipher::from_name("aes-256-cfb"),
-            Some(SsrCipher::Aes256Cfb)
-        );
-        assert_eq!(
-            SsrCipher::from_name("aes-128-cfb"),
-            Some(SsrCipher::Aes128Cfb)
-        );
-        assert_eq!(
-            SsrCipher::from_name("chacha20-ietf"),
-            Some(SsrCipher::ChaCha20Ietf)
-        );
-        assert_eq!(SsrCipher::from_name("rc4-md5"), Some(SsrCipher::Rc4Md5));
-        assert_eq!(SsrCipher::from_name("none"), Some(SsrCipher::None));
-        assert_eq!(SsrCipher::from_name("plain"), Some(SsrCipher::None));
-        assert_eq!(SsrCipher::from_name("table"), Some(SsrCipher::None));
-        assert_eq!(SsrCipher::from_name("unsupported"), None);
-    }
-
-    #[test]
-    fn ssr_obfs_from_name() {
-        assert_eq!(SsrObfs::from_name("plain"), Some(SsrObfs::Plain));
-        assert_eq!(SsrObfs::from_name(""), Some(SsrObfs::Plain));
-        assert_eq!(SsrObfs::from_name("http_simple"), Some(SsrObfs::HttpSimple));
-        assert_eq!(SsrObfs::from_name("http-simple"), Some(SsrObfs::HttpSimple));
-        assert_eq!(
-            SsrObfs::from_name("tls1.2_ticket_auth"),
-            Some(SsrObfs::Tls12TicketAuth)
-        );
-        assert_eq!(SsrObfs::from_name("unknown"), None);
-    }
-
-    #[test]
-    fn ssr_protocol_from_name() {
-        assert_eq!(SsrProtocol::from_name("origin"), Some(SsrProtocol::Origin));
-        assert_eq!(SsrProtocol::from_name(""), Some(SsrProtocol::Origin));
-        assert_eq!(
-            SsrProtocol::from_name("auth_aes128_md5"),
-            Some(SsrProtocol::AuthAes128Md5)
-        );
-        assert_eq!(
-            SsrProtocol::from_name("auth_aes128_sha1"),
-            Some(SsrProtocol::AuthAes128Sha1)
-        );
-        assert_eq!(
-            SsrProtocol::from_name("auth_chain_a"),
-            Some(SsrProtocol::AuthChainA)
-        );
-        assert_eq!(
-            SsrProtocol::from_name("auth_chain_b"),
-            Some(SsrProtocol::AuthChainB)
-        );
-        assert_eq!(SsrProtocol::from_name("unknown"), None);
-    }
-
-    #[test]
-    fn ssr_defaults_obfs_protocol_when_missing() {
-        let mut config = make_ssr_config();
-        config.extra.clear(); // no obfs/protocol specified
-
-        let outbound = SsrOutbound::from_config(&config).unwrap();
-        assert_eq!(outbound.obfs, SsrObfs::Plain);
-        assert_eq!(outbound.protocol, SsrProtocol::Origin);
-        assert_eq!(outbound.obfs_param, "");
-        assert_eq!(outbound.protocol_param, "");
-    }
-
-    #[test]
-    fn ssr_missing_server_fails() {
-        let mut config = make_ssr_config();
-        config.server = None;
-        assert!(SsrOutbound::from_config(&config).is_err());
-    }
-
-    #[test]
-    fn ssr_missing_cipher_fails() {
-        let mut config = make_ssr_config();
-        config.cipher = None;
-        assert!(SsrOutbound::from_config(&config).is_err());
-    }
-
-    #[test]
-    fn ssr_unsupported_cipher_fails() {
-        let mut config = make_ssr_config();
-        config.cipher = Some("blowfish-cfb".to_string());
-        assert!(SsrOutbound::from_config(&config).is_err());
-    }
-
-    /// Recognized-but-unimplemented protocols must FAIL LOUD at config load,
-    /// never silently degrade to origin passthrough.
-    #[test]
-    fn ssr_unimplemented_protocol_rejected_at_load() {
-        for proto in [
-            "auth_sha1_v4",
-            "auth_aes128_md5",
-            "auth_aes128_sha1",
-            "auth_chain_a",
-            "auth_chain_b",
+    fn options_that_make_no_sense_are_refused() {
+        for (options, expected) in [
+            ("cipher: rc4-md5", "ssr: missing server address"),
+            ("server: 1.2.3.4", "ssr: missing cipher"),
+            (
+                "server: 1.2.3.4, cipher: blowfish-cfb",
+                "ssr: unsupported cipher 'blowfish-cfb'",
+            ),
+            (
+                "server: 1.2.3.4, cipher: rc4-md5, obfs: x",
+                "ssr 1.2.3.4:8388 initialize obfs error: Obfs x not supported",
+            ),
+            (
+                "server: 1.2.3.4, cipher: rc4-md5, protocol: x",
+                "ssr 1.2.3.4:8388 initialize protocol error: protocol x not supported",
+            ),
+            (
+                "server: 1.2.3.4, cipher: rc4-md5, obfs-param: [x]",
+                "'obfs-param'",
+            ),
+            (
+                "server: 1.2.3.4, cipher: rc4-md5, protocol-param: [x]",
+                "'protocol-param'",
+            ),
         ] {
-            let mut config = make_ssr_config();
-            config.extra.insert(
-                "protocol".to_string(),
-                serde_yaml::Value::String(proto.to_string()),
-            );
-            let err = match SsrOutbound::from_config(&config) {
-                Ok(_) => panic!("protocol {proto} must be rejected"),
-                Err(e) => e.to_string(),
-            };
-            assert!(
-                err.contains(&format!("protocol {proto} not supported")),
-                "unexpected error for {proto}: {err}"
-            );
+            assert_eq!(load_error(options), expected);
         }
     }
 
-    /// Recognized-but-unimplemented obfs must FAIL LOUD at config load, never
-    /// silently degrade to plain.
     #[test]
-    fn ssr_unimplemented_obfs_rejected_at_load() {
-        for obfs in [
-            "http_simple",
-            "http_post",
-            "random_head",
-            "tls1.2_ticket_auth",
-            "tls1.2_ticket_fastauth",
+    fn plain_and_origin_are_the_defaults() {
+        for options in [
+            "",
+            "obfs: '', protocol: ''",
+            "obfs: plain, protocol: origin",
         ] {
-            let mut config = make_ssr_config();
-            config.extra.insert(
-                "obfs".to_string(),
-                serde_yaml::Value::String(obfs.to_string()),
-            );
-            let err = match SsrOutbound::from_config(&config) {
-                Ok(_) => panic!("obfs {obfs} must be rejected"),
-                Err(e) => e.to_string(),
-            };
-            assert!(
-                err.contains(&format!("obfs {obfs} not supported")),
-                "unexpected error for {obfs}: {err}"
-            );
+            let node = load(&format!("{NODE}, {options}")).expect(options);
+            assert_eq!(node.obfs, SsrObfs::Plain, "{options}");
+            assert_eq!(node.protocol, SsrProtocol::Origin, "{options}");
         }
     }
 
-    /// Truly unknown names hit mihomo's "<...> not supported" parse error too.
+    /// The others that mihomo knows are not implemented: such a node must not
+    /// load, least of all as `plain` or `origin`.
     #[test]
-    fn ssr_unknown_protocol_and_obfs_rejected() {
-        let mut config = make_ssr_config();
-        config.extra.insert(
-            "protocol".to_string(),
-            serde_yaml::Value::String("does_not_exist".to_string()),
-        );
-        assert!(SsrOutbound::from_config(&config).is_err());
-
-        let mut config = make_ssr_config();
-        config.extra.insert(
-            "obfs".to_string(),
-            serde_yaml::Value::String("does_not_exist".to_string()),
-        );
-        assert!(SsrOutbound::from_config(&config).is_err());
+    fn nothing_but_plain_and_origin_loads() {
+        for (option, name) in [
+            ("obfs", "http_simple"),
+            ("obfs", "http-simple"),
+            ("obfs", "http_post"),
+            ("obfs", "random_head"),
+            ("obfs", "tls1.2_ticket_auth"),
+            ("obfs", "tls1.2_ticket_fastauth"),
+            ("protocol", "auth_sha1_v4"),
+            ("protocol", "auth_aes128_md5"),
+            ("protocol", "auth_aes128_sha1"),
+            ("protocol", "auth_chain_a"),
+            ("protocol", "auth_chain_b"),
+        ] {
+            let error = load_error(&format!("{NODE}, {option}: {name}"));
+            // The error has the name that mihomo knows.
+            let name = name.replace('-', "_");
+            assert_eq!(
+                error,
+                format!("ssr 1.2.3.4:8388 {option} {name} not supported")
+            );
+        }
     }
 }

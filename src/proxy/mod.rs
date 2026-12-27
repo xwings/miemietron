@@ -269,6 +269,7 @@ const UNSUPPORTED_TYPES: &[&str] = &[
     "sudoku",
     "masque",
     "trusttunnel",
+    "naive",
     "openvpn",
     "tailscale",
     "zerotier",
@@ -1056,26 +1057,12 @@ pub struct ProxyInfo {
 
 #[cfg(test)]
 mod tests {
-    //! Regression tests for safe per-proxy parse-error handling.
-    //!
-    //! mihomo's adapter/parser.go returns an error for unsupported types
-    //! (verbatim "unsupport proxy type: <T>") and for any failed decode /
-    //! construction. config.go:880-882 then aborts the whole config load with
-    //! `proxy <idx>: <err>`. We must NOT silently substitute a placeholder /
-    //! DIRECT outbound for invalid input — that would leak traffic.
     use super::*;
     use crate::config::proxy::ProxyConfig;
     use crate::proxy_group::GroupBase;
 
     fn parse_cfg(yaml: &str) -> ProxyConfig {
         serde_yaml::from_str(yaml).expect("test fixture should parse")
-    }
-
-    fn must_err(cfg: &ProxyConfig) -> String {
-        match ProxyManager::load_proxy_config(cfg) {
-            Ok(_) => panic!("expected error, got handler"),
-            Err(e) => format!("{e}"),
-        }
     }
 
     /// A group that records what the tunnel tells it.
@@ -1087,14 +1074,7 @@ mod tests {
 
     impl RecordingGroup {
         fn new(name: &str, kind: &'static str) -> Arc<Self> {
-            let hc = HealthCheckOpts {
-                url: String::new(),
-                interval_secs: 0,
-                max_failed_times: None,
-                test_timeout: None,
-                lazy: true,
-                expected_status: None,
-            };
+            let hc = crate::proxy_group::test_support::checks_of("");
             Arc::new(Self {
                 base: GroupBase::new(name.to_string(), Vec::new(), hc, Arc::default()),
                 kind,
@@ -1161,126 +1141,67 @@ mod tests {
     }
 
     /// Regression: a few datagram sessions that failed had all members of a
-    /// fallback or load-balance group checked.
-    #[test]
-    fn only_url_test_groups_count_failed_datagram_sessions() {
-        let handler = ProxyManager::built_in().into_iter().next().unwrap();
-        for (kind, heard) in [
-            ("URLTest", &["failed:Direct:boom"][..]),
-            ("Fallback", &[]),
-            ("LoadBalance", &[]),
-        ] {
-            let group = RecordingGroup::new("Auto", kind);
-            let path = ResolvedPath {
-                handler: handler.clone(),
-                groups: vec![group.clone()],
-            };
-            path.on_dial_failed("udp", &anyhow::anyhow!("boom"));
-            assert_eq!(*group.events.lock(), heard, "{kind}");
-        }
-    }
-
-    /// Regression: datagrams for a member that carries none had the whole
-    /// url-test group checked.
+    /// fallback or load-balance group checked, and datagrams for a member that
+    /// carries none did the same to a url-test group.
     ///
     /// mihomo compat: groupbase.go onDialFailed skips `ErrNotSupport`.
     #[test]
-    fn what_a_member_cannot_do_is_not_a_failure() {
-        let group = RecordingGroup::new("Auto", "URLTest");
-        let path = ResolvedPath {
-            handler: ProxyManager::built_in().into_iter().next().unwrap(),
-            groups: vec![group.clone()],
-        };
-        let error = anyhow::Error::from(Unsupported("no UDP relay".to_string()));
-        path.on_dial_failed("udp", &error);
-        path.on_dial_failed("tcp", &error.context("dial"));
-        assert!(group.events.lock().is_empty());
+    fn a_group_hears_of_the_failures_that_count() {
+        let boom = || anyhow::anyhow!("boom");
+        let unsupported = || anyhow::Error::from(Unsupported("no UDP relay".to_string()));
+        for (kind, network, error, heard) in [
+            ("URLTest", "udp", boom(), &["failed:Direct:boom"][..]),
+            ("Fallback", "udp", boom(), &[]),
+            ("LoadBalance", "udp", boom(), &[]),
+            ("URLTest", "udp", unsupported(), &[]),
+            ("URLTest", "tcp", unsupported().context("dial"), &[]),
+        ] {
+            let group = RecordingGroup::new("Auto", kind);
+            let path = ResolvedPath {
+                handler: ProxyManager::built_in().into_iter().next().unwrap(),
+                groups: vec![group.clone()],
+            };
+            path.on_dial_failed(network, &error);
+            assert_eq!(*group.events.lock(), heard, "{kind} {network} {error:#}");
+        }
     }
 
+    /// With DIRECT or some placeholder in its place, what is meant for such a
+    /// node would go past it.
+    ///
+    /// mihomo compat: adapter/parser.go ParseProxy, config.go parseProxies.
     #[test]
-    fn unsupported_type_errors_with_mihomo_wording() {
-        let cfg = parse_cfg(
-            r#"
-name: bad
-type: hysteria2
-server: 1.2.3.4
-port: 443
-"#,
-        );
-        let msg = must_err(&cfg);
-        assert!(
-            msg.contains("unsupport proxy type: hysteria2"),
-            "wrong error: {msg}"
-        );
+    fn a_node_that_cannot_be_used_fails_the_config() {
+        for (node, reason) in [
+            (
+                "type: hysteria2, server: 1.2.3.4, port: 443",
+                "proxy 1: unsupport proxy type: hysteria2",
+            ),
+            // In mihomo this one leads to its resolver.
+            ("type: dns", "proxy 1: unsupport proxy type: dns"),
+            ("type: ss", "proxy 1: ss: missing server"),
+            (
+                "type: ss, server: 1.2.3.4, port: 8388, cipher: nonexistent, password: p",
+                "proxy 1: ss 1.2.3.4:8388 cipher: nonexistent",
+            ),
+        ] {
+            let yaml = format!("proxies: [{{name: a, type: direct}}, {{name: b, {node}}}]");
+            let manager = try_manager_of(&config_of(&yaml));
+            let error = manager.err().expect(node).to_string();
+            assert!(error.starts_with(reason), "{node}: {error}");
+        }
     }
 
+    /// mihomo compat: adapter/parser.go ParseProxy, and the `UDP: true` of
+    /// direct.go and reject.go.
     #[test]
-    fn invalid_ss_cipher_errors_no_direct() {
-        let cfg = parse_cfg(
-            r#"
-name: bad-ss
-type: ss
-server: 1.2.3.4
-port: 8388
-cipher: nonexistent-cipher
-password: secret
-"#,
-        );
-        // Don't pin exact wording from the SS layer — just confirm an error
-        // surfaces rather than silently producing a handler.
-        let _ = must_err(&cfg);
-    }
-
-    #[test]
-    fn missing_required_fields_errors() {
-        let cfg = parse_cfg(
-            r#"
-name: incomplete
-type: ss
-"#,
-        );
-        let _ = must_err(&cfg);
-    }
-
-    #[test]
-    fn placeholder_outbound_does_not_exist() {
-        // Compile-time assertion: there is no PlaceholderOutbound type.
-        // If someone reintroduces it, this test won't compile.
-        // Sanity check: DirectOutbound and RejectOutbound are still here.
-        let _ = std::any::type_name::<direct::DirectOutbound>();
-        let _ = std::any::type_name::<RejectOutbound>();
-    }
-
-    #[test]
-    fn user_defined_direct_loads_with_custom_name() {
-        // mihomo compat: parser.go:113-119 — `type: direct` with a name binds
-        // direct-dial behavior to a config-defined proxy entry.
-        let cfg = parse_cfg(
-            r#"
-name: my-direct
-type: direct
-"#,
-        );
-        let handler = ProxyManager::load_proxy_config(&cfg).expect("must load");
-        assert_eq!(handler.name(), "my-direct");
-        assert_eq!(handler.proto(), "Direct");
-        assert!(handler.supports_udp());
-    }
-
-    #[test]
-    fn user_defined_reject_loads_with_custom_name() {
-        // mihomo compat: parser.go:127-133 — `type: reject` with a name.
-        let cfg = parse_cfg(
-            r#"
-name: ad-block
-type: reject
-"#,
-        );
-        let handler = ProxyManager::load_proxy_config(&cfg).expect("must load");
-        assert_eq!(handler.name(), "ad-block");
-        assert_eq!(handler.proto(), "Reject");
-        // mihomo compat: reject.go NewRejectWithOption — `UDP: true`.
-        assert!(handler.supports_udp());
+    fn direct_and_reject_may_go_by_other_names() {
+        for (kind, proto) in [("direct", "Direct"), ("reject", "Reject")] {
+            let config = parse_cfg(&format!("{{name: mine, type: {kind}}}"));
+            let handler = ProxyManager::load_proxy_config(&config).unwrap();
+            assert_eq!((handler.name(), handler.proto()), ("mine", proto));
+            assert!(handler.supports_udp(), "{kind}");
+        }
     }
 
     /// Regression: Trojan, VMess and VLESS nodes got datagrams without being
@@ -1306,73 +1227,9 @@ type: reject
         }
     }
 
-    #[test]
-    fn dns_outbound_is_out_of_scope_and_fails_loudly() {
-        // mihomo's `type: dns` outbound hijacks DNS to the local resolver.
-        // miemietron treats it as out-of-scope (see ARCHITECTURE.md). Until
-        // implemented, the config must fail loudly — never silently fall
-        // back to DIRECT.
-        let cfg = parse_cfg(
-            r#"
-name: dns-out
-type: dns
-"#,
-        );
-        let msg = must_err(&cfg);
-        assert!(
-            msg.contains("unsupport proxy type: dns"),
-            "wrong error: {msg}"
-        );
-    }
-
-    /// Test-only constructor that bypasses YAML/network setup so we can
-    /// exercise `dial_proxy_udp` against arbitrary handler maps.
-    fn make_test_manager(handlers: HashMap<String, Arc<dyn OutboundHandler>>) -> ProxyManager {
-        ProxyManager {
-            names: HashSet::new(),
-            proxies: handlers,
-            live_groups: HashMap::new(),
-            listed: Vec::new(),
-            without_udp: HashSet::new(),
-            providers: BTreeMap::new(),
-            provider_proxy_names: BTreeMap::new(),
-        }
-    }
-
-    /// A stub that always fails `connect_datagram` — used to prove
-    /// `dial_proxy_udp` does NOT silently fall back to DIRECT.
-    struct UdpFailingHandler;
-
-    #[async_trait]
-    impl OutboundHandler for UdpFailingHandler {
-        fn name(&self) -> &str {
-            "BAD"
-        }
-        fn proto(&self) -> &str {
-            "Stub"
-        }
-        fn supports_udp(&self) -> bool {
-            false
-        }
-        async fn connect_stream(
-            &self,
-            _t: &Address,
-            _d: &DnsResolver,
-        ) -> Result<Box<dyn ProxyStream>> {
-            Err(anyhow::anyhow!("stub: TCP not supported"))
-        }
-        async fn connect_datagram(
-            &self,
-            _t: &Address,
-            _d: Arc<DnsResolver>,
-        ) -> Result<Box<dyn OutboundPacketConn>> {
-            Err(anyhow::anyhow!("synthetic UDP failure"))
-        }
-    }
-
     async fn make_dns() -> Arc<DnsResolver> {
-        // Real DnsResolver constructed from default config — our stubs never
-        // hit DNS before failing, so this is an inert dependency.
+        // Real DnsResolver constructed from default config — nothing here has
+        // a name to look up, so this is an inert dependency.
         Arc::new(
             DnsResolver::new(&crate::config::dns::DnsConfig::default())
                 .await
@@ -1380,131 +1237,44 @@ type: dns
         )
     }
 
-    fn must_err_udp(res: Result<Arc<dyn OutboundPacketConn>>, ctx: &str) -> String {
-        // `Arc<dyn OutboundPacketConn>` doesn't implement Debug, so we can't
-        // use `expect_err` directly.
-        match res {
-            Ok(_) => panic!("{ctx}: expected Err, got Ok"),
-            Err(e) => format!("{e}"),
+    /// Regression: a rule with a name nobody knows sent what is meant for a
+    /// proxy to DIRECT.
+    #[test]
+    fn an_action_leads_to_its_outbound_or_nowhere() {
+        use crate::rules::Action;
+
+        let manager = manager_of(&config_of(""));
+        for (action, name) in [
+            (Action::Direct, "DIRECT"),
+            (Action::Reject, "REJECT"),
+            (Action::RejectDrop, "REJECT-DROP"),
+        ] {
+            assert_eq!(manager.resolve_action(&action).unwrap().name(), name);
         }
+        let unknown = manager.resolve_action(&Action::Proxy("nobody".to_string()));
+        let error = unknown.err().unwrap().to_string();
+        assert!(error.contains("'nobody'"), "{error}");
+        assert!(error.contains("No silent DIRECT fallback"), "{error}");
     }
 
+    /// The same for datagrams: neither of these goes to DIRECT instead.
     #[tokio::test]
-    async fn udp_missing_proxy_errors_no_direct_fallback() {
-        // Architecture rule: when Action::Proxy(name) is selected and the
-        // named proxy is missing from the handler map, dial_proxy_udp must
-        // return Err — never silently substitute DIRECT.
-        let mut handlers: HashMap<String, Arc<dyn OutboundHandler>> = HashMap::new();
-        handlers.insert(
-            "DIRECT".to_string(),
-            Arc::new(direct::DirectOutbound::default()),
-        );
-        let pm = make_test_manager(handlers);
-        let target = Address::Domain("example.com".to_string(), 53);
+    async fn datagrams_go_through_the_proxy_they_are_for_or_nowhere() {
+        let manager = manager_of(&config_of(
+            "proxies: [{name: tcp, type: http, server: 127.0.0.1, port: 1}]",
+        ));
+        let target = Address::domain("example.com", 53);
         let dns = make_dns().await;
-
-        let res = pm.dial_proxy_udp("not-in-config", &target, dns).await;
-        let msg = must_err_udp(res, "missing-proxy must error");
-        assert!(msg.contains("not found"), "wrong error: {msg}");
-        // Belt and suspenders: error must NOT mention DIRECT being used.
-        assert!(
-            !msg.to_lowercase().contains("falling back"),
-            "no fallback wording allowed: {msg}"
-        );
-    }
-
-    /// `Action::Proxy("unknown")` MUST error, NOT be silently downgraded to
-    /// DIRECT. This is the symptom the user reported as
-    /// "rules not being followed when anytls is in use" — a typo or broken
-    /// group chain in the rule target was silently routing tunnel-bound
-    /// traffic onto DIRECT.
-    #[test]
-    fn resolve_action_unknown_proxy_errors_no_direct_fallback() {
-        use crate::rules::Action;
-
-        let mut handlers: HashMap<String, Arc<dyn OutboundHandler>> = HashMap::new();
-        handlers.insert(
-            "DIRECT".to_string(),
-            Arc::new(direct::DirectOutbound::default()),
-        );
-        handlers.insert(
-            "REJECT".to_string(),
-            Arc::new(RejectOutbound::new("REJECT")),
-        );
-        handlers.insert(
-            "REJECT-DROP".to_string(),
-            Arc::new(RejectOutbound::dropping("REJECT-DROP")),
-        );
-        let pm = make_test_manager(handlers);
-
-        let result = pm.resolve_action(&Action::Proxy("not-in-config".to_string()));
-        let err = match result {
-            Ok(_) => panic!("expected Err, got Ok — silent DIRECT fallback returned"),
-            Err(e) => format!("{e}"),
-        };
-        assert!(
-            err.contains("not-in-config"),
-            "error must name the missing proxy: {err}"
-        );
-        assert!(
-            err.contains("No silent DIRECT fallback"),
-            "error must explicitly state the no-fallback contract: {err}"
-        );
-    }
-
-    /// Built-in actions resolve to their built-in handlers — basic sanity.
-    #[test]
-    fn resolve_action_direct_reject_resolve_correctly() {
-        use crate::rules::Action;
-
-        let mut handlers: HashMap<String, Arc<dyn OutboundHandler>> = HashMap::new();
-        handlers.insert(
-            "DIRECT".to_string(),
-            Arc::new(direct::DirectOutbound::default()),
-        );
-        handlers.insert(
-            "REJECT".to_string(),
-            Arc::new(RejectOutbound::new("REJECT")),
-        );
-        handlers.insert(
-            "REJECT-DROP".to_string(),
-            Arc::new(RejectOutbound::dropping("REJECT-DROP")),
-        );
-        let pm = make_test_manager(handlers);
-
-        assert_eq!(pm.resolve_action(&Action::Direct).unwrap().name(), "DIRECT");
-        assert_eq!(pm.resolve_action(&Action::Reject).unwrap().name(), "REJECT");
-        assert_eq!(
-            pm.resolve_action(&Action::RejectDrop).unwrap().name(),
-            "REJECT-DROP"
-        );
-    }
-
-    #[tokio::test]
-    async fn udp_proxy_datagram_failure_errors_no_direct_fallback() {
-        // Architecture rule: when the named proxy exists but its
-        // connect_datagram() fails, dial_proxy_udp must propagate the
-        // failure — never silently substitute DIRECT.
-        let mut handlers: HashMap<String, Arc<dyn OutboundHandler>> = HashMap::new();
-        handlers.insert(
-            "DIRECT".to_string(),
-            Arc::new(direct::DirectOutbound::default()),
-        );
-        handlers.insert("BAD".to_string(), Arc::new(UdpFailingHandler));
-        let pm = make_test_manager(handlers);
-        let target = Address::Domain("example.com".to_string(), 53);
-        let dns = make_dns().await;
-
-        let res = pm.dial_proxy_udp("BAD", &target, dns).await;
-        let msg = must_err_udp(res, "proxy datagram failure must error");
-        assert!(
-            msg.contains("synthetic UDP failure"),
-            "must surface inner error: {msg}"
-        );
-        assert!(
-            msg.contains("BAD"),
-            "must name the proxy that failed: {msg}"
-        );
+        for (name, error) in [
+            ("nobody", "UDP proxy 'nobody' not found"),
+            (
+                "tcp",
+                "UDP proxy 'tcp' connect_datagram failed: tcp (Http) does not support UDP relay",
+            ),
+        ] {
+            let dialed = manager.dial_proxy_udp(name, &target, dns.clone()).await;
+            assert_eq!(dialed.err().expect(name).to_string(), error);
+        }
     }
 
     // ---- group member selection (groupbase.go filter semantics) ----
@@ -1527,7 +1297,7 @@ type: dns
         crate::MiemieConfig::parse_str(yaml).unwrap()
     }
 
-    fn manager_of(config: &crate::MiemieConfig) -> ProxyManager {
+    fn try_manager_of(config: &crate::MiemieConfig) -> Result<ProxyManager> {
         ProxyManager::with_state_store(
             &config.proxies,
             &config.proxy_groups,
@@ -1535,7 +1305,10 @@ type: dns
             Path::new("/nonexistent"),
             Arc::default(),
         )
-        .unwrap()
+    }
+
+    fn manager_of(config: &crate::MiemieConfig) -> ProxyManager {
+        try_manager_of(config).unwrap()
     }
 
     /// Regression: `disable-udp` was shown in the API and changed nothing.
@@ -1696,12 +1469,14 @@ type: dns
     #[test]
     fn a_load_balance_group_tells_connections_apart() {
         let yaml = |options: &str| {
-            format!("proxies: [{{name: a, type: direct}}, {{name: b, type: http, server: 127.0.0.1, port: 1}}]\nproxy-groups: [{{name: Pool, type: load-balance, proxies: [a, b]{options}}}]")
+            format!("proxies: [{{name: a, type: http, server: 127.0.0.1, port: 1}}, {{name: b, type: direct}}]\nproxy-groups: [{{name: Pool, type: load-balance, proxies: [a, b]{options}}}]")
         };
-        for (options, members) in [
-            ("", 2),
-            (", strategy: round-robin", 2),
-            (", hash-key: in-user", 1),
+        for (options, user, members) in [
+            ("", "me", 2),
+            (", strategy: round-robin", "me", 2),
+            (", hash-key: in-user", "me", 1),
+            // mihomo compat: loadbalance.go getKeyWithInUser.
+            (", hash-key: in-user", "", 2),
         ] {
             let manager = manager_of(&config_of(&yaml(options)));
             let hosts: Vec<_> = (0..20).map(|i| format!("example-{i}.com")).collect();
@@ -1710,14 +1485,14 @@ type: dns
                 .map(|host| {
                     let flow = Flow {
                         host: Some(host),
-                        user: "me",
+                        user,
                         ..Default::default()
                     };
                     let path = manager.resolve_path("Pool", Some(&flow)).unwrap();
                     path.handler.name().to_string()
                 })
                 .collect();
-            assert_eq!(used.len(), members, "{options}");
+            assert_eq!(used.len(), members, "{options} {user:?}");
             // mihomo compat: SupportUDP is not up to the members.
             assert_eq!(manager.takes_datagrams("Pool"), Some(true));
         }
@@ -1731,15 +1506,8 @@ type: dns
                 "proxy group[0]: Pool: unsupported hash-key: round-robin does not hash",
             ),
         ] {
-            let config = config_of(&yaml(options));
-            let manager = ProxyManager::with_state_store(
-                &config.proxies,
-                &config.proxy_groups,
-                &config.proxy_providers,
-                Path::new("/nonexistent"),
-                Arc::default(),
-            );
-            assert_eq!(manager.err().unwrap().to_string(), error);
+            let manager = try_manager_of(&config_of(&yaml(options)));
+            assert_eq!(manager.err().expect(options).to_string(), error);
         }
     }
 
@@ -1768,14 +1536,23 @@ type: dns
     #[test]
     fn a_group_is_empty_when_there_is_nothing_to_dial_through() {
         let config = config_of(
-            "proxies: [{name: node, type: direct}]\nproxy-providers: {list: {type: http, url: 'http://127.0.0.1:1/'}}\nproxy-groups:\n- {name: Empty, type: url-test, use: [list]}\n- {name: Outer, type: select, proxies: [Empty, node]}\n- {name: Full, type: select, proxies: [node]}\n",
+            "proxies: [{name: node, type: direct}]\nproxy-providers: {list: {type: http, url: 'http://127.0.0.1:1/'}}\nproxy-groups:\n- {name: Pick, type: select, use: [list]}\n- {name: Auto, type: url-test, use: [list]}\n- {name: Safe, type: fallback, use: [list]}\n- {name: Pool, type: load-balance, use: [list]}\n- {name: Outer, type: select, proxies: [Auto, node]}\n- {name: Full, type: select, proxies: [node]}\n",
         );
         let manager = manager_of(&config);
-        let is_empty =
-            |name: &str| manager.is_empty_group(&crate::rules::Action::Proxy(name.to_string()));
-        assert!(is_empty("Empty") && is_empty("Outer"));
-        // Neither is a name nobody knows an empty group.
-        assert!(!is_empty("Full") && !is_empty("node") && !is_empty("nobody"));
+        for (name, is_empty) in [
+            ("Pick", true),
+            ("Auto", true),
+            ("Safe", true),
+            ("Pool", true),
+            ("Outer", true),
+            ("Full", false),
+            ("node", false),
+            // Neither is a name nobody knows an empty group.
+            ("nobody", false),
+        ] {
+            let action = crate::rules::Action::Proxy(name.to_string());
+            assert_eq!(manager.is_empty_group(&action), is_empty, "{name}");
+        }
         assert!(!manager.is_empty_group(&crate::rules::Action::Reject));
     }
 
@@ -1788,26 +1565,56 @@ type: dns
         ProxyManager::group_members(gc, proxy_configs, providers, proxies).unwrap()
     }
 
+    /// mihomo compat: groupbase.go GetProxies, parser.go ParseProxyGroup.
     #[test]
-    fn group_members_lists_compatible_first_and_filters_only_providers() {
-        // mihomo compat (groupbase.go:135-161): `filter` is include-only and
-        // applies to provider proxies. Proxies named directly in the group
-        // config are the "Compatible" provider, prepended and unfiltered —
-        // so "Listed-Direct" survives a filter it doesn't match.
-        let gc = parse_group(
-            r#"
-name: PROXY
-type: select
-proxies: [Listed-Direct]
-use: [prov]
-filter: "HK|US"
-"#,
-        );
-        let provs = provider_names(&["HK-01", "US-01", "JP-01"]);
-        assert_eq!(
-            members(&gc, &[], &provs, &HashMap::new()),
-            vec!["Listed-Direct", "HK-01", "US-01"]
-        );
+    fn group_members_are_chosen_and_ordered_like_in_mihomo() {
+        let configs = [
+            "{name: JP-cfg, type: socks5, server: 1.2.3.4, port: 1080}",
+            "{name: HK-cfg, type: ss, server: 1.2.3.4, port: 1, cipher: aes-128-gcm, password: p}",
+        ]
+        .map(parse_cfg);
+        let proxies = ProxyManager::load_configured_proxies(&configs).unwrap();
+        let provs = provider_names(&["HK-01", "US-01", "HK-02"]);
+        for (options, expected) in [
+            // The proxies named in the group are the "Compatible" provider:
+            // they come first, and `filter` is not for them.
+            (
+                "proxies: [JP-cfg], use: [prov], filter: HK",
+                &["JP-cfg", "HK-01", "HK-02"][..],
+            ),
+            // Several patterns put the rest in their own order, each name once.
+            ("use: [prov], filter: 'US`-0'", &["US-01", "HK-01", "HK-02"]),
+            // What is excluded may come from anywhere.
+            (
+                "proxies: [HK-cfg], use: [prov], exclude-filter: HK",
+                &["US-01"],
+            ),
+            // The type is that of `AdapterType.String()`, not `type: ss`. Names
+            // without an outbound are those of other groups.
+            (
+                "proxies: [HK-cfg, JP-cfg, Group], exclude-type: 'shadowsocks|vmess'",
+                &["JP-cfg", "Group"],
+            ),
+            // Regression: these were left in the order of the config, so that
+            // groups began with another member than theirs.
+            (
+                "include-all: true",
+                &["HK-cfg", "JP-cfg", "HK-01", "US-01", "HK-02"],
+            ),
+            (
+                "include-all: true, proxies: [JP-cfg]",
+                &["JP-cfg", "HK-cfg", "HK-01", "US-01", "HK-02"],
+            ),
+            // Unlike the proxies named in the group they are filtered.
+            (
+                "include-all: true, filter: HK",
+                &["HK-cfg", "HK-01", "HK-02"],
+            ),
+        ] {
+            let gc = parse_group(&format!("{{name: PROXY, type: select, {options}}}"));
+            let members = members(&gc, &configs, &provs, &proxies);
+            assert_eq!(members, expected, "{options}");
+        }
     }
 
     /// Regression: patterns that look around were skipped, so the group had
@@ -1842,130 +1649,5 @@ filter: "HK|US"
                 .to_string()
                 .starts_with("PROXY: invalid "));
         }
-    }
-
-    #[test]
-    fn group_members_orders_by_filter_pattern_appearance() {
-        // mihomo compat: backtick-separated patterns are OR'd, and the result
-        // is ordered by pattern appearance (deduped), not by provider order.
-        let gc = parse_group(
-            r#"
-name: PROXY
-type: url-test
-use: [prov]
-filter: "US`HK"
-"#,
-        );
-        let provs = provider_names(&["HK-01", "US-01", "HK-02"]);
-        assert_eq!(
-            members(&gc, &[], &provs, &HashMap::new()),
-            vec!["US-01", "HK-01", "HK-02"]
-        );
-    }
-
-    #[test]
-    fn group_members_exclude_filter_applies_to_listed_proxies_too() {
-        // mihomo compat (groupbase.go:190-203): exclude-filter applies to ALL
-        // proxies, including the directly-listed ones that `filter` skips.
-        let gc = parse_group(
-            r#"
-name: PROXY
-type: select
-proxies: [HK-Listed]
-use: [prov]
-exclude-filter: "HK"
-"#,
-        );
-        let provs = provider_names(&["HK-02", "US-01"]);
-        assert_eq!(
-            members(&gc, &[], &provs, &HashMap::new()),
-            vec!["US-01"],
-            "exclude-filter must drop the listed HK proxy as well"
-        );
-    }
-
-    #[test]
-    fn group_members_exclude_type_matches_handler_proto_and_keeps_unknowns() {
-        // mihomo compat (groupbase.go:205-218): exclude-type is a
-        // case-insensitive `|`-separated list matched against the adapter
-        // type name (`AdapterType.String()` — "Shadowsocks", not the config
-        // `type: ss` key). Names with no handler (e.g. other group names,
-        // which resolve later) are kept.
-        let ss = parse_cfg(
-            r#"
-name: SS-01
-type: ss
-server: 1.2.3.4
-port: 8388
-cipher: aes-128-gcm
-password: secret
-"#,
-        );
-        let socks = parse_cfg(
-            r#"
-name: SOCKS-01
-type: socks5
-server: 1.2.3.4
-port: 1080
-"#,
-        );
-        let mut proxies: HashMap<String, Arc<dyn OutboundHandler>> = HashMap::new();
-        for cfg in [&ss, &socks] {
-            proxies.insert(
-                cfg.name.clone(),
-                ProxyManager::load_proxy_config(cfg).expect("fixture should build"),
-            );
-        }
-
-        let gc = parse_group(
-            r#"
-name: PROXY
-type: select
-proxies: [SS-01, SOCKS-01, OTHER-GROUP]
-exclude-type: "shadowsocks|vmess"
-"#,
-        );
-        assert_eq!(
-            members(&gc, &[], &BTreeMap::new(), &proxies),
-            vec!["SOCKS-01", "OTHER-GROUP"]
-        );
-    }
-
-    #[test]
-    fn group_members_include_all_pulls_proxies_and_providers() {
-        // mihomo compat: include-all implies include-all-proxies +
-        // include-all-providers, and include-all-proxies pre-filters with
-        // the filter regex (parser.go:84-99) — unlike directly-listed names.
-        // Regression: the names were left in the order of the config, so that
-        // groups began with another member than theirs.
-        let cfgs: Vec<ProxyConfig> = ["JP-cfg", "HK-cfg"]
-            .iter()
-            .map(|n| {
-                parse_cfg(&format!(
-                    "name: {n}\ntype: socks5\nserver: 1.2.3.4\nport: 1080\n"
-                ))
-            })
-            .collect();
-        let provs = provider_names(&["HK-prov", "JP-prov"]);
-
-        let all = parse_group("name: PROXY\ntype: select\ninclude-all: true\n");
-        assert_eq!(
-            members(&all, &cfgs, &provs, &HashMap::new()),
-            vec!["HK-cfg", "JP-cfg", "HK-prov", "JP-prov"]
-        );
-
-        let listed = parse_group("{name: P, type: select, include-all: true, proxies: [JP-cfg]}");
-        assert_eq!(
-            members(&listed, &cfgs, &provs, &HashMap::new()),
-            vec!["JP-cfg", "HK-cfg", "HK-prov", "JP-prov"]
-        );
-
-        let filtered =
-            parse_group("name: PROXY\ntype: select\ninclude-all: true\nfilter: \"HK\"\n");
-        assert_eq!(
-            members(&filtered, &cfgs, &provs, &HashMap::new()),
-            vec!["HK-cfg", "HK-prov"],
-            "filter must pre-filter include-all-proxies as well as providers"
-        );
     }
 }

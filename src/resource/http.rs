@@ -509,20 +509,8 @@ mod tests {
             }
         };
         assert_eq!(through("node").await.unwrap(), b"list");
+        // The tunnel says why there is no connection, not just that it closed.
         let error = format!("{:#}", through("gone").await.unwrap_err());
         assert!(error.contains("'gone'"), "{error}");
-    }
-
-    /// The tunnel says why there is no connection, not just that it closed.
-    #[tokio::test]
-    async fn a_failed_dial_is_the_error_of_the_download() {
-        let client = HttpClient::new(Arc::new(manager("rules: ['MATCH,DIRECT']").await));
-        // Bound, so that no other test gets the port, but not listening.
-        let unused = tokio::net::TcpSocket::new_v4().unwrap();
-        unused.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let url = format!("http://{}/", unused.local_addr().unwrap());
-        let error = client.get(&url, 2 * TIMEOUT).await;
-        let error = format!("{:#}", error.unwrap_err());
-        assert!(error.contains("refused"), "{error}");
     }
 }

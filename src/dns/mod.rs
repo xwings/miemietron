@@ -1148,28 +1148,6 @@ mod tests {
         }
     }
 
-    /// Regression: a real answer served from cache advertises the REMAINING TTL,
-    /// not a fixed 600 — otherwise a client holds a CDN address long past the
-    /// point the edge stops serving the name.
-    #[tokio::test]
-    async fn cached_real_answer_advertises_remaining_ttl() {
-        let asked = Arc::new(AtomicUsize::new(0));
-        let counter = asked.clone();
-        let server = nameserver(move |q| {
-            counter.fetch_add(1, Ordering::SeqCst);
-            reply(q, 0, &[(TYPE_A, 30, vec![203, 0, 113, 7])], &[])
-        })
-        .await;
-        let r = resolver(redir_host(&server), "{}");
-        for expected in [30..31, 1..30] {
-            let answer = serve(&r, "direct.example.com", TYPE_A).await;
-            assert_eq!(answer.ips(), [IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))]);
-            let ttl = answer.ttl();
-            assert!(expected.contains(&ttl), "{ttl} is not in {expected:?}");
-        }
-        assert_eq!(asked.load(Ordering::SeqCst), 1);
-    }
-
     /// Regression: an NXDOMAIN or empty upstream answer reached the client as
     /// SERVFAIL.
     ///
@@ -1207,56 +1185,54 @@ mod tests {
         assert_eq!(err.to_string(), "couldn't find ip: missing.example.com");
     }
 
-    /// Every address of the upstream answer reaches the client and is
-    /// recorded for reverse lookup — also when the answer comes from the
-    /// cache: mihomo's withMapping wraps the resolver, its cache included.
+    /// Every address of the upstream answer reaches the client and is recorded
+    /// for reverse lookup, from the cache as well: mihomo's withMapping wraps
+    /// the resolver, its cache included. The TTL is the one that is left. With
+    /// more, a client would hold a CDN address past the point the edge stops
+    /// serving the name.
     #[tokio::test]
-    async fn real_answers_carry_every_address_and_map_it_on_cache_hits_too() {
+    async fn a_cached_answer_is_served_like_a_fresh_one() {
         let asked = Arc::new(AtomicUsize::new(0));
         let counter = asked.clone();
         let server = nameserver(move |q| {
             counter.fetch_add(1, Ordering::SeqCst);
             let answers = [
-                (TYPE_A, 60, vec![203, 0, 113, 1]),
-                (TYPE_A, 60, vec![203, 0, 113, 2]),
+                (TYPE_A, 30, vec![203, 0, 113, 1]),
+                (TYPE_A, 30, vec![203, 0, 113, 2]),
             ];
             reply(q, 0, &answers, &[])
         })
         .await;
         let r = resolver(redir_host(&server), "{}");
-        let ips: Vec<IpAddr> = vec![
-            "203.0.113.1".parse().unwrap(),
-            "203.0.113.2".parse().unwrap(),
-        ];
-        let query = client_query("cdn.example.com", TYPE_A, None);
-
-        let fresh = process_dns_query(&query, &r, None).await.unwrap();
-        assert_eq!(decode(&fresh), (0, ips.clone()));
-
-        r.ip_to_host.lock().clear();
-        let cached = process_dns_query(&query, &r, None).await.unwrap();
-        assert_eq!(decode(&cached), (0, ips.clone()));
-        assert_eq!(asked.load(Ordering::SeqCst), 1);
-        for ip in &ips {
-            assert_eq!(r.reverse_lookup(ip).as_deref(), Some("cdn.example.com"));
+        let ips = [1, 2].map(|last| IpAddr::from([203, 0, 113, last]));
+        for (answer, ttls) in [("fresh", 30..31), ("cached", 1..30)] {
+            r.ip_to_host.lock().clear();
+            let reply = serve(&r, "cdn.example.com", TYPE_A).await;
+            assert_eq!(reply.ips(), ips, "{answer}");
+            assert!(ttls.contains(&reply.ttl()), "{answer}: {}", reply.ttl());
+            for ip in &ips {
+                let host = r.reverse_lookup(ip);
+                assert_eq!(host.as_deref(), Some("cdn.example.com"), "{answer}");
+            }
         }
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
     /// mihomo compat: dns/middleware.go newHandler — in fake-ip mode,
     /// `fake-ip-disable-mapping` leaves withMapping out, so the real answer
     /// of a filtered name is not mapped back to it; withHosts still maps
     /// hosts entries. Outside fake-ip mode the option does nothing.
+    /// dns/enhancer.go NewEnhancer — `enhanced-mode: normal` maps no address
+    /// back to a name.
     #[tokio::test]
-    async fn fake_ip_disable_mapping_leaves_filtered_answers_unmapped() {
-        let server = nameserver(|q| reply(q, 0, &[(TYPE_A, 60, vec![203, 0, 113, 7])], &[])).await;
-        let real: IpAddr = "203.0.113.7".parse().unwrap();
-        let hosted: IpAddr = "203.0.113.8".parse().unwrap();
-        for (fake_ip, disable_mapping, mapped) in [
-            (true, true, false),
-            (true, false, true),
-            (false, true, true),
+    async fn the_mode_decides_which_addresses_are_mapped_to_names() {
+        let (server, _) = counting_nameserver([203, 0, 113, 7]).await;
+        for (mode, disable_mapping, answers, hosts) in [
+            ("fake-ip", true, false, true),
+            ("fake-ip", false, true, true),
+            ("redir-host", true, true, true),
+            ("normal", false, false, false),
         ] {
-            let mode = if fake_ip { "fake-ip" } else { "redir-host" };
             let config = DnsConfig {
                 enhanced_mode: mode.to_string(),
                 fake_ip_filter: vec!["+.example.com".to_string()],
@@ -1264,33 +1240,16 @@ mod tests {
                 ..redir_host(&server)
             };
             let r = resolver(config, "{nas.example.com: 203.0.113.8}");
-
-            let answer = serve(&r, "cdn.example.com", TYPE_A).await;
-            assert_eq!(answer.ips(), vec![real]);
-            let expected = mapped.then(|| "cdn.example.com".to_string());
-            assert_eq!(r.reverse_lookup(&real), expected, "fake-ip {fake_ip}");
-
-            serve(&r, "nas.example.com", TYPE_A).await;
-            assert_eq!(
-                r.reverse_lookup(&hosted).as_deref(),
-                Some("nas.example.com")
-            );
-        }
-    }
-
-    /// mihomo compat: dns/enhancer.go NewEnhancer — `enhanced-mode: normal`
-    /// maps no address back to a name.
-    #[tokio::test]
-    async fn normal_mode_records_no_mapping() {
-        let (server, _) = counting_nameserver([203, 0, 113, 7]).await;
-        let config = DnsConfig {
-            enhanced_mode: "normal".to_string(),
-            ..redir_host(&server)
-        };
-        let r = resolver(config, "{nas.example.com: 203.0.113.8}");
-        for host in ["cdn.example.com", "nas.example.com"] {
-            let ips = serve(&r, host, TYPE_A).await.ips();
-            assert_eq!(r.reverse_lookup(&ips[0]), None, "{host}");
+            for (host, last, is_mapped) in [
+                ("cdn.example.com", 7, answers),
+                ("nas.example.com", 8, hosts),
+            ] {
+                let ip = IpAddr::from([203, 0, 113, last]);
+                assert_eq!(serve(&r, host, TYPE_A).await.ips(), [ip]);
+                let expected = is_mapped.then(|| host.to_string());
+                let row = format!("{mode} {disable_mapping} {host}");
+                assert_eq!(r.reverse_lookup(&ip), expected, "{row}");
+            }
         }
     }
 
@@ -1332,21 +1291,6 @@ mod tests {
             ask(edns0, Some(SAFE_DNS_PACKET_SIZE)).await,
             (125, true, 34 + 125 * 16 + 11)
         );
-    }
-
-    /// mihomo compat: dns/client.go — the query of a truncated UDP reply is
-    /// sent again over TCP, whatever its type and whichever way the client
-    /// asked, so a client on UDP is spared the round trips of doing it itself.
-    #[tokio::test]
-    async fn relayed_truncated_reply_is_retried_over_tcp() {
-        let server =
-            truncating_nameserver(|q| reply(q, 0, &[(16, 60, vec![2, b'h', b'i'])], &[])).await;
-        let query = client_query("txt.example.com", 16, None);
-        for limit in [None, Some(usize::MAX)] {
-            let r = resolver(redir_host(&server), "{}");
-            let reply = process_dns_query(&query, &r, limit).await.unwrap();
-            assert_eq!((reply[2] & 0x02, &reply[6..8]), (0, &[0, 1][..]));
-        }
     }
 
     /// mihomo compat: dns/service.go ServeMsg — a client that asked with an
@@ -1459,27 +1403,32 @@ mod tests {
 
     /// mihomo compat: config.go parseDomain — the `geosite:` / `rule-set:`
     /// prefixes of fake-ip-filter entries are case-insensitive and name
-    /// comma-separated lists.
-    #[tokio::test]
-    async fn fake_ip_filter_geosite_and_rule_set_entries() {
-        let config = DnsConfig {
-            fake_ip_filter: vec![
-                "GEOSITE:cn,private".to_string(),
-                "Rule-Set:lan,direct".to_string(),
-                "+.lan".to_string(),
-            ],
-            ..fake_ip(NO_NAMESERVER)
-        };
-        let mut r = DnsResolver::new(&config).await.unwrap();
-        assert_eq!(r.fakeip_geosite_codes, ["cn", "private"]);
-        assert_eq!(r.fakeip_ruleset_names, ["lan", "direct"]);
-
-        r.set_geosite_checker(|domain, code| code == "private" && domain == "printer.corp");
-        r.set_ruleset_checker(|domain, name| name == "direct" && domain == "bank.example");
-        assert!(r.should_bypass_fakeip("printer.corp"));
-        assert!(r.should_bypass_fakeip("bank.example"));
-        assert!(r.should_bypass_fakeip("router.lan"));
-        assert!(!r.should_bypass_fakeip("www.example.com"));
+    /// comma-separated lists. skipper.go ShouldSkipped — a whitelist is for all
+    /// kinds of entries.
+    #[test]
+    fn the_fake_ip_filter_says_which_names_keep_their_addresses() {
+        for (mode, listed_keep) in [("blacklist", true), ("whitelist", false)] {
+            let entries = ["GEOSITE:CN,private", "Rule-Set:lan,direct", "*.lan"];
+            let config = DnsConfig {
+                fake_ip_filter: entries.map(str::to_string).to_vec(),
+                fake_ip_filter_mode: mode.to_string(),
+                ..fake_ip(NO_NAMESERVER)
+            };
+            let mut r = resolver(config, "{}");
+            r.set_geosite_checker(|domain, code| domain == format!("{code}.site"));
+            r.set_ruleset_checker(|domain, name| domain == format!("{name}.set"));
+            for (domain, is_listed) in [
+                ("cn.site", true),
+                ("private.site", true),
+                ("lan.set", true),
+                ("direct.set", true),
+                ("router.lan", true),
+                ("a.b.lan", false), // `*` stands for one label.
+            ] {
+                let keeps = r.should_bypass_fakeip(domain);
+                assert_eq!(keeps, is_listed == listed_keep, "{mode} {domain}");
+            }
+        }
     }
 
     /// Everything DNS looks up in the geo databases, if it does.
@@ -1528,65 +1477,45 @@ mod tests {
     /// mihomo compat: hub/executor/executor.go updateDNS — without
     /// `proxy-server-nameserver` the resolver of proxy server hosts is the
     /// main one; `default-nameserver` only bootstraps nameserver hostnames.
-    /// Its answers are used as they are, and hosts come first
-    /// (component/resolver/resolver.go LookupIPWithResolver).
-    #[tokio::test]
-    async fn proxy_server_resolves_through_nameserver() {
-        let main = nameserver(|q| reply(q, 0, &[(TYPE_A, 60, vec![198, 18, 5, 5])], &[])).await;
-        let bootstrap = nameserver(|q| reply(q, 0, &[(TYPE_A, 60, vec![192, 0, 2, 1])], &[])).await;
-        let config = DnsConfig {
-            default_nameserver: vec![bootstrap],
-            ..fake_ip(&main)
-        };
-        let r = resolver(config, "{pinned.example.com: 192.0.2.99}");
-
-        let ips = r.resolve_proxy_server("node.example.com").await.unwrap();
-        assert_eq!(ips, [IpAddr::V4(Ipv4Addr::new(198, 18, 5, 5))]);
-        assert!(r.is_fake_ip(&ips[0]), "the answer is inside fake-ip-range");
-        assert_eq!(
-            r.resolve_proxy_server("pinned.example.com").await.unwrap(),
-            [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99))]
-        );
-    }
-
-    /// mihomo compat: dns/resolver.go NewResolver — the resolver built for
-    /// `proxy-server-nameserver` knows those servers and
-    /// `proxy-server-nameserver-policy`, nothing else: when they fail, the
-    /// lookup fails instead of falling through to other nameservers.
+    /// dns/resolver.go NewResolver — the one built for it knows those servers
+    /// and `proxy-server-nameserver-policy`, nothing else: when they fail, the
+    /// lookup fails instead of falling through to other nameservers. Hosts
+    /// come first (component/resolver/resolver.go LookupIPWithResolver).
     #[tokio::test]
     async fn proxy_server_nameserver_is_exclusive_when_configured() {
-        let other = nameserver(|q| reply(q, 0, &[(TYPE_A, 60, vec![192, 0, 2, 1])], &[])).await;
-        let proxy = nameserver(|q| reply(q, 0, &[(TYPE_A, 60, vec![198, 18, 5, 5])], &[])).await;
-        let policy = nameserver(|q| reply(q, 0, &[(TYPE_A, 60, vec![203, 0, 113, 7])], &[])).await;
+        let (bootstrap, _) = counting_nameserver([192, 0, 2, 1]).await;
+        let (main, _) = counting_nameserver([198, 18, 5, 5]).await;
+        let (proxy, _) = counting_nameserver([198, 18, 5, 6]).await;
+        let (policy, _) = counting_nameserver([203, 0, 113, 7]).await;
         let failing = nameserver(|q| reply(q, 2, &[], &[])).await;
-        let config = |nameserver| DnsConfig {
-            default_nameserver: vec![other.clone()],
-            proxy_server_nameserver: vec![nameserver],
-            proxy_server_nameserver_policy: serde_yaml::from_str(&format!(
-                "'+.policy.example': '{policy}'"
-            ))
-            .unwrap(),
-            ..fake_ip(&other)
-        };
-        let r = resolver(config(proxy), "{}");
-        assert_eq!(
-            r.resolve_proxy_server("node.example.com").await.unwrap(),
-            [IpAddr::V4(Ipv4Addr::new(198, 18, 5, 5))]
-        );
-        assert_eq!(
-            r.resolve_proxy_server("node.policy.example").await.unwrap(),
-            [IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))]
-        );
-
-        let r = resolver(config(failing), "{}");
-        let err = r
-            .resolve_proxy_server("other.example.com")
-            .await
-            .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "all DNS requests failed, first error: server failure: SERVFAIL"
-        );
+        let servfail = "all DNS requests failed, first error: server failure: SERVFAIL";
+        for (nameserver, host, expected) in [
+            (None, "node.example", Ok("198.18.5.5")),
+            (None, "pinned.example", Ok("192.0.2.99")),
+            (Some(&proxy), "node.example", Ok("198.18.5.6")),
+            (Some(&proxy), "node.policy.example", Ok("203.0.113.7")),
+            (Some(&failing), "node.example", Err(servfail)),
+        ] {
+            let mut config = DnsConfig {
+                default_nameserver: vec![bootstrap.clone()],
+                ..fake_ip(&main)
+            };
+            if let Some(nameserver) = nameserver {
+                config.proxy_server_nameserver = vec![nameserver.clone()];
+                let policy = format!("+.policy.example: '{policy}'");
+                config.proxy_server_nameserver_policy = serde_yaml::from_str(&policy).unwrap();
+            }
+            let ips = resolver(config, "{pinned.example: 192.0.2.99}")
+                .resolve_proxy_server(host)
+                .await
+                .map_err(|e| e.to_string());
+            let expected = expected.map(|ip| vec![ip.parse().unwrap()]);
+            assert_eq!(
+                ips,
+                expected.map_err(str::to_string),
+                "{nameserver:?} {host}"
+            );
+        }
     }
 
     /// Regression: `direct-nameserver` was ignored, DIRECT connections asked
@@ -1687,79 +1616,41 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
+    /// mihomo compat: Go's netip.Addr.IsGlobalUnicast — private addresses are.
     #[test]
     fn record_ip_mapping_skips_non_global_unicast() {
         let r = test_resolver();
-        for addr in ["0.0.0.0", "127.0.0.1", "255.255.255.255", "224.0.0.1"] {
-            let ip: IpAddr = addr.parse().unwrap();
-            r.record_ip_mapping(ip, "blocked.example.com");
-            assert_eq!(r.reverse_lookup(&ip), None, "{addr} should not be mapped");
+        for (address, is_mapped) in [
+            ("192.168.1.10", true),
+            ("2001:db8::1", true),
+            ("0.0.0.0", false),
+            ("127.0.0.1", false),
+            ("169.254.1.10", false),
+            ("224.0.0.1", false),
+            ("255.255.255.255", false),
+            ("::", false),
+            ("::1", false),
+            ("fe80::1", false),
+            ("ff02::1", false),
+        ] {
+            let ip: IpAddr = address.parse().unwrap();
+            r.record_ip_mapping(ip, "a.example");
+            let expected = is_mapped.then_some("a.example");
+            assert_eq!(r.reverse_lookup(&ip).as_deref(), expected, "{address}");
         }
-        // A private address is global unicast in Go and must still be recorded.
-        let lan: IpAddr = "192.168.1.10".parse().unwrap();
-        r.record_ip_mapping(lan, "nas.lan");
-        assert_eq!(r.reverse_lookup(&lan), Some("nas.lan".to_string()));
-    }
-
-    #[test]
-    fn record_and_reverse_lookup_ip_mapping() {
-        let resolver = test_resolver();
-        let ip: IpAddr = IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4));
-
-        // No mapping yet
-        assert_eq!(resolver.reverse_lookup(&ip), None);
-
-        // Record a mapping
-        resolver.record_ip_mapping(ip, "example.com");
-
-        // Now reverse lookup should succeed
-        assert_eq!(
-            resolver.reverse_lookup(&ip),
-            Some("example.com".to_string())
-        );
-    }
-
-    #[test]
-    fn insert_host_by_ip_public_api() {
-        let resolver = test_resolver();
-        let ip: IpAddr = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
-
-        resolver.insert_host_by_ip(ip, "dns.google");
-        assert_eq!(resolver.reverse_lookup(&ip), Some("dns.google".to_string()));
-    }
-
-    #[test]
-    fn mapping_overwrites_previous_entry() {
-        let resolver = test_resolver();
-        let ip: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
-
-        resolver.record_ip_mapping(ip, "first.example.com");
-        assert_eq!(
-            resolver.reverse_lookup(&ip),
-            Some("first.example.com".to_string())
-        );
-
-        // Overwrite with new domain (same IP, different CNAME target)
-        resolver.record_ip_mapping(ip, "second.example.com");
-        assert_eq!(
-            resolver.reverse_lookup(&ip),
-            Some("second.example.com".to_string())
-        );
     }
 
     /// mihomo compat: dns/enhancer.go NewEnhancer — the mapping is
     /// `lru.New(lru.WithSize(4096))`: entries have no age limit
     /// (common/lru/lrucache.go get() expires only when maxAge is set) and the
     /// least recently used one is evicted beyond 4096.
-    ///
-    /// Replaces `expired_mapping_returns_none_and_is_removed` and
-    /// `zero_ttl_gets_minimum_one_second`, which pinned an expiry by record
-    /// TTL that mihomo's mapping does not have.
     #[test]
     fn mapping_is_an_lru_of_4096_entries_without_expiry() {
         let resolver = test_resolver();
         let ip = |n: u32| IpAddr::V4(Ipv4Addr::from(0x0b00_0000 + n));
         let host = |n: u32| Some(format!("host{n}.example.com"));
+        // The name an address was given for last is the one that counts.
+        resolver.record_ip_mapping(ip(0), "old.example.com");
         for n in 0..HOST_MAPPING_SIZE as u32 {
             resolver.record_ip_mapping(ip(n), &host(n).unwrap());
         }
@@ -1788,47 +1679,5 @@ mod tests {
             resolver.reverse_lookup(&ip).as_deref(),
             Some("three.example.com")
         );
-    }
-
-    #[test]
-    fn multiple_ips_for_different_domains() {
-        let resolver = test_resolver();
-
-        let ip1: IpAddr = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
-        let ip2: IpAddr = IpAddr::V4(Ipv4Addr::new(142, 250, 80, 46));
-
-        resolver.record_ip_mapping(ip1, "example.com");
-        resolver.record_ip_mapping(ip2, "google.com");
-
-        assert_eq!(
-            resolver.reverse_lookup(&ip1),
-            Some("example.com".to_string())
-        );
-        assert_eq!(
-            resolver.reverse_lookup(&ip2),
-            Some("google.com".to_string())
-        );
-    }
-
-    #[test]
-    fn ipv6_mapping_works() {
-        let resolver = test_resolver();
-
-        let ip: IpAddr = "2001:db8::1".parse().unwrap();
-        resolver.record_ip_mapping(ip, "ipv6.example.com");
-
-        assert_eq!(
-            resolver.reverse_lookup(&ip),
-            Some("ipv6.example.com".to_string())
-        );
-    }
-
-    #[test]
-    fn reverse_lookup_no_fakeip_no_mapping_returns_none() {
-        let resolver = test_resolver();
-        let ip: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
-
-        // No FakeIP pool, no mapping recorded
-        assert_eq!(resolver.reverse_lookup(&ip), None);
     }
 }

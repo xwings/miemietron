@@ -187,87 +187,48 @@ impl Default for ProxyStateStore {
 mod tests {
     use super::*;
 
+    /// mihomo compat: adapter.go — without a result for the URL in question
+    /// AliveForTestUrl goes by the last one of any other, LastDelayForTestUrl
+    /// does not.
     #[test]
-    fn test_new_proxy_assumed_alive() {
-        let store = ProxyStateStore::new();
-        assert!(store.alive_for_url("proxy1", "http://test.example/204"));
-        assert_eq!(
-            store.last_delay_for_url("proxy1", "http://test.example/204"),
-            0xFFFF
-        );
+    fn each_url_has_results_of_its_own() {
+        for (results, alive, delay) in [
+            (&[][..], true, 0xFFFF),
+            (&[("own", Some(100)), ("other", None)], true, 100),
+            (&[("own", Some(100)), ("own", None)], false, 0xFFFF),
+            (&[("other", Some(100))], true, 0xFFFF),
+            (&[("other", None)], false, 0xFFFF),
+        ] {
+            let store = ProxyStateStore::new();
+            for (url, delay) in results {
+                store.record_result("node", url, *delay);
+            }
+            assert_eq!(store.alive_for_url("node", "own"), alive, "{results:?}");
+            let last = store.last_delay_for_url("node", "own");
+            assert_eq!(last, delay, "{results:?}");
+        }
     }
 
     #[test]
-    fn test_record_success() {
+    fn there_is_a_history_of_all_results_and_one_for_each_url() {
         let store = ProxyStateStore::new();
-        store.record_result("proxy1", "http://test.example/204", Some(150));
+        for (url, delay) in [("a", Some(100)), ("b", None), ("a", Some(200))] {
+            store.record_result("node", url, delay);
+        }
+        let history = store.delay_history("node").into_iter();
+        assert_eq!(history.map(|h| h.delay).collect::<Vec<_>>(), [100, 0, 200]);
+        let extra = store.extra_delay_histories("node");
+        assert_eq!(extra.len(), 2);
+        assert_eq!(extra["a"]["history"].as_array().unwrap().len(), 2);
+        assert_eq!(extra["a"]["history"][1]["delay"], 200);
+        assert_eq!(extra["b"]["alive"], false);
 
-        assert!(store.alive_for_url("proxy1", "http://test.example/204"));
-        assert_eq!(
-            store.last_delay_for_url("proxy1", "http://test.example/204"),
-            150
-        );
+        assert!(store.delay_history("other").is_empty());
+        assert!(store.extra_delay_histories("other").is_empty());
     }
 
     #[test]
-    fn test_record_failure() {
-        let store = ProxyStateStore::new();
-        // Record a success first
-        store.record_result("proxy1", "http://test.example/204", Some(100));
-        assert!(store.alive_for_url("proxy1", "http://test.example/204"));
-
-        // Then record a failure
-        store.record_result("proxy1", "http://test.example/204", None);
-        assert!(!store.alive_for_url("proxy1", "http://test.example/204"));
-        assert_eq!(
-            store.last_delay_for_url("proxy1", "http://test.example/204"),
-            0xFFFF
-        );
-    }
-
-    #[test]
-    fn test_per_url_state_isolation() {
-        let store = ProxyStateStore::new();
-        store.record_result("proxy1", "http://url-a/204", Some(100));
-        store.record_result("proxy1", "http://url-b/204", None);
-
-        assert!(store.alive_for_url("proxy1", "http://url-a/204"));
-        assert!(!store.alive_for_url("proxy1", "http://url-b/204"));
-        assert_eq!(store.last_delay_for_url("proxy1", "http://url-a/204"), 100);
-        assert_eq!(
-            store.last_delay_for_url("proxy1", "http://url-b/204"),
-            0xFFFF
-        );
-    }
-
-    #[test]
-    fn test_delay_history() {
-        let store = ProxyStateStore::new();
-        store.record_result("proxy1", "http://test/204", Some(100));
-        store.record_result("proxy1", "http://test/204", Some(150));
-        store.record_result("proxy1", "http://test/204", Some(200));
-
-        let history = store.delay_history("proxy1");
-        assert_eq!(history.len(), 3);
-        assert_eq!(history[0].delay, 100);
-        assert_eq!(history[1].delay, 150);
-        assert_eq!(history[2].delay, 200);
-    }
-
-    #[test]
-    fn test_extra_delay_histories() {
-        let store = ProxyStateStore::new();
-        store.record_result("proxy1", "http://url-a/204", Some(100));
-        store.record_result("proxy1", "http://url-b/204", Some(200));
-
-        let extras = store.extra_delay_histories("proxy1");
-        assert_eq!(extras.len(), 2);
-        assert!(extras.contains_key("http://url-a/204"));
-        assert!(extras.contains_key("http://url-b/204"));
-    }
-
-    #[test]
-    fn test_record_unexpected_status() {
+    fn an_unexpected_status_is_a_failure_for_its_url_alone() {
         // mihomo compat: adapter.go URLTest — unexpected status keeps the
         // default state alive with the real delay; the per-URL extra state
         // goes dead with delay 0.
@@ -289,26 +250,5 @@ mod tests {
         let extra = &extras["http://test/204"];
         assert_eq!(extra["alive"], serde_json::json!(false));
         assert_eq!(extra["history"][0]["delay"], serde_json::json!(0));
-    }
-
-    #[test]
-    fn test_last_delay_no_default_fallback() {
-        // mihomo compat: LastDelayForTestUrl reads only per-URL extra state.
-        let store = ProxyStateStore::new();
-        store.record_result("proxy1", "http://url-a/204", Some(100));
-        // Different URL: no extra state → 0xFFFF even though default exists.
-        assert_eq!(
-            store.last_delay_for_url("proxy1", "http://url-b/204"),
-            0xFFFF
-        );
-    }
-
-    #[test]
-    fn test_unknown_proxy_history() {
-        let store = ProxyStateStore::new();
-        let history = store.delay_history("nonexistent");
-        assert!(history.is_empty());
-        let extras = store.extra_delay_histories("nonexistent");
-        assert!(extras.is_empty());
     }
 }

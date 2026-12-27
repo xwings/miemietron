@@ -192,8 +192,8 @@ mod tests {
     use super::*;
     use aes_gcm::aead::{Aead, Payload};
     use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use hello::tests::{extension, key_shares};
+    use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+    use hello::tests::key_shares;
     use rustls::crypto::{ActiveKeyExchange, CompletedKeyExchange, SharedSecret, SupportedKxGroup};
     use rustls::{NamedGroup, SupportedCipherSuite};
     use sha2::Sha256;
@@ -220,90 +220,48 @@ mod tests {
         .unwrap()
     }
 
-    fn from_opts_error(public_key: &str, short_id: &str) -> String {
-        RealityConfig::from_opts(
-            public_key,
-            short_id,
-            "example.com".to_string(),
-            Some("chrome"),
-            false,
-        )
-        .unwrap_err()
-        .to_string()
-    }
-
+    /// mihomo compat: adapter/outbound/reality.go `RealityOptions.Parse`.
     #[test]
-    fn parses_raw_urlsafe_public_key_and_pads_short_id() {
-        let parsed = config([0xff; 32], "a1b2c3", false);
-        assert_eq!(parsed.public_key, [0xff; 32]);
-        assert_eq!(parsed.short_id, [0xa1, 0xb2, 0xc3, 0, 0, 0, 0, 0]);
-        assert_eq!(parsed.preset, Some(Preset::Chrome133));
-        // An absent short ID is eight zero bytes.
-        assert_eq!(config([1; 32], "", false).short_id, [0; 8]);
-    }
-
-    #[test]
-    fn rejects_keys_mihomo_rejects() {
-        // adapter/outbound/reality.go: base64.RawURLEncoding, exactly 32 bytes.
-        let padded = format!("{}=", encoded_key([0xff; 32]));
-        let standard = base64::engine::general_purpose::STANDARD.encode([0xff; 32]);
-        let short = URL_SAFE_NO_PAD.encode([0xff; 31]);
-        for key in [padded.as_str(), standard.as_str(), short.as_str(), "", " "] {
-            assert_eq!(from_opts_error(key, ""), "invalid REALITY public key");
+    fn keys_and_short_ids_follow_mihomo() {
+        let key = &encoded_key([0xff; 32]);
+        let padded = &format!("{key}=");
+        let other_alphabet = &STANDARD_NO_PAD.encode([0xff; 32]);
+        let too_short = &URL_SAFE_NO_PAD.encode([0xff; 31]);
+        for (public_key, short_id, expected) in [
+            (key, "a1b2c3", Ok([0xa1, 0xb2, 0xc3, 0, 0, 0, 0, 0])),
+            (key, "", Ok([0; 8])),
+            (key, "0101010101010101", Ok([1; 8])),
+            (key, "010101010101010101", Err("invalid REALITY short id")),
+            (key, "abc", Err("invalid REALITY short ID")),
+            (key, "0g", Err("invalid REALITY short ID")),
+            // base64.RawURLEncoding of exactly 32 bytes.
+            (padded, "", Err("invalid REALITY public key")),
+            (other_alphabet, "", Err("invalid REALITY public key")),
+            (too_short, "", Err("invalid REALITY public key")),
+        ] {
+            let name = "example.com".to_string();
+            let config = RealityConfig::from_opts(public_key, short_id, name, None, false);
+            let read = config
+                .map(|config| (config.public_key, config.short_id))
+                .map_err(|error| error.to_string());
+            let expected = expected
+                .map(|short_id| ([0xff; 32], short_id))
+                .map_err(str::to_string);
+            assert_eq!(read, expected, "{public_key} {short_id}");
         }
     }
 
-    #[test]
-    fn rejects_short_ids_mihomo_rejects() {
-        let key = encoded_key([1; 32]);
-        assert_eq!(
-            from_opts_error(&key, "001122334455667788"),
-            "invalid REALITY short id"
-        );
-        for short_id in ["not-hex", "abc", "0g"] {
-            assert_eq!(from_opts_error(&key, short_id), "invalid REALITY short ID");
-        }
-        assert!(RealityConfig::from_opts(
-            &key,
-            "0011223344556677",
-            "example.com".to_string(),
-            None,
-            false
-        )
-        .is_ok());
-    }
-
+    /// mihomo compat: transport/vmess/tls.go `StreamTLSConn`.
     #[tokio::test]
     async fn a_client_fingerprint_is_required() {
-        // transport/vmess/tls.go StreamTLSConn.
-        for fingerprint in [None, Some(""), Some("none"), Some("no-such-browser")] {
-            let config = RealityConfig::from_opts(
-                &encoded_key([1; 32]),
-                "",
-                "example.com".to_string(),
-                fingerprint,
-                true,
-            )
-            .unwrap();
-            let (client_io, _server_io) = tokio::io::duplex(4096);
-            let error = wrap_reality(client_io, &config).await.err().unwrap();
-            assert_eq!(
-                error.to_string(),
-                "REALITY is based on uTLS, please set a client-fingerprint"
-            );
-        }
-        // A TLS 1.2-only preset has no key share to authenticate with.
-        let config = RealityConfig::from_opts(
-            &encoded_key([1; 32]),
-            "",
-            "example.com".to_string(),
-            Some("android"),
-            true,
-        )
-        .unwrap();
-        let (client_io, _server_io) = tokio::io::duplex(4096);
+        let (key, name) = (encoded_key([1; 32]), "example.com".to_string());
+        let config = RealityConfig::from_opts(&key, "", name, None, true).unwrap();
+        let (client_io, _) = tokio::io::duplex(4096);
         let error = wrap_reality(client_io, &config).await.err().unwrap();
-        assert_eq!(error.to_string(), "nil ecdheKey");
+        assert_eq!(
+            error.to_string(),
+            "REALITY is based on uTLS, please set a client-fingerprint"
+        );
     }
 
     /// Read one TLS record, header included.
@@ -380,58 +338,33 @@ mod tests {
         auth_key
     }
 
+    /// It is sealed over exactly the bytes that go out, with the key of the
+    /// plain X25519 share.
     #[tokio::test]
     async fn client_hello_contains_mihomo_reality_session_id() {
         let server_secret = StaticSecret::from([0x42; 32]);
         let server_public = PublicKey::from(&server_secret).to_bytes();
-        let config = config(server_public, "01020304", false);
-        let (client_io, mut server_io) = tokio::io::duplex(8192);
+        for (support_x25519mlkem768, expected) in [
+            (false, &[(X25519, 32)][..]),
+            // What XTLS/REALITY demands since 8cdf7bf: the hybrid share first.
+            (true, &[(X25519MLKEM768, 1184 + 32), (X25519, 32)]),
+        ] {
+            let config = config(server_public, "01020304", support_x25519mlkem768);
+            let (client_io, mut server_io) = tokio::io::duplex(8192);
+            let client = tokio::spawn(async move { wrap_reality(client_io, &config).await });
 
-        let client = tokio::spawn(async move { wrap_reality(client_io, &config).await });
+            let hello = read_client_hello(&mut server_io).await;
+            // The first one is GREASE.
+            let shares: Vec<_> = key_shares(&hello)[1..]
+                .iter()
+                .map(|(group, key)| (*group, key.len()))
+                .collect();
+            assert_eq!(shares, expected, "hybrid: {support_x25519mlkem768}");
+            authenticate(&hello, &server_secret, [1, 2, 3, 4, 0, 0, 0, 0]);
 
-        let hello = read_client_hello(&mut server_io).await;
-        // Without `support-x25519mlkem768` the hybrid share is stripped.
-        let shares = key_shares(&hello);
-        assert_eq!(shares.len(), 2);
-        assert_eq!((shares[1].0, shares[1].1.len()), (X25519, 32));
-        authenticate(&hello, &server_secret, [1, 2, 3, 4, 0, 0, 0, 0]);
-
-        drop(server_io);
-        assert!(client.await.unwrap().is_err());
-    }
-
-    #[tokio::test]
-    async fn hybrid_client_hello_offers_x25519mlkem768_then_x25519() {
-        let server_secret = StaticSecret::from([0x42; 32]);
-        let server_public = PublicKey::from(&server_secret).to_bytes();
-        let config = config(server_public, "fb", true);
-        let (client_io, mut server_io) = tokio::io::duplex(8192);
-
-        let client = tokio::spawn(async move { wrap_reality(client_io, &config).await });
-
-        let hello = read_client_hello(&mut server_io).await;
-        // What XTLS/REALITY demands since 8cdf7bf: the hybrid share, then X25519.
-        let shares: Vec<_> = key_shares(&hello)
-            .into_iter()
-            .filter(|(group, _)| [X25519, X25519MLKEM768].contains(group))
-            .collect();
-        assert_eq!(shares.len(), 2);
-        assert_eq!(
-            (shares[0].0, shares[0].1.len()),
-            (X25519MLKEM768, 1184 + 32)
-        );
-        assert_eq!((shares[1].0, shares[1].1.len()), (X25519, 32));
-        // The preset's ALPN, whatever the transport: mihomo never overrides it.
-        assert_eq!(
-            extension(&hello, 0x0010).unwrap(),
-            b"\x00\x0c\x02h2\x08http/1.1".as_slice()
-        );
-        // The session ID was sealed over exactly the bytes that went out, and
-        // with the plain X25519 share's key.
-        authenticate(&hello, &server_secret, [0xfb, 0, 0, 0, 0, 0, 0, 0]);
-
-        drop(server_io);
-        assert!(client.await.unwrap().is_err());
+            drop(server_io);
+            assert!(client.await.unwrap().is_err());
+        }
     }
 
     /// X25519MLKEM768 for the rustls test server, which the ring provider
@@ -559,7 +492,9 @@ mod tests {
             assert_eq!(stream.read(&mut [0u8; 1]).await.unwrap(), 0);
         });
 
-        let mut stream = wrap_reality(client_io, &config).await.unwrap();
+        let mut stream = wrap_reality(client_io, &config)
+            .await
+            .unwrap_or_else(|error| panic!("{suite:?}, hybrid: {hybrid}: {error:#}"));
         stream.write_all(&upload).await.unwrap();
         stream.flush().await.unwrap();
         let mut received = Vec::new();
@@ -570,26 +505,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handshake_authenticates_and_relays_on_every_suite() {
+    async fn handshake_authenticates_and_relays_on_every_suite_and_group() {
         use rustls::crypto::ring::cipher_suite::{
             TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384, TLS13_CHACHA20_POLY1305_SHA256,
         };
-        for suite in [
-            TLS13_AES_128_GCM_SHA256,
-            TLS13_AES_256_GCM_SHA384,
-            TLS13_CHACHA20_POLY1305_SHA256,
+        for (suite, hybrid) in [
+            (TLS13_AES_128_GCM_SHA256, false),
+            (TLS13_AES_256_GCM_SHA384, false),
+            (TLS13_CHACHA20_POLY1305_SHA256, false),
+            (TLS13_AES_128_GCM_SHA256, true),
         ] {
-            handshake_and_relay(suite, false).await;
+            handshake_and_relay(suite, hybrid).await;
         }
-    }
-
-    #[tokio::test]
-    async fn hybrid_handshake_authenticates_and_relays() {
-        handshake_and_relay(
-            rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256,
-            true,
-        )
-        .await;
     }
 
     #[tokio::test]

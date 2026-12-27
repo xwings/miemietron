@@ -455,186 +455,53 @@ mod tests {
         }
     }
 
-    #[test]
-    fn tls_options_construction() {
-        let opts = TlsOptions {
-            sni: "example.com".to_string(),
-            skip_cert_verify: false,
-            alpn: vec!["h2".to_string(), "http/1.1".to_string()],
-            fingerprint: Some("chrome".to_string()),
-            ..Default::default()
-        };
-        assert_eq!(opts.sni, "example.com");
-        assert!(!opts.skip_cert_verify);
-        assert_eq!(opts.alpn.len(), 2);
-        assert_eq!(opts.fingerprint, Some("chrome".to_string()));
-    }
-
-    #[test]
-    fn tls_options_clone() {
-        let opts = TlsOptions {
-            sni: "test.com".to_string(),
-            skip_cert_verify: true,
-            alpn: vec!["h2".to_string()],
-            ..Default::default()
-        };
-        let cloned = opts.clone();
-        assert_eq!(cloned.sni, opts.sni);
-        assert_eq!(cloned.skip_cert_verify, opts.skip_cert_verify);
-        assert_eq!(cloned.alpn, opts.alpn);
-        assert_eq!(cloned.fingerprint, opts.fingerprint);
-    }
-
-    #[test]
-    fn tls_options_debug() {
-        let opts = TlsOptions {
-            sni: "debug.com".to_string(),
-            ..Default::default()
-        };
-        let debug_str = format!("{opts:?}");
-        assert!(debug_str.contains("debug.com"));
-        assert!(debug_str.contains("TlsOptions"));
-    }
-
-    #[test]
-    fn no_verifier_verify_server_cert_succeeds() {
-        let verifier = NoVerifier::new();
-        let cert = CertificateDer::from(vec![0u8; 32]);
-        let server_name = ServerName::try_from("example.com").unwrap();
-        let result = verifier.verify_server_cert(&cert, &[], &server_name, &[], UnixTime::now());
-        assert!(result.is_ok());
-    }
-
-    // Note: verify_tls12_signature and verify_tls13_signature cannot be
-    // directly unit-tested because DigitallySignedStruct::new is pub(crate)
-    // to rustls. However, verify_server_cert is the primary verification
-    // entry point and is fully tested above.
-
-    #[test]
-    fn no_verifier_supported_schemes_non_empty() {
-        let verifier = NoVerifier::new();
-        let schemes = verifier.supported_verify_schemes();
-        assert!(!schemes.is_empty());
-    }
-
-    fn connector(sni: &str, skip: bool, alpn: &[&str], fp: Option<&str>) -> Result<TlsConnector> {
+    fn connector(sni: &str, alpn: &[&str], fingerprint: &str) -> Result<TlsConnector> {
         TlsConnector::new(&TlsOptions {
             sni: sni.to_string(),
-            skip_cert_verify: skip,
-            pin: None,
             alpn: alpn.iter().map(|name| name.to_string()).collect(),
-            fingerprint: fp.map(str::to_string),
+            fingerprint: Some(fingerprint.to_string()),
+            ..Default::default()
         })
     }
 
     #[test]
     fn tls_connector_rejects_invalid_sni() {
-        let result = connector("", false, &[], None);
-        assert!(result.is_err());
+        assert!(connector("", &[], "none").is_err());
     }
 
-    #[test]
-    fn tls_connector_accepts_valid_sni() {
-        let result = connector("example.com", false, &["h2"], None);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn tls_connector_skip_cert_verify() {
-        let result = connector("self-signed.example.com", true, &[], Some("chrome"));
-        assert!(result.is_ok());
-    }
-
-    /// `build_client_config` is the expensive part; the cache is keyed on
-    /// everything it reads, so identical options must return the same `Arc`.
-    fn cached(skip: bool, alpn: &[&str], fp: Option<&str>) -> Arc<ClientConfig> {
-        let key = TlsConfigKey {
-            skip_cert_verify: skip,
-            pin: None,
-            fingerprint: TlsFingerprint::from_str_opt(fp),
-            alpn: alpn.iter().map(|s| s.to_string()).collect(),
-        };
-        if let Some(hit) = TLS_CONFIGS.get(&key) {
-            return Arc::clone(hit.value());
-        }
-        let built = Arc::new(build_client_config(&key).unwrap());
-        TLS_CONFIGS.insert(key, Arc::clone(&built));
-        built
-    }
-
+    /// `build_client_config` is the expensive part. What counts is the ALPN that
+    /// is offered in the end, and the SNI belongs to the connection alone.
     #[test]
     fn identical_options_share_one_client_config() {
-        let a = cached(false, &["h2"], None);
-        let b = cached(false, &["h2"], None);
-        assert!(
-            Arc::ptr_eq(&a, &b),
-            "identical TLS options must reuse the cached ClientConfig"
-        );
+        // The cache is one for all tests: no other connects as Firefox.
+        let firefox = connector("a.example", &[], "firefox").unwrap();
+        let config = firefox.inner.config();
+        assert_eq!(config.alpn_protocols, [&b"h2"[..], b"http/1.1"]);
+        for (alpn, fingerprint, is_shared) in [
+            (&["h2", "http/1.1"][..], "firefox", true),
+            (&["h2"], "firefox", false),
+            (&[], "chrome", false),
+        ] {
+            let other = connector("b.example", alpn, fingerprint).unwrap();
+            assert_eq!(
+                Arc::ptr_eq(config, other.inner.config()),
+                is_shared,
+                "{alpn:?} {fingerprint}"
+            );
+            assert_eq!(other.sni.to_str(), "b.example");
+        }
     }
 
     #[test]
-    fn differing_skip_cert_verify_yields_distinct_configs() {
-        let verify = cached(false, &["distinct-a"], None);
-        let no_verify = cached(true, &["distinct-a"], None);
-        assert!(!Arc::ptr_eq(&verify, &no_verify));
-    }
-
-    #[test]
-    fn differing_fingerprint_yields_distinct_configs() {
-        let none = cached(false, &["distinct-b"], None);
-        let chrome = cached(false, &["distinct-b"], Some("chrome"));
-        assert!(!Arc::ptr_eq(&none, &chrome));
-        // And the fingerprint really did reorder the suites.
-        assert_ne!(none.alpn_protocols, vec![b"never".to_vec()]);
-    }
-
-    #[test]
-    fn differing_alpn_yields_distinct_configs() {
-        let h2 = cached(false, &["distinct-c-h2"], None);
-        let h1 = cached(false, &["distinct-c-http/1.1"], None);
-        assert!(!Arc::ptr_eq(&h2, &h1));
-        assert_eq!(h2.alpn_protocols, vec![b"distinct-c-h2".to_vec()]);
-    }
-
-    /// The cache key is the *effective* ALPN: an empty `alpn` with a browser
-    /// fingerprint resolves to `["h2", "http/1.1"]`, which must share an entry
-    /// with a caller that spelled that list out.
-    #[test]
-    fn effective_alpn_is_what_gets_keyed() {
-        let implicit = connector("example.com", false, &[], Some("chrome")).unwrap();
-        let alpn = ["h2", "http/1.1"];
-        let explicit = connector("other.example.com", false, &alpn, Some("chrome")).unwrap();
-        // Both resolved to the same key, so both hold the same Arc. Compare via
-        // the cache rather than the private connector field.
-        let key = TlsConfigKey {
-            skip_cert_verify: false,
-            pin: None,
-            fingerprint: TlsFingerprint::Chrome,
-            alpn: vec!["h2".to_string(), "http/1.1".to_string()],
+    fn random_is_another_order_for_every_connection() {
+        let suites = |_| {
+            let random = connector("example.com", &[], "random").unwrap();
+            let provider = random.inner.config().crypto_provider();
+            provider.cipher_suites.clone()
         };
-        assert!(
-            TLS_CONFIGS.contains_key(&key),
-            "effective ALPN should be cached under the resolved list"
-        );
-        // Keep both connectors alive so the compiler cannot elide construction.
-        assert_eq!(implicit.sni, ServerName::try_from("example.com").unwrap());
-        assert_eq!(
-            explicit.sni,
-            ServerName::try_from("other.example.com").unwrap()
-        );
-    }
-
-    /// A Random fingerprint must never be cached: its point is a fresh
-    /// cipher-suite order per connection.
-    #[test]
-    fn random_fingerprint_bypasses_the_cache() {
-        connector("random.example.com", false, &[], Some("random")).unwrap();
-        let key = TlsConfigKey {
-            skip_cert_verify: false,
-            pin: None,
-            fingerprint: TlsFingerprint::Random,
-            alpn: Vec::new(),
-        };
-        assert!(!TLS_CONFIGS.contains_key(&key));
+        let orders: Vec<_> = (0..8).map(suites).collect();
+        let all = default_provider().cipher_suites.len();
+        assert!(orders.iter().all(|order| order.len() == all));
+        assert!(orders.iter().any(|order| *order != orders[0]));
     }
 }

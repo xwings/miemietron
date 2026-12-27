@@ -303,6 +303,7 @@ proxies:
         const UUID: &str = "uuid: 11111111-2222-3333-4444-555555555555";
         for node in [
             "type: tuic".to_string(),
+            "type: naive".to_string(),
             "type: ss, password: p, cipher: aegis-128l".to_string(),
             "type: ss, password: p, cipher: aes-128-gcm, plugin: shadow-tls".to_string(),
             "type: ss, password: p, cipher: aes-128-gcm, plugin: v2ray-plugin, plugin-opts: {mode: websocket}".to_string(),
@@ -311,6 +312,10 @@ proxies:
             "type: ssr, password: p, cipher: aes-128-cfb, protocol: auth_chain_a".to_string(),
             "type: snell, psk: p, version: 2".to_string(),
             "type: snell, psk: p, version: 4".to_string(),
+            "type: snell, psk: p, version: 6".to_string(),
+            "type: snell, psk: p, obfs-opts: {mode: shadow-tls}".to_string(),
+            "type: snell, psk: p, obfs-opts: {mode: restls}".to_string(),
+            "type: snell, psk: p, obfs-opts: {mode: jls}".to_string(),
             format!("type: vmess, cipher: aes-128-cfb, {UUID}"),
             format!("type: vless, network: xhttp, alpn: [h3], {UUID}"),
             format!("type: vless, network: xhttp, xhttp-opts: {{download-settings: {{path: /}}}}, {UUID}"),

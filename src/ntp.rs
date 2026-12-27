@@ -402,10 +402,11 @@ mod tests {
             "{server_ms}"
         );
 
-        // A server behind the local clock gives a negative offset.
-        let behind = ntp_timestamp(1_699_999_000, 0);
+        // A server behind the local clock, here even before 1970, gives a
+        // negative offset.
+        let behind = 1 << 32;
         let response = parse_response(&answer(7, behind, behind), 7, sent, received).unwrap();
-        assert!(response.clock_offset_nanos < -999_000_000_000);
+        assert_eq!(response.clock_offset_nanos, -3_908_988_799_020_000_000);
     }
 
     #[test]
@@ -428,32 +429,20 @@ mod tests {
 
     #[test]
     fn now_applies_the_offset_in_both_directions() {
-        // The offset is process-wide: restore it so other tests see none.
-        let near = |time: SystemTime, expected: SystemTime| {
-            let gap = time
-                .duration_since(expected)
-                .unwrap_or_else(|error| error.duration());
-            gap < Duration::from_secs(5)
+        // The offset is process-wide. This one is too small to disturb the tests
+        // that run at the same time.
+        const OFFSET: Duration = Duration::from_millis(100);
+        let read = |nanos| {
+            set_offset(nanos);
+            let times = [SystemTime::now(), now(), SystemTime::now()];
+            set_offset(0);
+            times
         };
-        set_offset(3_600_000_000_000);
-        let ahead = now();
-        set_offset(-3_600_000_000_000);
-        let behind = now();
-        set_offset(0);
-        let system = SystemTime::now();
-        assert!(near(ahead, system + Duration::from_secs(3600)));
-        assert!(near(behind, system - Duration::from_secs(3600)));
-        assert!(near(now(), system));
-    }
-
-    #[test]
-    fn ntp_timestamps_convert_to_unix_time() {
-        assert_eq!(ntp_to_unix_nanos(ntp_timestamp(0, 0)), 0);
-        assert_eq!(ntp_to_unix_nanos(ntp_timestamp(1, 1 << 31)), 1_500_000_000);
-        // Before the Unix epoch.
-        assert_eq!(
-            ntp_to_unix_nanos((NTP_EPOCH_OFFSET - 2) << 32),
-            -2_000_000_000
-        );
+        let [before, ahead, after] = read(100_000_000);
+        assert!(before + OFFSET <= ahead && ahead <= after + OFFSET);
+        let [before, behind, after] = read(-100_000_000);
+        assert!(before - OFFSET <= behind && behind <= after - OFFSET);
+        let [before, same, after] = read(0);
+        assert!(before <= same && same <= after);
     }
 }

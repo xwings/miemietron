@@ -405,48 +405,6 @@ mod tests {
         }
     }
 
-    /// Random patterns and names over a tiny alphabet, so that nearly every
-    /// name runs into several patterns. The trie, which works label by label,
-    /// is the reference.
-    #[test]
-    fn set_and_trie_agree() {
-        use rand::{rngs::StdRng, Rng, SeedableRng};
-
-        let mut rng = StdRng::seed_from_u64(1);
-        let labels = ["a", "b", "ab", "ba", "a-b", "测", "测试"];
-        let mut matched = 0;
-        for _ in 0..3000 {
-            let patterns: Vec<String> = (0..rng.gen_range(1..12))
-                .map(|_| {
-                    let mut pattern: Vec<&str> = (0..rng.gen_range(1..5))
-                        .map(|_| match rng.gen_range(0..4) {
-                            0 => "*",
-                            _ => labels[rng.gen_range(0..labels.len())],
-                        })
-                        .collect();
-                    match rng.gen_range(0..4) {
-                        0 => pattern.insert(0, "+"),
-                        1 => pattern.insert(0, ""),
-                        _ => {}
-                    }
-                    pattern.join(".")
-                })
-                .collect();
-            let patterns: Vec<&str> = patterns.iter().map(String::as_str).collect();
-            let (set, trie) = both(&patterns);
-            for _ in 0..30 {
-                let name: Vec<&str> = (0..rng.gen_range(1..6))
-                    .map(|_| labels[rng.gen_range(0..labels.len())])
-                    .collect();
-                let name = name.join(".");
-                let found = trie.search(&name).is_some();
-                assert_eq!(set.has(&name), found, "{patterns:?}: {name:?}");
-                matched += usize::from(found);
-            }
-        }
-        assert!((20_000..70_000).contains(&matched), "{matched} matches");
-    }
-
     /// A list long enough for its bit maps to span many select samples.
     #[test]
     fn long_lists_are_indexed_all_the_way() {

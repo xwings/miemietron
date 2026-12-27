@@ -82,3 +82,26 @@ pub async fn delete_connection(
     let _ = state.conn_manager.close_connection(&id);
     StatusCode::NO_CONTENT
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::{ask, state};
+    use super::*;
+
+    /// mihomo compat: tunnel/statistic/manager.go Snapshot.
+    #[tokio::test]
+    async fn the_totals_come_with_the_connections() {
+        let home = tempfile::tempdir().unwrap();
+        let state = state(home.path(), "{}").await;
+        state.app.stats.add_upload(1);
+        state.app.stats.add_download(2);
+        let (status, body) = ask(&state, "GET", "/connections", "").await;
+        assert_eq!(status, StatusCode::OK);
+        let mut body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(body["memory"].take().as_u64() > Some(0));
+        let expected = json!({
+            "uploadTotal": 1, "downloadTotal": 2, "connections": [], "memory": null,
+        });
+        assert_eq!(body, expected);
+    }
+}

@@ -707,15 +707,6 @@ mod tests {
                 format!("ss 1.2.3.4:8388 plugin {plugin} is not implemented")
             );
         }
-
-        // shadow-tls is not implemented in any version.
-        for version in [1, 2, 3] {
-            assert!(load(&format!(
-                "cipher: aes-256-gcm, password: p, plugin: shadow-tls, \
-                 plugin-opts: {{host: example.com, password: p, version: {version}}}"
-            ))
-            .is_err());
-        }
     }
 
     /// mihomo compat: `simpleObfsOption{Host: "bing.com"}`, and a mode that

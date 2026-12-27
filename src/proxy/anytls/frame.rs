@@ -114,76 +114,22 @@ mod tests {
         assert_eq!(parsed.length, 0x1234);
     }
 
-    /// Walk a frame sequence, returning (length-field, payload-len) per frame
-    /// and asserting the framing is self-consistent end to end.
-    fn parse_frames(buf: &[u8], sid: u32) -> Vec<(usize, usize)> {
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < buf.len() {
-            let hdr: [u8; HEADER_OVERHEAD] = buf[i..i + HEADER_OVERHEAD].try_into().unwrap();
-            let h = Header::parse(&hdr);
-            assert_eq!(h.cmd, CMD_PSH);
-            assert_eq!(h.sid, sid);
-            i += HEADER_OVERHEAD;
-            let len = h.length as usize;
-            assert!(i + len <= buf.len(), "frame payload overruns buffer");
-            out.push((len, len));
-            i += len;
+    /// mihomo compat: session.go writeDataFrame. The length of a frame is a
+    /// u16, so what is longer takes several.
+    #[test]
+    fn long_data_is_split_into_full_frames() {
+        const FULL: &[u8] = b"\x02\x01\x02\x03\x04\xff\xff";
+        const LAST: &[u8] = b"\x02\x01\x02\x03\x04\x01\xf4";
+        let data: Vec<u8> = (0..2 * 0xFFFF + 500).map(|i| i as u8).collect();
+        let (first, rest) = data.split_at(0xFFFF);
+        let (second, last) = rest.split_at(0xFFFF);
+        for (data, frames) in [
+            (first, vec![FULL, first]),
+            (&data, vec![FULL, first, FULL, second, LAST, last]),
+        ] {
+            let sent = encode_data_frames(0x01020304, data);
+            assert!(sent == frames.concat(), "{} bytes", data.len());
         }
-        out
-    }
-
-    #[test]
-    fn data_frames_single_when_under_limit() {
-        let data = vec![0xAB; 1024];
-        let buf = encode_data_frames(7, &data);
-        assert_eq!(buf.len(), HEADER_OVERHEAD + data.len());
-        assert_eq!(parse_frames(&buf, 7), vec![(1024, 1024)]);
-        assert_eq!(&buf[HEADER_OVERHEAD..], &data[..]);
-    }
-
-    #[test]
-    fn data_frames_exactly_at_limit_stays_single() {
-        let data = vec![0xCD; MAX_FRAME_DATA_LEN];
-        let buf = encode_data_frames(1, &data);
-        assert_eq!(
-            parse_frames(&buf, 1),
-            vec![(MAX_FRAME_DATA_LEN, MAX_FRAME_DATA_LEN)]
-        );
-    }
-
-    /// The header length field is a u16, so a payload one byte past the limit
-    /// used to truncate to 0 and desynchronize the peer's parser.
-    #[test]
-    fn data_frames_split_past_limit() {
-        let data: Vec<u8> = (0..MAX_FRAME_DATA_LEN + 1).map(|i| i as u8).collect();
-        let buf = encode_data_frames(9, &data);
-        assert_eq!(
-            parse_frames(&buf, 9),
-            vec![(MAX_FRAME_DATA_LEN, 65535), (1, 1)]
-        );
-        // Payload survives the split byte-for-byte, in order.
-        let mut rejoined = Vec::new();
-        rejoined.extend_from_slice(&buf[HEADER_OVERHEAD..HEADER_OVERHEAD + MAX_FRAME_DATA_LEN]);
-        rejoined.extend_from_slice(&buf[2 * HEADER_OVERHEAD + MAX_FRAME_DATA_LEN..]);
-        assert_eq!(rejoined, data);
-    }
-
-    #[test]
-    fn data_frames_split_multiple_chunks() {
-        let data = vec![0x11; MAX_FRAME_DATA_LEN * 2 + 500];
-        let buf = encode_data_frames(3, &data);
-        let frames = parse_frames(&buf, 3);
-        assert_eq!(frames.len(), 3);
-        assert_eq!(frames[0].0, MAX_FRAME_DATA_LEN);
-        assert_eq!(frames[1].0, MAX_FRAME_DATA_LEN);
-        assert_eq!(frames[2].0, 500);
-        assert_eq!(buf.len(), data.len() + 3 * HEADER_OVERHEAD);
-    }
-
-    #[test]
-    fn data_frames_empty_emits_nothing() {
-        assert!(encode_data_frames(1, &[]).is_empty());
     }
 
     #[test]

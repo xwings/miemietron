@@ -534,34 +534,22 @@ password: hunter2
             .is_ok()
     }
 
-    /// Defaults match mihomo's `transport/anytls/session/client.go::NewClient`
-    /// floor logic: anything ≤ 5 s gets normalised to 30 s.
+    /// mihomo compat: session/client.go NewClient. Five seconds or less become
+    /// thirty.
     #[tokio::test]
-    async fn anytls_idle_knobs_default_to_30s() {
-        let cfg = cfg_with("");
-        let outbound = AnytlsOutbound::from_config(&cfg).expect("config must load");
-        assert_eq!(outbound.idle_timeout, Duration::from_secs(30));
-    }
-
-    /// Configured non-trivial values flow through to the runtime fields and
-    /// (by extension) to the sweeper task.
-    #[tokio::test]
-    async fn anytls_idle_knobs_pick_up_explicit_values() {
-        // 60 s timeout, 45 s sweeper interval, 2 warm minimum
-        let cfg = cfg_with(
-            "idle-session-timeout: 60\nidle-session-check-interval: 45\nmin-idle-session: 2\n",
-        );
-        let outbound = AnytlsOutbound::from_config(&cfg).expect("config must load");
-        assert_eq!(outbound.idle_timeout, Duration::from_secs(60));
-    }
-
-    /// Floor: timeouts ≤ 5 s get pulled up to 30 s (matches the upstream
-    /// guard against pathologically small intervals).
-    #[tokio::test]
-    async fn anytls_idle_timeout_floors_at_5_seconds() {
-        let cfg = cfg_with("idle-session-timeout: 3\n");
-        let outbound = AnytlsOutbound::from_config(&cfg).expect("config must load");
-        assert_eq!(outbound.idle_timeout, Duration::from_secs(30));
+    async fn an_idle_timeout_has_to_be_over_five_seconds() {
+        for (options, seconds) in [
+            ("", 30),
+            ("idle-session-timeout: 5", 30),
+            ("idle-session-timeout: 6", 6),
+            (
+                "idle-session-timeout: 60\nidle-session-check-interval: 45\nmin-idle-session: 2",
+                60,
+            ),
+        ] {
+            let outbound = AnytlsOutbound::from_config(&cfg_with(options)).expect(options);
+            assert_eq!(outbound.idle_timeout.as_secs(), seconds, "{options}");
+        }
     }
 
     /// anytls.go NewAnyTLS dials through ECH / ShadowTLS / Restls / JLS when

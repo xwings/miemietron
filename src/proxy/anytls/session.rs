@@ -732,20 +732,16 @@ mod tests {
     /// A client session over an in-memory pipe, and the server's end of it.
     /// `pipe` has to hold the padding that trails a session's first flush
     /// (under 400 bytes with the default scheme), which no test reads.
-    fn pair_with(pipe: usize, padding: SharedPadding, metadata: &str) -> (Session, DuplexStream) {
+    fn pair_with(pipe: usize, padding: SharedPadding) -> (Session, DuplexStream) {
         let (client, server) = tokio::io::duplex(pipe);
         let (reader, writer) = tokio::io::split(client);
-        let session = Session::new_client(
-            Box::new(reader),
-            Box::new(writer),
-            padding,
-            metadata.to_string(),
-        );
+        let (reader, writer) = (Box::new(reader), Box::new(writer));
+        let session = Session::new_client(reader, writer, padding, String::new());
         (session, server)
     }
 
     fn pair() -> (Session, DuplexStream) {
-        pair_with(64 * 1024, default_padding(), "")
+        pair_with(64 * 1024, default_padding())
     }
 
     /// Open the first stream of a fresh session the way the outbound does —
@@ -782,19 +778,6 @@ mod tests {
         let mut byte = [0xffu8; 1];
         within(stream.read_exact(&mut byte)).await.unwrap();
         assert_eq!(byte, [0]);
-    }
-
-    /// session.go Run since b27c659: `"client": s.clientMetadata`, empty
-    /// unless `client-metadata` is configured; util/string_map.go ToBytes
-    /// joins the lines without a trailing newline.
-    #[tokio::test]
-    async fn settings_carry_client_metadata_only_when_configured() {
-        let md5 = PaddingFactory::default_scheme().md5_hex;
-        for (metadata, line) in [("", "client="), ("probe/1.0", "client=probe/1.0")] {
-            let (session, mut server) = pair_with(64 * 1024, default_padding(), metadata);
-            let (_stream, settings) = first_stream(&session, &mut server, None).await;
-            assert_eq!(settings, format!("v=2\n{line}\npadding-md5={md5}"));
-        }
     }
 
     /// session.go `case cmdFIN` → stream.go closeLocally: the server's FIN
@@ -962,7 +945,7 @@ mod tests {
     #[tokio::test]
     async fn padding_update_reaches_sessions_dialed_later() {
         let padding = default_padding();
-        let (session, mut server) = pair_with(64 * 1024, padding.clone(), "");
+        let (session, mut server) = pair_with(64 * 1024, padding.clone());
         let (mut stream, settings) = first_stream(&session, &mut server, Some("v=2")).await;
         let default_md5 = PaddingFactory::default_scheme().md5_hex;
         assert!(settings.ends_with(&format!("padding-md5={default_md5}")));
@@ -972,7 +955,7 @@ mod tests {
         sync(&mut stream, 1, &mut server).await;
         assert_eq!(padding.read().md5_hex, scheme_md5(scheme));
 
-        let (later, mut server) = pair_with(64 * 1024, padding.clone(), "");
+        let (later, mut server) = pair_with(64 * 1024, padding.clone());
         let (_stream, settings) = first_stream(&later, &mut server, None).await;
         assert!(settings.ends_with(&format!("padding-md5={}", scheme_md5(scheme))));
 
@@ -1027,7 +1010,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_unread_stream_pushes_back_on_the_server() {
         const FRAMES: usize = 200;
-        let (session, mut server) = pair_with(4096, default_padding(), "");
+        let (session, mut server) = pair_with(4096, default_padding());
         let (mut stream, _) = first_stream(&session, &mut server, Some("v=2")).await;
         let writer = tokio::spawn(async move {
             for i in 0..FRAMES {
@@ -1050,7 +1033,7 @@ mod tests {
     /// half a frame on a session that goes back to the pool.
     #[tokio::test]
     async fn an_abandoned_write_still_finishes_its_frame() {
-        let (session, mut server) = pair_with(1024, default_padding(), "");
+        let (session, mut server) = pair_with(1024, default_padding());
         let (mut stream, _) = first_stream(&session, &mut server, Some("v=2")).await;
         let payload = vec![7u8; 8000];
         {

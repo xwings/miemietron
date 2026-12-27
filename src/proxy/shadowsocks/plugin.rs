@@ -377,35 +377,15 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
+    /// Regression: numbers were no booleans here, as they are elsewhere.
+    ///
+    /// mihomo compat: structure.go decodeBool.
     #[test]
-    fn plugin_opts_parsing() {
-        let mut map = HashMap::new();
-        map.insert(
-            "mode".to_string(),
-            serde_yaml::Value::String("http".to_string()),
-        );
-        map.insert(
-            "host".to_string(),
-            serde_yaml::Value::String("example.com".to_string()),
-        );
-        map.insert("tls".to_string(), serde_yaml::Value::Bool(true));
-        map.insert("mux".to_string(), serde_yaml::Value::Bool(false));
-        map.insert("skip-cert-verify".to_string(), 1.into());
-        map.insert("v2ray-http-upgrade-fast-open".to_string(), 0.into());
-
-        let opts = PluginOpts::from_map(&map);
-        assert_eq!(opts.mode.as_deref(), Some("http"));
-        assert_eq!(opts.host.as_deref(), Some("example.com"));
-        assert!(opts.tls);
-        assert_eq!(opts.mux, Some(false));
-        assert!(!opts.v2ray_http_upgrade);
-        // Regression: numbers were no booleans here, as they are elsewhere.
-        assert!(opts.skip_cert_verify && !opts.v2ray_http_upgrade_fast_open);
-
-        // Unset options stay unset: the defaults differ per plugin.
-        let unset = PluginOpts::from_map(&HashMap::new());
-        assert_eq!(unset.host, None);
-        assert_eq!(unset.mux, None);
+    fn numbers_are_booleans_too() {
+        for (number, expected) in [(0, false), (1, true)] {
+            let options = HashMap::from([("tls".to_string(), number.into())]);
+            assert_eq!(PluginOpts::from_map(&options).tls, expected, "{number}");
+        }
     }
 
     fn payload(len: usize) -> Vec<u8> {

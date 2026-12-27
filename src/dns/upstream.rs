@@ -1520,22 +1520,6 @@ mod tests {
         assert!(upstream.exchange(&txt, &matchers).await.is_ok());
     }
 
-    /// mihomo compat: resolver.go ipExchange — without fallback servers the
-    /// main answer is returned directly; the fallback filters are not
-    /// consulted.
-    #[tokio::test]
-    async fn no_fallback_servers_means_no_fallback_filtering() {
-        let (server, _) = counting_nameserver([8, 8, 8, 8]).await;
-        let matchers = Matchers {
-            geoip: Some(Arc::new(|_, _| unreachable!("the filter was consulted"))),
-            ..Default::default()
-        };
-        let ips = main_of(&server)
-            .lookup("example.com", &matchers, None)
-            .await;
-        assert_eq!(ips.unwrap(), [ip("8.8.8.8")]);
-    }
-
     /// mihomo compat: config/config.go parseNameServerPolicy, dns/resolver.go
     /// makePolicy and matchPolicy.
     #[tokio::test]

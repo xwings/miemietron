@@ -11,6 +11,8 @@ use rand::Rng;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use super::frame::MAX_FRAME_DATA_LEN;
+
 /// Sentinel value returned for the "c" (check) marker in a padding scheme.
 /// Semantics match mihomo's CheckMark constant.
 pub const CHECK_MARK: i32 = -1;
@@ -116,13 +118,11 @@ impl PaddingFactory {
             if a <= 0 || b <= 0 {
                 continue;
             }
-            if a == b {
-                out.push(a as i32);
-            } else {
-                // mihomo compat: rand.Int(rand.Reader, big.NewInt(b-a)) yields [0, b-a).
-                let r = rng.gen_range(0..(b - a));
-                out.push((r + a) as i32);
-            }
+            // mihomo compat: rand.Int(rand.Reader, big.NewInt(b-a)) yields [0, b-a).
+            let size = if a == b { a } else { rng.gen_range(a..b) };
+            // The server may ask for any size, but no frame has room for more
+            // than this. mihomo garbles the stream then, or panics.
+            out.push(size.min(MAX_FRAME_DATA_LEN as i64) as i32);
         }
         out
     }
@@ -132,34 +132,27 @@ impl PaddingFactory {
 mod tests {
     use super::*;
 
+    /// mihomo compat: padding/padding.go. A server whose scheme has another MD5
+    /// sends us its own.
     #[test]
-    fn default_scheme_parses() {
-        let p = PaddingFactory::default_scheme();
-        assert_eq!(p.stop, 8);
-        assert!(!p.md5_hex.is_empty());
-    }
+    fn the_default_scheme_is_that_of_mihomo() {
+        let scheme = PaddingFactory::default_scheme();
+        assert_eq!(scheme.stop, 8);
+        assert_eq!(scheme.md5_hex, "75cff2ad89aadf5e257059ee571ebe11");
+        assert_eq!(scheme.generate_record_payload_sizes(0), [30]);
+        assert!(scheme.generate_record_payload_sizes(99).is_empty());
 
-    #[test]
-    fn fixed_range() {
-        let p = PaddingFactory::default_scheme();
-        let sizes = p.generate_record_payload_sizes(0);
-        assert_eq!(sizes, vec![30]);
-    }
-
-    #[test]
-    fn continuation_marker() {
-        let p = PaddingFactory::default_scheme();
-        let sizes = p.generate_record_payload_sizes(2);
-        // "400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000"
+        // 400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000
+        let sizes = scheme.generate_record_payload_sizes(2);
         assert_eq!(sizes.len(), 9);
-        assert_eq!(sizes[1], CHECK_MARK);
-        assert_eq!(sizes[3], CHECK_MARK);
-    }
-
-    #[test]
-    fn undefined_packet_empty() {
-        let p = PaddingFactory::default_scheme();
-        assert!(p.generate_record_payload_sizes(99).is_empty());
+        for (i, size) in sizes.iter().enumerate() {
+            let range = match i {
+                0 => 400..500,
+                2 | 4 | 6 | 8 => 500..1000,
+                _ => CHECK_MARK..CHECK_MARK + 1,
+            };
+            assert!(range.contains(size), "{i} of {sizes:?}");
+        }
     }
 
     /// padding.go UpdatePaddingScheme: a scheme that parses replaces the
@@ -168,11 +161,13 @@ mod tests {
     fn update_swaps_the_shared_factory_only_for_a_valid_scheme() {
         let shared: SharedPadding =
             Arc::new(RwLock::new(Arc::new(PaddingFactory::default_scheme())));
-        let raw = b"stop=2\n0=40-40\n1=64-64";
+        // Regression: sizes no frame has room for ended the process.
+        let raw = b"stop=2\n0=40-40,9223372036854775800-9223372036854775800,4294967295-4294967295,70000-80000";
         assert!(update_padding_scheme(raw, &shared));
         assert_eq!(shared.read().stop, 2);
         assert_eq!(shared.read().md5_hex, scheme_md5(raw));
-        assert_eq!(shared.read().generate_record_payload_sizes(0), vec![40]);
+        let sizes = shared.read().generate_record_payload_sizes(0);
+        assert_eq!(sizes, [40, 65535, 65535, 65535]);
 
         // No `stop`, and not a scheme at all.
         assert!(!update_padding_scheme(b"0=40-40", &shared));

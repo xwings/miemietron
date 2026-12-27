@@ -591,7 +591,7 @@ mod tests {
             ),
             (
                 "{path: /ws?z=1&ed=16&a=2, headers: {Host: cdn.test}}",
-                early(b"")[..16].to_vec(),
+                early(b""),
                 "GET /ws?z=1&a=2 HTTP/1.1",
                 &["host: cdn.test", "sec-websocket-protocol: ABEREREiIjMzRERVVVVVVQ"],
             ),
@@ -612,7 +612,9 @@ mod tests {
             wanted.push("user-agent: Go-http-client/1.1");
             wanted.sort();
             wanted.insert(0, first);
-            assert_eq!(lines(&options(yaml).request(&sent)), wanted, "{yaml}");
+            let options = options(yaml);
+            let sent = &sent[..sent.len().min(options.max_early_data)];
+            assert_eq!(lines(&options.request(sent)), wanted, "{yaml}");
         }
 
         let plain = options("{path: '/sp ace/\u{fc}', v2ray-http-upgrade: true, headers: {User-Agent: mine, Upgrade: other}}");

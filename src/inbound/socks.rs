@@ -360,48 +360,53 @@ mod tests {
     use super::super::Listener;
     use super::*;
     use crate::common::listen::test_support::free_addr;
-    use std::net::{Ipv6Addr, SocketAddrV4};
+    use std::net::Ipv6Addr;
     use tokio::net::TcpListener;
 
-    #[test]
-    fn socks5_constants_match_rfc1928() {
-        assert_eq!(VERSION_5, 0x05);
-        assert_eq!(AUTH_NONE, 0x00);
-        assert_eq!(AUTH_USER_PASS, 0x02);
-        assert_eq!(AUTH_NO_ACCEPTABLE, 0xFF);
-        assert_eq!(CMD_CONNECT, 0x01);
-        assert_eq!(CMD_UDP_ASSOCIATE, 0x03);
-        assert_eq!(ATYP_IPV4, 0x01);
-        assert_eq!(ATYP_DOMAIN, 0x03);
-        assert_eq!(ATYP_IPV6, 0x04);
-        assert_eq!(REP_SUCCESS, 0x00);
-        assert_eq!(REP_CMD_NOT_SUPPORTED, 0x07);
-    }
-
+    /// RFC 1928 and RFC 1929.
     #[tokio::test]
-    async fn send_reply_ipv4_format() {
-        // In-memory duplex stream — no privileged socket bind, no env-flake.
-        let (mut client, mut server) = tokio::io::duplex(64);
-
-        let bind = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 1080));
-        send_reply(&mut server, REP_SUCCESS, &bind).await.unwrap();
-
-        let mut buf = vec![0u8; 32];
-        let n = client.read(&mut buf).await.unwrap();
-        // Expected: version(5) + rep(0) + rsv(0) + atyp(1) + ip(4 bytes) + port(2 bytes)
-        assert_eq!(n, 10);
-        assert_eq!(buf[0], VERSION_5);
-        assert_eq!(buf[1], REP_SUCCESS);
-        assert_eq!(buf[2], 0x00); // reserved
-        assert_eq!(buf[3], ATYP_IPV4);
-        assert_eq!(&buf[4..8], &[127, 0, 0, 1]);
-        assert_eq!(u16::from_be_bytes([buf[8], buf[9]]), 1080);
+    async fn socks5_clients_have_to_log_in() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port().to_be_bytes();
+        tokio::spawn(async move {
+            let (mut accepted, _) = server.accept().await.unwrap();
+            accepted.write_all(b"hi").await.unwrap();
+        });
+        let config =
+            "authentication: ['me:secret']\nrules: ['IN-USER,me,DIRECT', 'MATCH,REJECT']\n";
+        let (proxy, _manager) = start(Listener::Socks, config).await;
+        let bound = proxy.port().to_be_bytes();
+        let login = &b"\x05\x02\0\x02\x01\x02me\x06secret"[..];
+        for (sent, answer) in [
+            (&[&b"\x05\x01\0"[..]][..], &[&b"\x05\xff"[..]][..]),
+            (
+                &[b"\x05\x02\0\x02\x01\x02me\x06public"],
+                &[b"\x05\x02\x01\x01"],
+            ),
+            // There is no BIND.
+            (
+                &[login, b"\x05\x02\0\x01\x7f\0\0\x01", &port],
+                &[b"\x05\x02\x01\0\x05\x07\0\x01\x7f\0\0\x01", &bound],
+            ),
+            (
+                &[login, b"\x05\x01\0\x01\x7f\0\0\x01", &port],
+                &[b"\x05\x02\x01\0\x05\0\0\x01\x7f\0\0\x01", &bound, b"hi"],
+            ),
+        ] {
+            let mut client = TcpStream::connect(proxy).await.unwrap();
+            client.write_all(&sent.concat()).await.unwrap();
+            let mut received = Vec::new();
+            let end = client.read_to_end(&mut received);
+            let end = tokio::time::timeout(std::time::Duration::from_secs(5), end).await;
+            assert_eq!(received, answer.concat(), "{sent:?}");
+            assert!(matches!(end, Ok(Ok(_))), "{sent:?}: {end:?}");
+        }
     }
 
     #[test]
     fn udp_packets_are_decoded_like_mihomo() {
         // transport/socks5 DecodeUDPPacket.
-        let v4 = [0, 0, 0, ATYP_IPV4, 8, 8, 4, 4, 0, 53, b'h', b'i'];
+        let v4 = [0, 0, 0, 1, 8, 8, 4, 4, 0, 53, b'h', b'i'];
         assert_eq!(
             decode_udp_packet(&v4),
             Some(UdpPacket::new(
@@ -410,7 +415,7 @@ mod tests {
             ))
         );
 
-        let mut v6 = vec![0, 0, 0, ATYP_IPV6];
+        let mut v6 = vec![0, 0, 0, 4];
         v6.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
         v6.extend_from_slice(&[0x01, 0xbb, 1, 2, 3]);
         assert_eq!(
@@ -418,7 +423,7 @@ mod tests {
             Some(UdpPacket::new("[::1]:443".parse().unwrap(), vec![1, 2, 3]))
         );
 
-        let mut named = vec![0, 0, 0, ATYP_DOMAIN, 11];
+        let mut named = vec![0, 0, 0, 3, 11];
         named.extend_from_slice(b"example.com");
         named.extend_from_slice(&[0, 80]);
         assert_eq!(
@@ -431,7 +436,7 @@ mod tests {
         );
 
         // tunnel.go fixMetadata: an address spelled as a name is an address.
-        let mut literal = vec![0, 0, 0, ATYP_DOMAIN, 7];
+        let mut literal = vec![0, 0, 0, 3, 7];
         literal.extend_from_slice(b"1.2.3.4");
         literal.extend_from_slice(&[0, 80, 9]);
         assert_eq!(
@@ -441,23 +446,11 @@ mod tests {
 
         // Reserved bytes must be zero, fragments are discarded, and a header
         // that does not fit is no packet.
-        assert_eq!(
-            decode_udp_packet(&[0, 1, 0, ATYP_IPV4, 8, 8, 4, 4, 0, 53]),
-            None
-        );
-        assert_eq!(
-            decode_udp_packet(&[0, 0, 1, ATYP_IPV4, 8, 8, 4, 4, 0, 53]),
-            None
-        );
-        assert_eq!(
-            decode_udp_packet(&[0, 0, 0, ATYP_IPV4, 8, 8, 4, 4, 0]),
-            None
-        );
+        assert_eq!(decode_udp_packet(&[0, 1, 0, 1, 8, 8, 4, 4, 0, 53]), None);
+        assert_eq!(decode_udp_packet(&[0, 0, 1, 1, 8, 8, 4, 4, 0, 53]), None);
+        assert_eq!(decode_udp_packet(&[0, 0, 0, 1, 8, 8, 4, 4, 0]), None);
         assert_eq!(decode_udp_packet(&[0, 0, 0, 9, 8, 8, 4, 4, 0, 53]), None);
-        assert_eq!(
-            decode_udp_packet(&[0, 0, 0, ATYP_DOMAIN, 200, b'a', 0, 53]),
-            None
-        );
+        assert_eq!(decode_udp_packet(&[0, 0, 0, 3, 200, b'a', 0, 53]), None);
     }
 
     /// Run the SOCKS5 greeting and a UDP ASSOCIATE on `control`, returning
@@ -468,12 +461,12 @@ mod tests {
         control.read_exact(&mut choice).await.unwrap();
         assert_eq!(choice, [5, 0]);
         control
-            .write_all(&[5, CMD_UDP_ASSOCIATE, 0, ATYP_IPV4, 0, 0, 0, 0, 0, 0])
+            .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
             .await
             .unwrap();
         let mut reply = [0u8; 10];
         control.read_exact(&mut reply).await.unwrap();
-        assert_eq!(&reply[..4], &[5, REP_SUCCESS, 0, ATYP_IPV4]);
+        assert_eq!(&reply[..4], &[5, 0, 0, 1]);
         SocketAddr::from((
             [reply[4], reply[5], reply[6], reply[7]],
             u16::from_be_bytes([reply[8], reply[9]]),
@@ -503,15 +496,15 @@ mod tests {
         let mut buf = [0u8; 256];
         let mut outbound = None;
         for (echo, by_name) in [(&echo_a, false), (&echo_b, true)] {
-            let target = echo.local_addr().unwrap();
             let mut request = vec![0, 0, 0];
             if by_name {
-                request.extend_from_slice(&[ATYP_DOMAIN, 9]);
+                request.extend_from_slice(&[3, 9]);
                 request.extend_from_slice(b"localhost");
             } else {
-                request.extend_from_slice(&[ATYP_IPV4, 127, 0, 0, 1]);
+                request.extend_from_slice(&[1, 127, 0, 0, 1]);
             }
-            request.extend_from_slice(&target.port().to_be_bytes());
+            let port = echo.local_addr().unwrap().port().to_be_bytes();
+            request.extend_from_slice(&port);
             request.extend_from_slice(b"ping");
             client.send_to(&request, listen).await.unwrap();
 
@@ -535,7 +528,8 @@ mod tests {
             assert_eq!(relay, listen);
             // The reply names the address it came from, also when the
             // request named a host.
-            assert_eq!(&buf[..n], encode_udp_packet(target, b"pong"));
+            let reply = [&[0, 0, 0, 1, 127, 0, 0, 1][..], &port, b"pong"].concat();
+            assert_eq!(&buf[..n], reply);
         }
         server.abort();
     }
@@ -549,12 +543,8 @@ mod tests {
 
         let mut buf = vec![0u8; 32];
         let n = client.read(&mut buf).await.unwrap();
-        // Expected: version(5) + rep(0) + rsv(0) + atyp(4) + ip(16 bytes) + port(2 bytes)
-        assert_eq!(n, 22);
-        assert_eq!(buf[0], VERSION_5);
-        assert_eq!(buf[1], REP_SUCCESS);
-        assert_eq!(buf[3], ATYP_IPV6);
-        assert_eq!(u16::from_be_bytes([buf[20], buf[21]]), 9090);
+        let expected = b"\x05\0\0\x04\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\x23\x82";
+        assert_eq!(&buf[..n], expected);
     }
 
     /// mihomo compat: transport/socks4 ServerHandshake, and listener/mixed for
@@ -565,19 +555,19 @@ mod tests {
         let port = server.local_addr().unwrap().port().to_be_bytes();
         let config = "authentication: ['me:', 'you:secret']\nhosts: {a.test: 127.0.0.1}\nrules: ['AND,((IN-TYPE,SOCKS4),(IN-USER,me)),DIRECT', 'MATCH,REJECT']\n";
         for (ip, rest, reply) in [
-            ([127, 0, 0, 1], &b"me\0"[..], GRANTED),
-            ([0, 0, 0, 7], b"me\0a.test\0", GRANTED),
+            ([127, 0, 0, 1], &b"me\0"[..], 90),
+            ([0, 0, 0, 7], b"me\0a.test\0", 90),
             // Without a password in SOCKS4, a user that has one is nobody.
-            ([127, 0, 0, 1], b"you\0", USER_MISMATCH),
+            ([127, 0, 0, 1], b"you\0", 93),
         ] {
             let (proxy, _manager) = start(Listener::Mixed, config).await;
             let mut client = TcpStream::connect(proxy).await.unwrap();
-            let request = [&[VERSION_4, CMD_CONNECT], &port[..], &ip, rest, b"hi"].concat();
+            let request = [&[4, 1], &port[..], &ip, rest, b"hi"].concat();
             client.write_all(&request).await.unwrap();
             let mut answer = [0; 8];
             client.read_exact(&mut answer).await.unwrap();
             assert_eq!(answer[..2], [0, reply]);
-            if reply == GRANTED {
+            if reply == 90 {
                 let mut received = [0; 2];
                 let (mut accepted, _) = server.accept().await.unwrap();
                 accepted.read_exact(&mut received).await.unwrap();

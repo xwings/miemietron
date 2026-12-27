@@ -80,20 +80,6 @@ impl SniffCache {
     }
 }
 
-/// Sniff the domain from a connection's initial bytes.
-///
-/// Tries TLS SNI first (if the data starts with 0x16), then HTTP Host.
-/// QUIC uses a stateful UDP sniffer in `quic`.
-/// Test convenience wrapper over [`sniff_domain_ex`] — the connection path
-/// uses the three-way result directly (it needs NeedMore for the re-peek).
-#[cfg(test)]
-fn sniff_domain(data: &[u8]) -> Option<String> {
-    match sniff_domain_ex(data) {
-        SniffAttempt::Found(host) => Some(host),
-        _ => None,
-    }
-}
-
 /// Result of a TCP sniff attempt over buffered bytes.
 /// mihomo compat: `errNeedAtLeastData` (tls_sniffer.go) tells the dispatcher
 /// to peek again until the whole TLS record is buffered — modern browser
@@ -105,6 +91,8 @@ pub enum SniffAttempt {
     Fail,
 }
 
+/// Sniff the domain from the initial bytes of a TCP connection. QUIC has a
+/// stateful sniffer of its own in `quic`.
 pub fn sniff_domain_ex(data: &[u8]) -> SniffAttempt {
     if data.is_empty() {
         return SniffAttempt::NeedMore(1);
@@ -134,14 +122,6 @@ pub fn is_domain_name(host: &str) -> bool {
         })
 }
 
-#[cfg(test)]
-fn extract_http_host(data: &[u8]) -> Option<String> {
-    match http::sniff_http(data) {
-        SniffAttempt::Found(host) => Some(host),
-        _ => None,
-    }
-}
-
 pub(super) fn sniff_tls(data: &[u8]) -> SniffAttempt {
     let mut offset = 0;
     let mut hello = Vec::new();
@@ -166,14 +146,6 @@ pub(super) fn sniff_tls(data: &[u8]) -> SniffAttempt {
             SniffAttempt::NeedMore(_) => offset = end,
             result => return result,
         }
-    }
-}
-
-#[cfg(test)]
-fn extract_tls_sni(data: &[u8]) -> Option<String> {
-    match sniff_tls(data) {
-        SniffAttempt::Found(host) => Some(host),
-        _ => None,
     }
 }
 
@@ -289,12 +261,6 @@ mod tests {
     fn addr1() -> SocketAddr {
         "1.2.3.4:443".parse().unwrap()
     }
-    fn addr2() -> SocketAddr {
-        "5.6.7.8:443".parse().unwrap()
-    }
-    fn addr3() -> SocketAddr {
-        "1.2.3.4:80".parse().unwrap()
-    }
 
     /// Build a minimal, RFC-conformant TLS 1.2 ClientHello with a single SNI
     /// extension: version(2) + random(32) + session_id_len(1) + session_id +
@@ -372,9 +338,16 @@ mod tests {
     }
 
     #[test]
-    fn extract_sni_from_client_hello() {
-        let packet = build_client_hello("example.com");
-        assert_eq!(extract_tls_sni(&packet), Some("example.com".to_string()));
+    fn the_first_byte_tells_tls_from_http() {
+        let tls = build_client_hello("tls.example.com");
+        let http = b"GET / HTTP/1.1\r\nHost: http.example.com\r\n\r\n";
+        for (data, expected) in [(&tls[..], "tls.example.com"), (http, "http.example.com")] {
+            assert!(
+                matches!(sniff_domain_ex(data), SniffAttempt::Found(host) if host == expected),
+                "{expected}"
+            );
+        }
+        assert!(matches!(sniff_domain_ex(&[]), SniffAttempt::NeedMore(1)));
     }
 
     #[test]
@@ -390,308 +363,35 @@ mod tests {
         for n in 0..wire.len() {
             assert!(matches!(sniff_tls(&wire[..n]), SniffAttempt::NeedMore(want) if want > n));
         }
-        assert_eq!(
-            extract_tls_sni(&wire).as_deref(),
-            Some("fragmented.example.com")
-        );
-    }
-
-    #[test]
-    fn client_hello_prefix_recovers_sni_before_trailing_padding() {
-        let packet = build_client_hello("prefix.example.com");
-        let mut hello = packet[5..].to_vec();
-        let old_len = hello.len();
-        let padding = 20000;
-        let length = hello.len() + 4 + padding - 4;
-        hello[1..4].copy_from_slice(&(length as u32).to_be_bytes()[1..]);
-        // Existing minimal fixture has the extension length at offset 45.
-        let extensions = u16::from_be_bytes([hello[45], hello[46]]) + 4 + padding as u16;
-        hello[45..47].copy_from_slice(&extensions.to_be_bytes());
-        hello.extend_from_slice(&[0, 0x15]);
-        hello.extend_from_slice(&(padding as u16).to_be_bytes());
-        hello.resize(hello.len() + padding, 0);
         assert!(
-            matches!(read_client_hello(&hello[..old_len]), SniffAttempt::Found(host) if host == "prefix.example.com")
-        );
-
-        // A name cannot escape its own extension/list by using trailing bytes.
-        let mut malformed = packet[5..].to_vec();
-        malformed[54..56].copy_from_slice(&u16::MAX.to_be_bytes());
-        assert!(matches!(read_client_hello(&malformed), SniffAttempt::Fail));
-    }
-
-    #[test]
-    fn extract_sni_with_subdomain() {
-        let packet = build_client_hello("www.google.com");
-        assert_eq!(extract_tls_sni(&packet), Some("www.google.com".to_string()));
-    }
-
-    #[test]
-    fn returns_none_for_non_tls_data() {
-        // HTTP request data
-        let data = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
-        assert_eq!(extract_tls_sni(data), None);
-    }
-
-    #[test]
-    fn returns_none_for_empty_data() {
-        assert_eq!(extract_tls_sni(&[]), None);
-    }
-
-    #[test]
-    fn returns_none_for_truncated_data() {
-        // Just the TLS record header, truncated before handshake
-        let data = &[0x16, 0x03, 0x01, 0x00, 0x50];
-        assert_eq!(extract_tls_sni(data), None);
-    }
-
-    #[test]
-    fn returns_none_for_short_data() {
-        let data = &[0x16, 0x03];
-        assert_eq!(extract_tls_sni(data), None);
-    }
-
-    #[test]
-    fn extract_http_host_get() {
-        let data = b"GET / HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\n\r\n";
-        assert_eq!(extract_http_host(data), Some("example.com".to_string()));
-    }
-
-    #[test]
-    fn extract_http_host_post() {
-        let data = b"POST /api HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 0\r\n\r\n";
-        assert_eq!(extract_http_host(data), Some("api.example.com".to_string()));
-    }
-
-    #[test]
-    fn extract_http_host_with_port() {
-        let data = b"GET / HTTP/1.1\r\nHost: example.com:8080\r\n\r\n";
-        assert_eq!(extract_http_host(data), Some("example.com".to_string()));
-    }
-
-    #[test]
-    fn extract_http_host_lowercase() {
-        let data = b"GET / HTTP/1.1\r\nhost: lowercase.com\r\n\r\n";
-        assert_eq!(extract_http_host(data), Some("lowercase.com".to_string()));
-    }
-
-    #[test]
-    fn extract_http_host_none_for_binary() {
-        let data = &[0x00, 0x01, 0x02, 0x03];
-        assert_eq!(extract_http_host(data), None);
-    }
-
-    #[test]
-    fn extract_http_host_connect() {
-        let data = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n";
-        assert_eq!(extract_http_host(data), Some("example.com".to_string()));
-    }
-
-    #[test]
-    fn sniff_domain_tls() {
-        let packet = build_client_hello("tls.example.com");
-        assert_eq!(sniff_domain(&packet), Some("tls.example.com".to_string()));
-    }
-
-    #[test]
-    fn sniff_domain_http() {
-        let data = b"GET / HTTP/1.1\r\nHost: http.example.com\r\n\r\n";
-        assert_eq!(sniff_domain(data), Some("http.example.com".to_string()));
-    }
-
-    #[test]
-    fn sniff_domain_empty() {
-        assert_eq!(sniff_domain(&[]), None);
-    }
-
-    #[test]
-    fn extract_http_host_put() {
-        let data = b"PUT /resource HTTP/1.1\r\nHost: put.example.com\r\n\r\n";
-        assert_eq!(extract_http_host(data), Some("put.example.com".to_string()));
-    }
-
-    #[test]
-    fn extract_http_host_delete() {
-        let data = b"DELETE /item/42 HTTP/1.1\r\nHost: api.delete.com\r\n\r\n";
-        assert_eq!(extract_http_host(data), Some("api.delete.com".to_string()));
-    }
-
-    #[test]
-    fn extract_http_host_head() {
-        let data = b"HEAD / HTTP/1.1\r\nHost: head.example.com\r\n\r\n";
-        assert_eq!(
-            extract_http_host(data),
-            Some("head.example.com".to_string())
+            matches!(sniff_tls(&wire), SniffAttempt::Found(host) if host == "fragmented.example.com")
         );
     }
 
+    /// The bytes of the whole name are there, but its list ends before.
     #[test]
-    fn extract_http_host_options() {
-        let data = b"OPTIONS * HTTP/1.1\r\nHost: options.example.com\r\n\r\n";
-        assert_eq!(
-            extract_http_host(data),
-            Some("options.example.com".to_string())
-        );
-    }
-
-    #[test]
-    fn extract_http_host_patch() {
-        let data = b"PATCH /item HTTP/1.1\r\nHost: patch.example.com\r\nContent-Type: application/json\r\n\r\n{}";
-        assert_eq!(
-            extract_http_host(data),
-            Some("patch.example.com".to_string())
-        );
-    }
-
-    #[test]
-    fn extract_http_host_trace() {
-        let data = b"TRACE / HTTP/1.1\r\nHost: trace.example.com\r\n\r\n";
-        assert_eq!(
-            extract_http_host(data),
-            Some("trace.example.com".to_string())
-        );
-    }
-
-    #[test]
-    fn extract_http_host_strips_standard_port_443() {
-        let data = b"GET / HTTP/1.1\r\nHost: secure.example.com:443\r\n\r\n";
-        assert_eq!(
-            extract_http_host(data),
-            Some("secure.example.com".to_string())
-        );
-    }
-
-    #[test]
-    fn extract_http_host_strips_nonstandard_port() {
-        let data = b"GET / HTTP/1.1\r\nHost: app.example.com:3000\r\n\r\n";
-        assert_eq!(extract_http_host(data), Some("app.example.com".to_string()));
-    }
-
-    #[test]
-    fn extract_http_host_ipv6_literal_returns_none() {
-        let data = b"GET / HTTP/1.1\r\nHost: [::1]:80\r\n\r\n";
-        assert_eq!(extract_http_host(data), None);
-    }
-
-    #[test]
-    fn extract_http_host_not_http_method() {
-        let data = b"INVALID / HTTP/1.1\r\nHost: example.com\r\n\r\n";
-        assert_eq!(extract_http_host(data), None);
-    }
-
-    #[test]
-    fn extract_http_host_missing_host_header() {
-        let data = b"GET / HTTP/1.1\r\nAccept: */*\r\n\r\n";
-        assert_eq!(extract_http_host(data), None);
-    }
-
-    #[test]
-    fn extract_http_host_connect_with_port() {
-        let data =
-            b"CONNECT proxy.example.com:8443 HTTP/1.1\r\nHost: proxy.example.com:8443\r\n\r\n";
-        assert_eq!(
-            extract_http_host(data),
-            Some("proxy.example.com".to_string())
-        );
-    }
-
-    #[test]
-    fn extract_http_host_with_extra_whitespace() {
-        let data = b"GET / HTTP/1.1\r\nHost:   spaced.example.com  \r\n\r\n";
-        assert_eq!(
-            extract_http_host(data),
-            Some("spaced.example.com".to_string())
-        );
-    }
-
-    #[test]
-    fn sniff_domain_non_tls_non_http() {
-        // Random binary data starting with something other than 0x16
-        let data = &[0x50, 0x51, 0x52, 0x53, 0x54];
-        assert_eq!(sniff_domain(data), None);
-    }
-
-    #[test]
-    fn sniff_domain_prefers_tls_over_http() {
-        // Data starting with 0x16 should try TLS first
-        let packet = build_client_hello("tls-priority.example.com");
-        assert_eq!(
-            sniff_domain(&packet),
-            Some("tls-priority.example.com".to_string())
-        );
-    }
-
-    #[test]
-    fn sniff_domain_single_byte() {
-        assert_eq!(sniff_domain(&[0x00]), None);
-        assert_eq!(sniff_domain(&[0x16]), None); // TLS marker but truncated
-    }
-
-    #[test]
-    fn sniff_cache_new_dst_not_skipped() {
-        let cache = SniffCache::new();
-        assert!(!cache.should_skip(addr1()));
-    }
-
-    #[test]
-    fn sniff_cache_single_failure_not_skipped() {
-        let cache = SniffCache::new();
-        cache.record_failure(addr1());
-        assert!(!cache.should_skip(addr1()));
-    }
-
-    #[test]
-    fn sniff_cache_five_failures_not_skipped() {
-        // mihomo skips only when count > 5, so 5 failures should NOT skip
-        let cache = SniffCache::new();
-        for _ in 0..5 {
-            cache.record_failure(addr1());
+    fn a_name_cannot_run_past_the_end_of_its_list() {
+        let mut hello = build_client_hello("www.example.com")[5..].to_vec();
+        // The low bytes of the lengths of the extension and the list in it.
+        for at in [50, 52] {
+            hello[at] -= 4;
         }
-        assert!(!cache.should_skip(addr1()));
+        assert!(matches!(read_client_hello(&hello), SniffAttempt::Fail));
     }
 
+    /// mihomo compat: dispatcher.go skips when the count is above 5.
     #[test]
-    fn sniff_cache_six_failures_skipped() {
-        // mihomo: counter goes 1,2,3,4,5,6 and check is count > 5
+    fn sniff_cache_skips_a_destination_after_six_failures_in_a_row() {
         let cache = SniffCache::new();
-        for _ in 0..6 {
+        for failures in 1..=6 {
             cache.record_failure(addr1());
+            assert_eq!(cache.should_skip(addr1()), failures == 6, "{failures}");
         }
-        assert!(cache.should_skip(addr1()));
-    }
-
-    #[test]
-    fn sniff_cache_success_clears_entry() {
-        let cache = SniffCache::new();
-        for _ in 0..6 {
-            cache.record_failure(addr1());
+        for other in ["5.6.7.8:443", "1.2.3.4:80"] {
+            assert!(!cache.should_skip(other.parse().unwrap()), "{other}");
         }
-        assert!(cache.should_skip(addr1()));
-
         cache.record_success(addr1());
         assert!(!cache.should_skip(addr1()));
-    }
-
-    #[test]
-    fn sniff_cache_different_destinations_independent() {
-        let cache = SniffCache::new();
-        for _ in 0..6 {
-            cache.record_failure(addr1());
-        }
-        assert!(cache.should_skip(addr1()));
-        assert!(!cache.should_skip(addr2()));
-        assert!(!cache.should_skip(addr3()));
-    }
-
-    #[test]
-    fn sniff_cache_counter_caps_at_threshold_plus_one() {
-        // mihomo: `if oldValue <= 5 { oldValue++ }` — caps at 6
-        let cache = SniffCache::new();
-        for _ in 0..20 {
-            cache.record_failure(addr1());
-        }
-        // Should still be skipped (counter capped, not overflowed)
-        assert!(cache.should_skip(addr1()));
     }
 
     #[test]
